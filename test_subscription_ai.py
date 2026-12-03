@@ -26,6 +26,7 @@ from subscription_ai import (
     model_result,
 )
 from subscription_forecast import save_subscription_review, subscription_review
+from subscription_payment_details import PaymentDetailContext
 from sync_service import MOSCOW, SyncService
 from test_spending import bank_csv, bank_row
 
@@ -121,6 +122,77 @@ class CandidateAITests(unittest.TestCase):
         self.assertEqual(self.enqueue(), 0)
         self.assertFalse(self.worker.run_once())
         self.provider.assert_not_called()
+
+    def test_detailed_opt_in_keeps_payment_evidence_out_of_web_search_and_redacts_account_and_pan(self):
+        self.add_series("demo", "Steam balance")
+        self.add_series("sibling", "Steam balance")
+        with self.db:
+            self.db.execute("""UPDATE operation SET merchant='Steam balance | PERSONAL ACCOUNT | 4111–1111–1111–1112'
+                WHERE id IN (SELECT op FROM link WHERE seq='demo')""")
+            self.db.execute("UPDATE operation SET account='Personal Account'")
+        client = OpenAIResearch("sk-synthetic", allow_payment_details=True)
+        with patch.object(client, "_respond", side_effect=[{"sources":[]}, EVIDENCE]) as respond:
+            worker = SubscriptionAI(lambda:connect(self.database), client.review_candidate, allow_payment_details=True)
+            self.assertEqual(worker.seed(), 2)
+            self.assertTrue(worker.run_once())
+        search, verdict = [call.args[0] for call in respond.call_args_list]
+        self.assertEqual(search["input"], "Steam")
+        self.assertNotIn("tools", verdict)
+        payload = json.loads(verdict["input"])
+        payment = payload["payment_details"]["debits"][0]
+        self.assertEqual(payment["date"], "2026-10-02")
+        self.assertIn("Steam balance", payment["description"])
+        self.assertNotIn("account", payment)
+        outbound = json.dumps(payload, ensure_ascii=False).casefold()
+        self.assertNotIn("personal account", outbound)
+        self.assertNotIn("4111", outbound)
+        self.assertIn("PERSONAL ACCOUNT", self.db.execute("SELECT merchant FROM operation ORDER BY id LIMIT 1").fetchone()[0])
+
+    def test_description_redacts_full_numbers_and_account_names_in_multiple_formats(self):
+        context = PaymentDetailContext(["Рабочий [RUB]+", "Family Account"], {})
+        numbers = ("4111111111111112", "4111 1111 1111 1112", "4111\u202f1111‐1111.1112",
+                   "٤١١١.١١١١.١١١١.١١١٢", "４１１１\u200b１１１１\u00a0１１１１−１１１２", "123456789012345678901")
+        for pan in numbers:
+            with self.subTest(pan=pan):
+                description = f"Steam balance | рабочий\u00a0[RUB]+ / FAMILY ACCOUNT | ({pan}) | card ****5678"
+                self.assertEqual(context.redact(description),
+                                 "Steam balance | [счёт скрыт] / [счёт скрыт] | ([номер карты скрыт]) | card ****5678")
+
+    def test_related_segment_requires_same_account_descriptor_currency_and_amount(self):
+        self.add_series("demo", "Boosty")
+        self.add_series("sibling", "Boosty")
+        self.add_series("different-account", "Boosty")
+        with self.db:
+            for key, account in (("sibling", "private-account"), ("different-account", "other-account")):
+                self.db.execute("""UPDATE operation SET occurred=replace(replace(occurred,'2026-10','2026-07'),'2026-11','2026-08'),
+                    account=? WHERE id IN (SELECT op FROM link WHERE seq=?)""", (account,key))
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        worker.seed()
+        self.assertTrue(worker.run_once())
+        details = self.provider.call_args.args[1]["payment_details"]
+        self.assertEqual(details["adjacent_same_amount_segments"],
+                         [{"gap_days":61, "debit_count":2, "distinct_days":2, "interval_days":[31]}])
+
+    def test_detailed_refresh_keeps_strict_direct_merchant_result_on_technical_failure(self):
+        self.add_series("demo", "Spotify")
+        self.enqueue()
+        self.assertTrue(self.worker.run_once())
+        strict = subscription_review(self.db, "demo")
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        self.assertEqual(worker.seed(), 1)
+        self.assertFalse(self.worker.run_once())
+        self.provider.side_effect = ResearchError("research_incomplete")
+        self.assertTrue(worker.run_once())
+        failed = subscription_review(self.db, "demo")
+        self.assertEqual((failed["status"], failed["version"], failed["ai"]["refreshState"]),
+                         ("confirmed", strict["version"], "unavailable"))
+        self.provider.side_effect = None
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
+        worker.seed()
+        self.assertTrue(worker.run_once())
+        reviewed = subscription_review(self.db, "demo")
+        self.assertEqual(reviewed["status"], "candidate")
+        self.assertGreater(reviewed["version"], strict["version"])
 
     def test_worker_sends_public_merchant_and_payment_features(self):
         self.add_series("private-id", "SPOTIFY AB")

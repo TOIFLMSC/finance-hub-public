@@ -10,7 +10,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
 from spending import coverage_for, is_charge, is_estimate
-from subscription_ai import candidate_jobs, decorate_candidate, merchant_labels_enabled
+from subscription_ai import candidate_inputs, candidate_jobs, decorate_candidate
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
@@ -116,16 +116,15 @@ def subscription_review(db, key):
     row = _series_rows(db, key).fetchone()
     if row is None:
         raise LookupError("Серия не найдена")
-    return decorate_candidate(_view(row, linked_payments(db, key)[key]), row, candidate_jobs(db, key),
-                              allow_clean_labels=merchant_labels_enabled(db))
+    payments, options = candidate_inputs(db, key)
+    return decorate_candidate(_view(row, payments[key]), row, candidate_jobs(db, key), **options)
 
 
 def review_items(db):
-    payments = linked_payments(db)
+    payments, options = candidate_inputs(db)
     jobs = candidate_jobs(db)
-    allow_clean_labels = merchant_labels_enabled(db)
     for row in _series_rows(db):
-        yield decorate_candidate(_view(row, payments[row["id"]]), row, jobs, allow_clean_labels=allow_clean_labels)
+        yield decorate_candidate(_view(row, payments[row["id"]]), row, jobs, **options)
 
 
 def validate_date(value):

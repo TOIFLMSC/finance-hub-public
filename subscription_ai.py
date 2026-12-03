@@ -20,6 +20,7 @@ from openai_subscription_research import (
     safe_mcc,
     source_url,
 )
+from subscription_payment_details import PaymentDetailContext
 
 LOG = logging.getLogger(__name__)
 LEASE_SECONDS = 120
@@ -37,11 +38,30 @@ def initialize_subscription_ai(db):
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), until INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS subscription_ai_preferences (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), allow_clean_labels INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS subscription_ai_detail_preference (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL)""")
 
 
 def merchant_labels_enabled(db):
     row = db.execute("SELECT allow_clean_labels FROM subscription_ai_preferences WHERE singleton=1").fetchone()
     return bool(row and row[0])
+
+
+def payment_details_enabled(db):
+    row = db.execute("SELECT enabled FROM subscription_ai_detail_preference WHERE singleton=1").fetchone()
+    return bool(row and row[0])
+
+
+def candidate_inputs(db, key=None):
+    from subscription_forecast import linked_payments
+
+    detailed = payment_details_enabled(db)
+    payments = linked_payments(db, None if detailed else key)
+    detail_context = None
+    if detailed:
+        accounts = (row[0] for row in db.execute("SELECT DISTINCT account FROM operation WHERE account<>''"))
+        detail_context = PaymentDetailContext(accounts, payments)
+    return payments, {"allow_clean_labels":merchant_labels_enabled(db), "detail_context":detail_context}
 
 
 def series_context(paid):
@@ -62,7 +82,7 @@ def feature_hash(fields):
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def current_candidate(row, payments, *, allow_clean_labels=False):
+def current_candidate(row, payments, *, allow_clean_labels=False, detail_context=None):
     from subscription_forecast import paid_rows
 
     if row["status"] is not None or row["manual"]:
@@ -78,28 +98,35 @@ def current_candidate(row, payments, *, allow_clean_labels=False):
                 "series":series_context(paid)}
     version = 4 if is_payment_platform(merchant) else 3
     feature = feature_hash([version, merchant, observed])
+    if detail_context is not None:
+        strict_feature = feature
+        if merchant is not None and detail_context.redact(merchant) != merchant:
+            merchant = None
+        observed["payment_details"] = detail_context.details(row["id"], paid)
+        feature = feature_hash([5, merchant, observed])
+        return {"merchant":merchant, "feature":feature, "observed":observed, "strict_feature":strict_feature}
     return {"merchant":merchant, "feature":feature, "observed":observed}
 
 
 def load_candidate(db, key):
-    from subscription_forecast import _series_rows, linked_payments
+    from subscription_forecast import _series_rows
 
     row = _series_rows(db, key).fetchone()
     if row is None:
         return None
-    return current_candidate(row, linked_payments(db, key)[key], allow_clean_labels=merchant_labels_enabled(db))
+    payments, options = candidate_inputs(db, key)
+    return current_candidate(row, payments[key], **options)
 
 
 def enqueue_pending(db, now=None):
-    from subscription_forecast import _series_rows, linked_payments
+    from subscription_forecast import _series_rows
 
     now = int(time.time()) if now is None else now
-    payments = linked_payments(db)
-    allow_clean_labels = merchant_labels_enabled(db)
+    payments, options = candidate_inputs(db)
     inserted = 0
     for row in _series_rows(db):
         key = row["id"]
-        candidate = current_candidate(row, payments[key], allow_clean_labels=allow_clean_labels)
+        candidate = current_candidate(row, payments[key], **options)
         if candidate is None:
             continue
         merchant = candidate["merchant"]
@@ -113,11 +140,13 @@ def enqueue_pending(db, now=None):
     return inserted
 
 
-def claim_candidate(db, now=None, *, allow_clean_labels=None):
+def claim_candidate(db, now=None, *, allow_clean_labels=None, allow_payment_details=False):
     now = int(time.time()) if now is None else now
     with db:
         db.execute("BEGIN IMMEDIATE")
         if allow_clean_labels is not None and merchant_labels_enabled(db) != allow_clean_labels:
+            return None
+        if payment_details_enabled(db) != allow_payment_details:
             return None
         db.execute("""UPDATE subscription_ai_job SET state='unavailable', lease=NULL, updated=?,result=?
             WHERE state='running' AND next_attempt<=? AND attempts>=?""",
@@ -176,11 +205,11 @@ def save_candidate_result(db, job, *, result=None, failure=None, now=None):
                 next_attempt = now + 60 * job["attempts"]
             else:
                 # A failed platform refresh cannot replace a prior verdict.
-                state = "unavailable" if failure.shared or is_payment_platform(job["merchant"]) else "needs_review"
+                state = "unavailable" if failure.shared or is_payment_platform(job["merchant"]) or "strict_feature" in job else "needs_review"
             details = {"reason":failure.code}
         else:
             state, details = result["state"], result
-            if state == "determined" or is_payment_platform(job["merchant"]):
+            if state == "determined" or is_payment_platform(job["merchant"]) or "strict_feature" in job:
                 db.execute("""INSERT INTO subscription_review (series,version) VALUES (?,2)
                     ON CONFLICT(series) DO UPDATE SET version=subscription_review.version+1""", (key,))
         db.execute("""UPDATE subscription_ai_job SET state=?,updated=?,next_attempt=?,lease=NULL,result=?
@@ -196,8 +225,12 @@ def apply_candidate_result(db, job, evidence):
 def legacy_decision(item, row, candidate, jobs, *, allow_clean_labels):
     from subscription_forecast import paid_rows
 
-    if is_payment_platform(candidate["merchant"]):
-        v3 = jobs.get((item["id"], feature_hash([3, candidate["merchant"], candidate["observed"]])))
+    strict = jobs.get((item["id"], candidate.get("strict_feature")))
+    if strict is not None and strict["state"] in {"determined", "needs_review"}:
+        return strict
+    observed = {field:value for field,value in candidate["observed"].items() if field != "payment_details"}
+    if is_payment_platform(public_merchant(row["label"])):
+        v3 = jobs.get((item["id"], feature_hash([3, public_merchant(row["label"]), observed])))
         if v3 is not None and v3["state"] in {"determined", "needs_review"}:
             return v3
     paid = paid_rows(item["payments"])
@@ -215,8 +248,8 @@ def legacy_decision(item, row, candidate, jobs, *, allow_clean_labels):
     return v1 if v1 is not None and v1["state"] == "determined" else None
 
 
-def decorate_candidate(item, row, jobs, *, allow_clean_labels=False):
-    candidate = current_candidate(row, item["payments"], allow_clean_labels=allow_clean_labels)
+def decorate_candidate(item, row, jobs, *, allow_clean_labels=False, detail_context=None):
+    candidate = current_candidate(row, item["payments"], allow_clean_labels=allow_clean_labels, detail_context=detail_context)
     if candidate is None:
         return item
     job = jobs.get((item["id"], candidate["feature"]))
@@ -250,10 +283,11 @@ def candidate_jobs(db, key=None):
 
 
 class SubscriptionAI:
-    def __init__(self, connect, provider, *, allow_clean_labels=False):
+    def __init__(self, connect, provider, *, allow_clean_labels=False, allow_payment_details=False):
         self.connect = connect
         self.provider = provider
         self.allow_clean_labels = allow_clean_labels
+        self.allow_payment_details = allow_payment_details
         self.stopping = threading.Event()
         self.worker = threading.Thread(name="subscription-research", target=self._run, daemon=True)
 
@@ -262,6 +296,8 @@ class SubscriptionAI:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""INSERT INTO subscription_ai_preferences VALUES (1,?)
                 ON CONFLICT(singleton) DO UPDATE SET allow_clean_labels=excluded.allow_clean_labels""", (self.allow_clean_labels,))
+            db.execute("""INSERT INTO subscription_ai_detail_preference VALUES (1,?)
+                ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled""", (self.allow_payment_details,))
             db.execute("DELETE FROM subscription_ai_pause")
             db.execute("""UPDATE subscription_ai_job SET state='queued',attempts=0,next_attempt=?,result=NULL
                 WHERE state='unavailable'""", (int(time.time()),))
@@ -269,7 +305,7 @@ class SubscriptionAI:
 
     def run_once(self):
         with self.connect() as db:
-            job = claim_candidate(db, allow_clean_labels=self.allow_clean_labels)
+            job = claim_candidate(db, allow_clean_labels=self.allow_clean_labels, allow_payment_details=self.allow_payment_details)
         if job is None:
             return False
         try:
