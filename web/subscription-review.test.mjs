@@ -36,3 +36,16 @@ test("late charges remain visible beside a saved cancellation date", () => {
   assert.match(markup,/Отменена с 31\.10\.2026/);
   assert.match(markup,/data-review-payment="1"/);
 });
+
+test("AI result displays its origin and escaped search evidence, while manual decisions stay distinct", () => {
+  const item = {label:"Public merchant", kind:"subscription", status:"confirmed", payments:[], decisionSource:"ai",
+    ai:{state:"determined", checkedAt:"2026-12-03", service:"Premium", explanation:"<main>",
+      sources:["https://www.spotify.com/premium/?a=1&b=2", "javascript:alert(1)"]}};
+  const html = editor(item);
+  assert.match(html,/Определено ИИ.*Premium[\s\S]*03\.12\.2026/);
+  assert.match(html,/&lt;main&gt;/);
+  assert.match(html,/href="https:\/\/www.spotify.com\/premium\/\?a=1&amp;b=2"[^>]+rel="noopener noreferrer"/);
+  assert.doesNotMatch(html,/javascript:/);
+  assert.match(editor({...item, decisionSource:"manual", ai:undefined}),/Вручную/);
+  assert.match(editor({...item, decisionSource:null, ai:{state:"needs_review", reason:"public_name_unverified"}}),/На согласование/);
+});

@@ -47,6 +47,10 @@ def configure_token(path, token, *, client_factory=InvestClient, protect=dpapi):
     if path.exists() and not load_token(path):
         raise InvestError("token_storage_failed")
     read_only_accounts(client_factory(token).get_accounts())
+    write_encrypted_token(path, token, protect=protect)
+
+
+def write_encrypted_token(path, token, *, protect=dpapi):
     encrypted = protect(token.encode("ascii"))
     temporary_path = None
     try:

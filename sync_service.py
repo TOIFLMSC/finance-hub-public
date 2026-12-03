@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ledger_sync import import_csv
 from spending import record_spending_receipt
+from subscription_ai import enqueue_pending
 from subscriptions import refresh_subscriptions
 
 MOSCOW = timezone(timedelta(hours=3))
@@ -59,10 +60,11 @@ def iso_time(timestamp):
 
 
 class SyncService:
-    def __init__(self, database, *, downloads=None, clock=None):
+    def __init__(self, database, *, downloads=None, clock=None, subscription_ai=False):
         self.database = Path(database)
         self.downloads = Path(downloads) if downloads is not None else downloads_folder()
         self.clock = clock or (lambda: datetime.now(MOSCOW))
+        self.subscription_ai = subscription_ai
         now = self._now()
         with self._db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS export_sync (
@@ -295,6 +297,8 @@ class SyncService:
                     archived = target.name
                     counts = import_csv(db, blob, row["job_start"], row["job_end"])
                     refresh_subscriptions(db)
+                    if self.subscription_ai:
+                        enqueue_pending(db, now)
                     digest = hashlib.sha256(blob).hexdigest()
                     first = date.fromisoformat(row["job_start"])
                     last = date.fromisoformat(row["job_end"])

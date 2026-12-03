@@ -5,6 +5,7 @@ import getpass
 import hashlib
 import io
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -22,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 from invest_client import InvestError, utc_text
+from openai_subscription_research import DEFAULT_MODEL, KEY_FILENAME, OpenAIResearch
 from spending import (
     bank_evidence,
     initialize_spending,
@@ -31,12 +33,14 @@ from spending import (
     summarize_spending,
     update_operation_details,
 )
+from subscription_ai import SubscriptionAI, initialize_subscription_ai
 from subscription_forecast import (
     ReviewConflict,
     forecast_subscriptions,
     initialize_subscription_review,
     linked_candidates,
     mark_manual_decision,
+    review_items,
     save_subscription_review,
     subscription_review,
     sync_evidence_versions,
@@ -86,6 +90,7 @@ def connect(path):
         """)
         initialize_spending(db)
         initialize_subscription_review(db)
+        initialize_subscription_ai(db)
         yield db
     finally:
         db.close()
@@ -193,6 +198,10 @@ def snapshot(db):
             LEFT JOIN decision d ON s.id=d.id ORDER BY label, id""")}
         for row in db.execute("SELECT seq,op FROM link ORDER BY op"):
             series[row["seq"]]["operations"].append(row["op"])
+        if db.execute("SELECT 1 FROM subscription_ai_job WHERE state='determined' LIMIT 1").fetchone():
+            for item in review_items(db):
+                if item["decisionSource"] == "ai":
+                    series[item["id"]]["status"] = item["status"]
         return {"operations": ops, "series": list(series.values())}
 
 
@@ -549,7 +558,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     from invest_client import InvestClient
-    from invest_credentials import TOKEN_FILENAME, configure_token, load_token
+    from invest_credentials import (
+        TOKEN_FILENAME,
+        configure_token,
+        load_token,
+        write_encrypted_token,
+    )
     from invest_historical import InvestHistorical
     from invest_history import InvestHistory
     from invest_ledger import InvestLedger
@@ -571,8 +585,32 @@ def main():
     parser.add_argument("--configure-invest", action="store_true", help="Сохранить ключ Т-Инвестиций для чтения")
     parser.add_argument("--invest-token-file", type=Path, help="Путь к существующему DPAPI-файлу ключа")
     parser.add_argument("--invest-ca-file", type=Path, help="Дополнительный доверенный PEM для Т-Инвестиций")
+    parser.add_argument("--configure-subscription-ai", action="store_true", help="Сохранить ключ OpenAI в Windows")
+    parser.add_argument("--enable-subscription-ai", action="store_true", help="Включить платный ИИ-разбор подписок")
+    parser.add_argument("--openai-api-key-file", type=Path, help="Путь к существующему DPAPI-файлу ключа OpenAI")
+    parser.add_argument("--openai-model", default=DEFAULT_MODEL, help="Модель для Responses API с веб-поиском")
     args = parser.parse_args()
     token_path = args.invest_token_file or args.database.parent / TOKEN_FILENAME
+    openai_path = args.openai_api_key_file or args.database.parent / KEY_FILENAME
+
+    if args.configure_subscription_ai:
+        if args.configure_invest or args.enable_subscription_ai or args.import_bank is not None or args.import_candidates is not None:
+            parser.error("Настройте ключ OpenAI отдельной командой")
+        if args.openai_api_key_file is not None or args.database.resolve() == openai_path.resolve():
+            parser.error("Настройка записывает ключ OpenAI рядом с базой. --openai-api-key-file применяется при запуске")
+        if sys.platform != "win32":
+            parser.exit(1, "Для запуска передайте ключ через переменную OPENAI_API_KEY.\n")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                secret = getpass.getpass("Ключ OpenAI API: ").strip()
+            if not re.fullmatch(r"sk-[A-Za-z0-9_-]{10,512}", secret):
+                parser.exit(1, "Проверьте формат ключа OpenAI. Ключ не изменён.\n")
+            write_encrypted_token(openai_path, secret)
+        except (getpass.GetPassWarning, EOFError, KeyboardInterrupt, InvestError):
+            parser.exit(1, "Не удалось сохранить ключ. Проверьте скрытый ввод в терминале и доступ к папке базы.\n")
+        print("Ключ OpenAI сохранён в локальном хранилище Windows.")
+        return
 
     def make_invest_client(token):
         return InvestClient(token, ca_file=args.invest_ca_file)
@@ -605,6 +643,15 @@ def main():
         except (OSError, KeyError, ValueError, csv.Error, sqlite3.Error, OverflowError):
             parser.exit(1, "Начальный импорт не выполнен. Проверьте файлы и используйте пустую базу.\n")
         return
+    ai = None
+    if args.enable_subscription_ai:
+        try:
+            secret = os.environ.get("OPENAI_API_KEY") or load_token(openai_path)
+            if not secret or not re.fullmatch(r"sk-[A-Za-z0-9_-]{10,512}", secret):
+                raise InvestError("token_storage_failed")
+        except InvestError:
+            parser.exit(1, "ИИ-разбор запрошен, но ключ OpenAI недоступен. Настройте ключ или уберите --enable-subscription-ai.\n")
+        ai = SubscriptionAI(lambda: connect(args.database), OpenAIResearch(secret, args.openai_model).research_merchant)
     url = f"http://127.0.0.1:{args.port}/"
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
@@ -619,7 +666,7 @@ def main():
         with connect(args.database) as db, db:
             sync_evidence_versions(db)
         server.database = args.database
-        server.sync = SyncService(args.database, downloads=args.downloads)
+        server.sync = SyncService(args.database, downloads=args.downloads, subscription_ai=ai is not None)
 
         def client_factory():
             token = load_token(token_path)
@@ -659,6 +706,8 @@ def main():
 
         server.invest.on_published = notify_snapshot
         try:
+            if ai:
+                ai.start()
             if token_path.is_file():
                 updates.start()
                 streams.start()
@@ -667,6 +716,8 @@ def main():
                 webbrowser.open(url)
             server.serve_forever()
         finally:
+            if ai:
+                ai.close()
             server.invest_history.stop()
             streams.close()
             updates.close()

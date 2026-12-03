@@ -14,6 +14,30 @@ globalThis.financeSubscriptionReview = (() => {
     `${number.format(cents / 100)} ${currency === "RUB" ? "₽" : escape(currency)}`;
   const option = ([value,label], current) => `<option value="${escape(value)}"${value === current ? " selected" : ""}>${escape(label)}</option>`;
   const options = (entries, current) => entries.map(item => option(item, current)).join("");
+  const researchLabels = {determined:"Определено ИИ", needs_review:"На согласование", unavailable:"ИИ-разбор недоступен",
+    queued:"В очереди на ИИ-разбор", running:"ИИ проверяет источники"};
+  const researchReasons = {public_name_unverified:"Публичное название продавца не удалось безопасно определить.",
+    intermediary:"Посредник принимает оплату за разные услуги. Уточните, за что было списание.",
+    insufficient_public_evidence:"Открытых сведений недостаточно для однозначного совпадения с платежом.",
+    research_incomplete:"Проверка открытых источников не завершилась. Разберите платёж вручную.",
+    provider_unavailable:"OpenAI временно недоступен. Разберите платёж вручную или повторите проверку при следующем запуске."};
+
+  function decisionLabel(item) {
+    if (item.decisionSource === "manual") return "Вручную";
+    return researchLabels[item.ai?.state] || "";
+  }
+
+  function researchDetails(item) {
+    const label = decisionLabel(item);
+    if (!label) return "";
+    const ai = item.ai || {};
+    const links = (ai.sources || []).filter(source => typeof source === "string" && /^https:\/\/[^\s]+$/u.test(source));
+    return `<div class="note space"><strong>${label}</strong>${ai.service ? ` · ${escape(ai.service)}` : ""}
+      ${ai.checkedAt && ["determined","needs_review","unavailable"].includes(ai.state) ? ` · ${day(ai.checkedAt)}` : ""}
+      ${researchReasons[ai.reason] ? `<p>${researchReasons[ai.reason]}</p>` : ""}
+      ${ai.explanation ? `<p>${escape(ai.explanation)}</p>` : ""}
+      ${links.length ? `<ul>${links.map((link,index) => `<li><a href="${escape(link)}" target="_blank" rel="noopener noreferrer">Источник ${index + 1}</a></li>`).join("")}</ul>` : ""}</div>`;
+  }
 
   function inQueue(item, key) {
     if (key === "canceled") return Boolean(item.cancelDate);
@@ -54,7 +78,8 @@ globalThis.financeSubscriptionReview = (() => {
         `<button class="light" type="button" data-review-queue="${key}" aria-pressed="${key === queue}">${label} · ${model.items.filter(item => inQueue(item, key)).length}</button>`).join("")}</div>
       <div class="list">${items.map(item => `<button class="series" type="button" data-review-series="${escape(item.id)}">
         <span><strong>${escape(item.label)}</strong><small>${escape(kind[item.kind])} · ${escape(item.category || "Без категории")}
-        ${item.cancelDate ? ` · Отменена с ${day(item.cancelDate)}` : ""}${item.warning ? " · Списание после отмены" : ""}</small></span>
+        ${decisionLabel(item) ? ` · ${decisionLabel(item)}` : ""}${item.cancelDate ? ` · Отменена с ${day(item.cancelDate)}` : ""}
+        ${item.warning ? " · Списание после отмены" : ""}</small></span>
         <span class="end"><b>${amount(item.amount, item.currency)}</b><small>${escape(item.cadence)}</small></span></button>`).join("")
         || '<p class="empty">В очереди пока нет записей.</p>'}</div></article>`;
   }
@@ -76,6 +101,7 @@ globalThis.financeSubscriptionReview = (() => {
       <label>Дата следующего списания<input type="date" name="nextDate" value="${escape(current.nextDate)}"></label>`;
     return `<h2 id="dialog-title">${item ? escape(item.label) : "Добавить подписку"}</h2>
       ${item?.reason ? `<p class="sub">${escape(item.reason)}</p>` : ""}${item?.warning ? '<p class="note space">После даты отмены обнаружено новое списание.</p>' : ""}
+      ${item ? researchDetails(item) : ""}
       <form id="review-edit"><div class="filters space">${fields}</div><button class="light" type="submit">Сохранить</button></form>
       ${item ? `<div class="actions"><button type="button" class="light" data-review-action="reconsider">Отметить к пересмотру</button>
         ${item.cancelDate ? `<span class="note">Отменена с ${day(item.cancelDate)}</span><button type="button" class="light" data-review-action="restore">Снять отметку</button>`

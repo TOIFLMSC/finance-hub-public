@@ -119,7 +119,7 @@ function render() {
   }
 }
 
-async function updateSubscriptionReview(force = false) {
+async function updateSubscriptionReview(force = false, polling = false) {
   if (!reviewUI || investments.readRoute(location.hash).section !== "subscriptions" || (dialog.open && !force)) return;
   const request = ++reviewRequest;
   try {
@@ -127,8 +127,16 @@ async function updateSubscriptionReview(force = false) {
     if (!response.ok) throw Error("Не удалось загрузить прогноз подписок.");
     const model = await response.json();
     if (request !== reviewRequest || investments.readRoute(location.hash).section !== "subscriptions") return;
+    if (polling && (dialog.open || JSON.stringify(reviewModel) === JSON.stringify(model))) return;
+    const focused = polling && view.contains(document.activeElement) ? document.activeElement : null;
     reviewModel = model;
     render();
+    if (focused?.dataset.reviewSeries) {
+      const button = Array.from(view.querySelectorAll("[data-review-series]")).find(row => row.dataset.reviewSeries === focused.dataset.reviewSeries);
+      (button || view.querySelector(`[data-review-queue="${reviewQueue}"]`))?.focus({preventScroll:true});
+    } else if (focused?.dataset.reviewQueue) {
+      view.querySelector(`[data-review-queue="${focused.dataset.reviewQueue}"]`)?.focus({preventScroll:true});
+    } else if (focused?.id) byId(focused.id)?.focus({preventScroll:true});
   } catch {
     if (request === reviewRequest && investments.readRoute(location.hash).section === "subscriptions") {
       notice.textContent = "Календарь и редактирование подписок временно недоступны.";
@@ -788,3 +796,6 @@ watchInvestments();
 setInterval(updateInvestments, 1800);
 setInterval(updateAssetMarket, 2200);
 setInterval(() => updateSync(), 10000);
+setInterval(() => {
+  if (reviewModel?.items.some(item => ["queued", "running"].includes(item.ai?.state))) updateSubscriptionReview(false, true);
+}, 5000);
