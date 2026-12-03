@@ -155,6 +155,10 @@ def safe_mcc(value):
     return value if isinstance(value, str) and re.fullmatch(r"[0-9]{4}", value) else None
 
 
+def safe_currency(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Z]{3}", value) else None
+
+
 SCHEMA = fields(kind={"type":"string", "enum":KINDS}, service=STRING, category=STRING, reason=STRING,
                 ambiguous=BOOLEAN, identified=BOOLEAN,
                 plans={"type":"array", "items":fields(service=STRING, amount=STRING, currency=STRING,
@@ -294,10 +298,9 @@ class OpenAIResearch:
         urls = sorted({url for url in public.get("sources", []) if source_url(merchant, url)})[:8]
         plans = [{key:plan.get(key) for key in ("service", "amount", "currency", "cadence", "unrestricted", "source")}
                  for plan in public.get("plans", []) if isinstance(plan, dict) and plan.get("source") in urls][:12]
-        currency = observed["currency"]
         cadence = observed["cadence"]
         inputs = {"merchant":merchant, "payment":{"amount":format(Decimal(observed["amount"]) / 100, ".2f"),
-                   "currency":currency if isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency) else None,
+                   "currency":safe_currency(observed["currency"]),
                    "cadence":cadence if cadence in CADENCES else None},
                   "public_research":{"reason":public.get("reason"), "plans":plans, "sources":urls} if urls else None}
         if merchant in MERCHANTS:

@@ -6,9 +6,11 @@ from collections import defaultdict
 from datetime import date
 from itertools import pairwise
 
-from openai_subscription_research import safe_bank_category, safe_mcc
+from openai_subscription_research import safe_bank_category, safe_currency, safe_mcc
+from spending import BANK_KINDS
 
 PAN = re.compile(r"\d(?:[\W_]*\d){11,}")
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def normalize_text(value):
@@ -16,13 +18,22 @@ def normalize_text(value):
     return " ".join("".join(char for char in normalized if unicodedata.category(char) != "Cf").split())
 
 
+def safe_date(value):
+    return value if isinstance(value, str) and ISO_DATE.fullmatch(value) else None
+
+
 class PaymentDetailContext:
     def __init__(self, accounts, linked_payments):
         from subscription_forecast import paid_rows
 
-        names = {normalize_text(name) for name in accounts if name}
-        alternatives = "|".join(re.escape(name) for name in sorted(names - {""}, key=lambda name: (-len(name), name)))
-        self.account_pattern = re.compile(alternatives, re.IGNORECASE) if alternatives else None
+        names = {normalize_text(name).casefold() for name in accounts if name} - {""}
+        alternatives = []
+        for name in sorted(names, key=lambda value: (-len(value), value)):
+            alternatives.append(re.escape(name))
+            words = re.findall(r"[^\W_]+", name)
+            if len(words) > 1:
+                alternatives.append(r"(?<!\w)" + r"[\W_]+".join(re.escape(word) for word in words) + r"(?!\w)")
+        self.account_pattern = re.compile("|".join(alternatives)) if alternatives else None
         self.segments = defaultdict(list)
         for key, payments in linked_payments.items():
             paid = paid_rows(payments)
@@ -39,7 +50,11 @@ class PaymentDetailContext:
     def redact(self, value):
         value = normalize_text(value)
         if self.account_pattern is not None:
-            value = self.account_pattern.sub("[счёт скрыт]", value)
+            folded = value.casefold()
+            offsets = [index for index, char in enumerate(value) for _ in char.casefold()]
+            for match in reversed(list(self.account_pattern.finditer(folded))):
+                start, end = offsets[match.start()], offsets[match.end() - 1] + 1
+                value = value[:start] + "[счёт скрыт]" + value[end:]
         return PAN.sub("[номер карты скрыт]", value)
 
     def adjacent(self, key, paid):
@@ -60,8 +75,12 @@ class PaymentDetailContext:
         return sorted(results, key=lambda item: (item["gap_days"], -item["distinct_days"], item["interval_days"]))[:2]
 
     def details(self, key, paid):
-        debits = [{"date":payment["date"], "posted":payment.get("posted"), "description":self.redact(payment["label"])[:300],
-                   "amount_minor":-payment["cents"], "currency":payment["currency"],
-                   "bank_category":safe_bank_category(payment.get("bankCategory")), "mcc":safe_mcc(payment.get("mcc")),
-                   "bank_kind":payment.get("bankKind")} for payment in paid[-64:]]
+        debits = []
+        for payment in paid[-64:]:
+            kind = payment.get("bankKind")
+            debits.append({"date":safe_date(payment["date"]), "posted":safe_date(payment.get("posted")),
+                           "description":self.redact(payment["label"])[:300],
+                           "amount_minor":-payment["cents"], "currency":safe_currency(payment["currency"]),
+                           "bank_category":safe_bank_category(payment.get("bankCategory")), "mcc":safe_mcc(payment.get("mcc")),
+                           "bank_kind":kind if kind in BANK_KINDS.values() else None})
         return {"debits":debits, "adjacent_same_amount_segments":self.adjacent(key, paid)}

@@ -57,11 +57,14 @@ def candidate_inputs(db, key=None):
 
     detailed = payment_details_enabled(db)
     payments = linked_payments(db, None if detailed else key)
-    detail_context = None
+    related = {}
     if detailed:
-        accounts = (row[0] for row in db.execute("SELECT DISTINCT account FROM operation WHERE account<>''"))
-        detail_context = PaymentDetailContext(accounts, payments)
-    return payments, {"allow_clean_labels":merchant_labels_enabled(db), "detail_context":detail_context}
+        excluded = {row[0] for row in db.execute("SELECT id FROM decision UNION SELECT series FROM subscription_review WHERE manual=1")}
+        related = {key:items for key,items in payments.items() if key not in excluded}
+    accounts = (row[0] for row in db.execute("SELECT DISTINCT account FROM operation WHERE account<>''"))
+    text_filter = PaymentDetailContext(accounts, related)
+    return payments, {"allow_clean_labels":merchant_labels_enabled(db), "text_filter":text_filter,
+                      "detail_context":text_filter if detailed else None}
 
 
 def series_context(paid):
@@ -82,7 +85,7 @@ def feature_hash(fields):
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def current_candidate(row, payments, *, allow_clean_labels=False, detail_context=None):
+def current_candidate(row, payments, *, allow_clean_labels=False, text_filter=None, detail_context=None):
     from subscription_forecast import paid_rows
 
     if row["status"] is not None or row["manual"]:
@@ -93,6 +96,8 @@ def current_candidate(row, payments, *, allow_clean_labels=False, detail_context
     merchant = public_merchant(row["label"])
     if merchant is None and allow_clean_labels:
         merchant = clean_merchant(row["label"])
+    if merchant is not None and text_filter is not None and text_filter.redact(merchant) != merchant:
+        merchant = None
     latest = paid[-1]
     observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
                 "series":series_context(paid)}
@@ -100,8 +105,6 @@ def current_candidate(row, payments, *, allow_clean_labels=False, detail_context
     feature = feature_hash([version, merchant, observed])
     if detail_context is not None:
         strict_feature = feature
-        if merchant is not None and detail_context.redact(merchant) != merchant:
-            merchant = None
         observed["payment_details"] = detail_context.details(row["id"], paid)
         feature = feature_hash([5, merchant, observed])
         return {"merchant":merchant, "feature":feature, "observed":observed, "strict_feature":strict_feature}
@@ -137,6 +140,8 @@ def enqueue_pending(db, now=None):
                 WHERE subscription_ai_job.state='obsolete'""",
             (key,candidate["feature"],merchant,now,now))
         inserted += cursor.rowcount
+        if cursor.rowcount and options["detail_context"] is not None:
+            db.execute("UPDATE subscription_review SET version=version+1 WHERE series=?", (key,))
     return inserted
 
 
@@ -248,8 +253,9 @@ def legacy_decision(item, row, candidate, jobs, *, allow_clean_labels):
     return v1 if v1 is not None and v1["state"] == "determined" else None
 
 
-def decorate_candidate(item, row, jobs, *, allow_clean_labels=False, detail_context=None):
-    candidate = current_candidate(row, item["payments"], allow_clean_labels=allow_clean_labels, detail_context=detail_context)
+def decorate_candidate(item, row, jobs, *, allow_clean_labels=False, text_filter=None, detail_context=None):
+    candidate = current_candidate(row, item["payments"], allow_clean_labels=allow_clean_labels,
+                                  text_filter=text_filter, detail_context=detail_context)
     if candidate is None:
         return item
     job = jobs.get((item["id"], candidate["feature"]))

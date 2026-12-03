@@ -10,7 +10,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
 from spending import coverage_for, is_charge, is_estimate
-from subscription_ai import candidate_inputs, candidate_jobs, decorate_candidate
+from subscription_ai import candidate_inputs, candidate_jobs, decorate_candidate, enqueue_pending, payment_details_enabled
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
@@ -73,6 +73,8 @@ def mark_manual_decision(db, key, status):
     db.execute("""INSERT INTO subscription_review (series,version,protected,kind,edited_at) VALUES (?,2,1,?,?)
         ON CONFLICT(series) DO UPDATE SET protected=1,kind=coalesce(subscription_review.kind,excluded.kind),
         version=subscription_review.version+1,edited_at=excluded.edited_at""", (key, kind, timestamp()))
+    if payment_details_enabled(db):
+        enqueue_pending(db)
 
 
 def timestamp():
@@ -218,6 +220,8 @@ def save_subscription_review(db, data):
         fingerprint = evidence_fingerprint(linked_payments(db, key)[key], descriptor)
         db.execute(f"""UPDATE subscription_review SET protected=1,version=version+1,fingerprint=?,edited_at=?
             {',' + changes if changes else ''} WHERE series=?""", (fingerprint, timestamp(), *fields.values(), key))
+        if (decide or action in {"link", "unlink"}) and payment_details_enabled(db):
+            enqueue_pending(db)
         response = subscription_review(db, key)
     return response
 
