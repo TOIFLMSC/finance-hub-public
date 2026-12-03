@@ -1,0 +1,141 @@
+"""Schedule broker history work separately from HTTP reads and valuation refreshes."""
+
+import sqlite3
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+
+from invest_client import READ_ONLY, InvestError, read_only_accounts, utc_text
+from invest_sync import SUPPORTED_TYPES
+
+
+class InvestHistory:
+    def __init__(self, ledger, market, client_factory, *, clock=lambda: datetime.now(UTC)):
+        self.ledger = ledger
+        self.market = market
+        self.client_factory = client_factory
+        self.clock = clock
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="finance-hub-history")
+        self._lock = threading.Lock()
+        self._work = OrderedDict()
+        self._account_locks = {}
+        self._stop = threading.Event()
+
+    def close(self):
+        self._stop.set()
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+    def status(self, kind, scope=None, start=None, end=None):
+        with self._lock:
+            return self._work.get((kind, scope, start, end), {"state": "idle"}).copy()
+
+    def request_operations(self, account):
+        return self._submit(("operations", account, None, None), self._load_operations, account)
+
+    def request_market(self, instrument, start, end):
+        return self._submit(("market", instrument, start, end), self.market.refresh, instrument, start, end)
+
+    def request_report(self, account, start, end):
+        return self._submit(("report", account, start, end), self._load_report, account, start, end)
+
+    def _submit(self, key, action, *args):
+        with self._lock:
+            current = self._work.get(key)
+            if current and current["state"] == "loading":
+                return current.copy()
+            if self._stop.is_set():
+                return {"state": "error", "reason": "service_stopping"}
+            if sum(item["state"] == "loading" for item in self._work.values()) >= 8:
+                return {"state": "busy", "reason": "history_queue_full"}
+            if len(self._work) >= 64:
+                expired = next(k for k, item in self._work.items() if item["state"] != "loading")
+                self._work.pop(expired)
+            current = {"state": "loading", "scope": key[1]}
+            self._work[key] = current
+            self._work.move_to_end(key)
+            try:
+                self._executor.submit(self._run, key, action, args)
+            except RuntimeError:
+                current = {"state": "error", "reason": "service_stopping", "scope": key[1]}
+                self._work[key] = current
+            return current.copy()
+
+    def _run(self, key, action, args):
+        kind, scope, _, _ = key
+        status = {"state": "error", "reason": "unexpected_error"}
+        try:
+            client = self.client_factory()
+            if client is None:
+                raise InvestError("disconnected")
+            result = action(client, *args)
+            if kind == "operations":
+                status = result
+            else:
+                status = {"state": result.get("state", "ready"), "reason": result.get("reason")}
+        except InvestError as error:
+            status = {"state": "error", "reason": error.code}
+        except sqlite3.Error:
+            status = {"state": "error", "reason": "storage_unavailable"}
+        finally:
+            with self._lock:
+                self._work[key] = status | {"scope": scope}
+
+    @staticmethod
+    def _accounts(client, selected):
+        accounts = client.get_accounts()
+        read_only_accounts(accounts)
+        allowed = {account.id: account for account in accounts if account.access == READ_ONLY
+                   and account.type in SUPPORTED_TYPES and account.status in {"ACCOUNT_STATUS_OPEN", "ACCOUNT_STATUS_CLOSED"}}
+        if selected is None:
+            return allowed.values()
+        if selected not in allowed:
+            raise InvestError("account_not_available")
+        return [allowed[selected]]
+
+    def _load_operations(self, client, selected):
+        accounts = self._accounts(client, selected)
+        failures = []
+        complete = 0
+        for account in accounts:
+            try:
+                with self._lock:
+                    account_lock = self._account_locks.setdefault(account.id, threading.Lock())
+                with account_lock:
+                    self._load_account_history(client, account)
+            except InvestError as error:
+                failures.append({"account": account.id, "reason": error.code})
+            else:
+                complete += 1
+        if failures:
+            return {"state": "partial" if complete else "error", "reason": failures[0]["reason"],
+                    "failures": failures}
+        return {"state": "ready" if complete else "empty", "reason": None}
+
+    def _load_account_history(self, client, account):
+        if not account.opened_at:
+            raise InvestError("opening_date_unknown")
+        beginning = datetime.fromisoformat(utc_text(account.opened_at))
+        current = self.clock()
+        if account.status == "ACCOUNT_STATUS_CLOSED":
+            if not account.closed_at:
+                raise InvestError("closing_date_unknown")
+            current = min(current, datetime.fromisoformat(utc_text(account.closed_at)))
+        if current < beginning:
+            raise InvestError("invalid_account_period")
+        while not self._stop.is_set():
+            start = max(beginning, current - timedelta(days=30))
+            fetched = client.fetch_operations(account.id, start.isoformat(), current.isoformat())
+            outcome = self.ledger.merge(account.id, fetched)
+            if outcome.state != "complete":
+                raise InvestError(outcome.reason)
+            if start == beginning:
+                return
+            current = start
+            if self._stop.wait(0.35):
+                break
+        raise InvestError("service_stopping")
+
+    def _load_report(self, client, account, start, end):
+        self._accounts(client, account)
+        return self.market.refresh_report(client, account, start, end)

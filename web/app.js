@@ -3,6 +3,7 @@ const view = document.querySelector("#view");
 const dialog = document.querySelector("dialog");
 const notice = document.querySelector("#notice");
 const investments = globalThis.financeInvestments;
+const journalUI = globalThis.financeJournal;
 const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
 const money = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:2, signDisplay:"negative"});
 const monthName = new Intl.DateTimeFormat("ru-RU", {month:"long", year:"numeric", timeZone:"UTC"});
@@ -20,6 +21,8 @@ let month = "", account = "", category = "", queue = "candidate", confidence = "
 let openedSeries = null;
 let investState = {overview:null, routeKey:null};
 let investRequest = 0, investPendingRoute = null, investManual = false, investManualError = false;
+let journalFilters = journalUI?.defaultFilters(), journalError = "";
+let marketInstrument = null, marketPending = false;
 const pageSize = 30;
 const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
 function isExpenseCategory(op) {
@@ -95,7 +98,8 @@ function renderNavigation(section) {
   byId("spend-controls").hidden = isInvest;
   for(const a of document.querySelectorAll("nav a")) {
     const primary = Boolean(a.closest(".topbar"));
-    const current = primary ? (isInvest ? "#invest" : "#spend") : "#" + section;
+    const isJournal = isInvest && investments.readRoute(location.hash).journal;
+    const current = primary ? (isInvest ? "#invest" : "#spend") : isJournal ? "#invest/operations" : "#" + section;
     if (a.hash === current) {
       a.setAttribute("aria-current", primary && section === "subscriptions" ? "location" : "page");
     } else {
@@ -108,7 +112,7 @@ function render() {
   renderNavigation(route.section);
   if (route.section === "invest") {
     const saved = investState.routeKey === location.hash ? investState : {overview:investState.overview};
-    investments.renderInvestments(view, {...saved, route});
+    investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError});
     return;
   }
   view.innerHTML = route.section === "subscriptions" ? subscriptions() : spending();
@@ -127,16 +131,38 @@ async function readInvestPortfolio(account) {
   return response.json();
 }
 
+async function readJournal(filters) {
+  const response = await fetch("/api/invest/operations?" + journalUI.query(filters));
+  if (!response.ok) throw Error("Unable to load investment journal");
+  return response.json();
+}
+
+async function readJournalReport(filters) {
+  if (!filters.account) return null;
+  const query = journalUI.query(filters, ["account","from","to"]);
+  const response = await fetch("/api/invest/report?" + query);
+  return response.ok ? response.json() : null;
+}
+
 async function updateInvestments() {
   const routeKey = location.hash;
   const route = investments.readRoute(routeKey);
-  if (route.section !== "invest" || investPendingRoute === routeKey || dialog.open) return;
+  const filters = route.journal ? {...journalFilters} : null;
+  const requestKey = filters ? routeKey + "|" + journalUI.query(filters) : routeKey;
+  if (route.section !== "invest" || investPendingRoute === requestKey || dialog.open) return;
   const request = ++investRequest;
-  investPendingRoute = routeKey;
+  investPendingRoute = requestKey;
   try {
     const overview = await readInvestOverview();
     let portfolio = null, portfolioError = false;
-    if (route.account) {
+    let journal = null, report = null;
+    if (route.journal) {
+      try {
+        [journal, report] = await Promise.all([readJournal(filters), readJournalReport(filters)]);
+      } catch {
+        journalError = "Данные журнала временно недоступны";
+      }
+    } else if (route.account) {
       try {
         portfolio = await readInvestPortfolio(route.account);
       } catch {
@@ -149,7 +175,7 @@ async function updateInvestments() {
     const waiting = ["loading", "disconnected"].includes(overview.state);
     if (route.account && !waiting && (known || overview.error) && !portfolio) portfolioError = true;
     const missing = Boolean(route.account && !portfolio && !portfolioError && !waiting);
-    const updated = {overview, routeKey, portfolio, missing, portfolioError};
+    const updated = {overview, routeKey, portfolio, missing, portfolioError, journal, report, filters};
     const changed = JSON.stringify(updated) !== JSON.stringify(investState);
     investState = updated;
     byId("invest-refresh").disabled = investManual || ["loading", "disconnected"].includes(overview.state);
@@ -172,6 +198,55 @@ async function updateInvestments() {
     }
   } finally {
     if (request === investRequest) investPendingRoute = null;
+  }
+}
+
+async function requestJournalWork(action) {
+  const filters = {...journalFilters};
+  const payload = action === "report" ? {account:filters.account, from:filters.from, to:filters.to}
+    : {account:filters.account};
+  const path = action === "report" ? "/api/invest/report" : "/api/invest/operations/refresh";
+  journalError = "";
+  try {
+    const response = await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    if (!response.ok) throw Error("Unable to start investment background work");
+  } catch {
+    journalError = action === "report" ? "Проверьте счёт и период до 31 дня." : "Не удалось запустить загрузку журнала.";
+  }
+  render();
+  await updateInvestments();
+}
+
+async function updateAssetMarket() {
+  const target = byId("invest-asset-market");
+  if (!marketInstrument || !target || !dialog.open || marketPending) return;
+  const uid = marketInstrument;
+  marketPending = true;
+  try {
+    const filters = {...journalUI.defaultFilters(), instrument:uid};
+    const response = await fetch("/api/invest/market?" + journalUI.query(filters, ["instrument","from","to"]));
+    if (!response.ok) throw Error("Unable to load market data");
+    const markup = journalUI.renderMarket(await response.json());
+    if (dialog.open && uid === marketInstrument && target.innerHTML !== markup) target.innerHTML = markup;
+  } catch {
+    if (dialog.open && uid === marketInstrument) target.textContent = "Рыночные данные временно недоступны.";
+  } finally {
+    marketPending = false;
+  }
+}
+
+async function requestAssetMarket(uid) {
+  const target = byId("invest-asset-market");
+  const filters = {...journalUI.defaultFilters(), instrument:uid};
+  marketInstrument = uid;
+  try {
+    const response = await fetch("/api/invest/market",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({instrument:uid, from:filters.from, to:filters.to})});
+    if (!response.ok) throw Error("Unable to request market data");
+    await updateAssetMarket();
+  } catch {
+    marketInstrument = null;
+    if (target) target.textContent = "Не удалось запросить котировки.";
   }
 }
 
@@ -245,16 +320,35 @@ document.addEventListener("click",e=>{
     const position = investState.portfolio?.positions?.[Number(d.investAsset)];
     if (!position) return;
     byId("details").innerHTML = investments.assetDetails(position);
+    marketInstrument = null;
     dialog.showModal();
+    byId("invest-market-request")?.addEventListener("click", () => requestAssetMarket(position.instrumentUid));
   }
+  else if(b.id==="invest-journal-refresh")requestJournalWork("operations");
+  else if(b.id==="invest-report-request")requestJournalWork("report");
+  else if(d.investPage){journalFilters.page=d.investPage;updateInvestments();}
   else if(d.series)showSeries(d.series);
   else if(d.status)saveDecision(d.status);
   else if(d.queue){queue=d.queue;render();view.querySelector('[data-queue="'+queue+'"]').focus();}
   else if(d.page){page+=Number(d.page);render();byId("journal").scrollIntoView();}
   else if(d.category){category=d.category;ledgerMode="spend";page=0;render();byId("journal").scrollIntoView();}
 });
+document.addEventListener("submit", event => {
+  if (event.target.id !== "invest-journal-filters") return;
+  event.preventDefault();
+  const data = new FormData(event.target);
+  const account = String(data.get("account") || "");
+  journalFilters = {...Object.fromEntries(data), account, page:"1"};
+  journalError = "";
+  const next = account ? "#invest/operations/" + encodeURIComponent(account) : "#invest/operations";
+  if (location.hash !== next) location.hash = next;
+  else updateInvestments();
+});
 window.addEventListener("hashchange",()=>{
   if(dialog.open)dialog.close();
+  marketInstrument = null;
+  const route = investments.readRoute(location.hash);
+  if (route.journal) journalFilters = {...journalFilters, account:route.account || "", page:"1"};
   notice.textContent="";
   render();
   updateInvestments();
@@ -328,9 +422,12 @@ async function updateSync(manual = false) {
 byId("refresh").addEventListener("click", () => updateSync(true));
 byId("invest-refresh").addEventListener("click", refreshInvestments);
 const initialSection = investments.readRoute(location.hash).section;
+const initialRoute = investments.readRoute(location.hash);
+if (initialRoute.journal) journalFilters.account = initialRoute.account || "";
 renderNavigation(initialSection);
 if (initialSection === "invest") render();
 updateInvestments();
 updateSync();
 setInterval(updateInvestments, 1800);
+setInterval(updateAssetMarket, 2200);
 setInterval(() => updateSync(), 10000);

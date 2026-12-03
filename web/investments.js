@@ -69,10 +69,13 @@ globalThis.financeInvestments = (() => {
   function readRoute(hash) {
     if (hash === "#subscriptions") return {section:"subscriptions"};
     if (hash === "#invest") return {section:"invest", account:null};
+    if (hash === "#invest/operations") return {section:"invest", journal:true, account:null};
     if (hash.startsWith("#invest/")) {
       try {
-        const account = decodeURIComponent(hash.slice("#invest/".length));
-        return account ? {section:"invest", account} : {section:"invest", invalid:true};
+        const journal = hash.startsWith("#invest/operations/");
+        const prefix = journal ? "#invest/operations/" : "#invest/";
+        const account = decodeURIComponent(hash.slice(prefix.length));
+        return account ? {section:"invest", account, journal} : {section:"invest", invalid:true};
       } catch {
         return {section:"invest", invalid:true};
       }
@@ -163,7 +166,7 @@ globalThis.financeInvestments = (() => {
       ${asOf ? `<p class="note">Снимок Т‑Инвестиций · ${asOf} МСК</p>` : ""}
       ${portfolio.state === "ready" ? `<p class="note">За день по данным брокера · ${amount(portfolio.daily?.amount)}
         ${validNumber(portfolio.daily?.percent) ? ` (${numberText(portfolio.daily.percent)}%)` : ""}</p>` : ""}
-      ${portfolio.state === "closed" ? '<p class="note">Архив операций появится после подключения журнала.</p>' : ""}
+      <a class="invest-back space" href="#invest/operations/${escape(encodeURIComponent(portfolio.id))}">${portfolio.state === "closed" ? "Архив операций" : "Журнал этого счёта"}</a>
       <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>
       <article class="panel space"><h3>Позиции</h3>${renderPositions(portfolio.positions)}</article>`;
   }
@@ -183,8 +186,11 @@ globalThis.financeInvestments = (() => {
       ${overview.error ? `<p class="note invest-source-error" role="status">${reasonText(overview.error)}</p>` : ""}
       ${coverage}
       <section class="invest-section">
-        ${detail ? '<a class="invest-back" href="#invest">← Все портфели</a>' : "<h2>Портфели</h2>"}
-        ${detail ? renderPortfolio(state) : renderCards(overview)}
+        ${state.route.journal ? globalThis.financeJournal.renderJournal({
+          accounts:overview.accounts || [], filters:state.filters, journal:state.journal,
+          report:state.report, requestError:state.journalError,
+        }) : `${detail ? '<a class="invest-back" href="#invest">← Все портфели</a>' : "<h2>Портфели</h2>"}
+        ${detail ? renderPortfolio(state) : renderCards(overview)}`}
       </section></div>`;
   }
 
@@ -192,7 +198,8 @@ globalThis.financeInvestments = (() => {
     return `<h2 id="dialog-title">${escape(positionName(position))}</h2>
       <dl class="invest-facts"><div><dt>Количество</dt><dd>${numberText(position.quantity)}</dd></div>
       <div><dt>Цена</dt><dd>${amount(position.currentPrice)}</dd></div>
-      <div><dt>Оценка позиции</dt><dd>${amount(position.marketValue)}</dd></div></dl>`;
+      <div><dt>Оценка позиции</dt><dd>${amount(position.marketValue)}</dd></div></dl>
+      ${position.instrumentUid ? '<button type="button" class="light space" id="invest-market-request">Загрузить котировки и события</button><section id="invest-asset-market" class="space"></section>' : ""}`;
   }
 
   return {readRoute, renderInvestments, assetDetails};

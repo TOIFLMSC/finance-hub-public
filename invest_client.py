@@ -4,6 +4,7 @@ import json
 import re
 import ssl
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -18,6 +19,12 @@ HTTP_FAILURES = {401: "invalid_token", 403: "access_denied", 408: "timeout", 429
 INTEGER = re.compile(r"-?[0-9]{1,19}")
 CURRENCY = re.compile(r"[A-Za-z]{3}")
 TOKEN = re.compile(r"[!-~]{1,4096}")
+METHODS = {
+    "UsersService/GetAccounts", "OperationsService/GetPortfolio", "OperationsService/GetPositions",
+    "OperationsService/GetOperationsByCursor", "OperationsService/GetBrokerReport",
+    "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
+    "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
+}
 
 
 class InvestError(Exception):
@@ -49,6 +56,94 @@ class Portfolio:
     daily_amount: dict[str, str] | None
     daily_relative: Decimal | None
     positions: list[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class OperationWindow:
+    start: str
+    end: str
+    items: tuple[dict, ...]
+    error: str | None = None
+
+
+def utc_text(value):
+    if not isinstance(value, str):
+        raise InvestError("invalid_date")
+    try:
+        stamped = datetime.fromisoformat(value)
+    except ValueError:
+        raise InvestError("invalid_date") from None
+    if stamped.tzinfo is None:
+        raise InvestError("invalid_date")
+    return stamped.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def quantity_text(value):
+    return decimal_text(quotation(value if isinstance(value, dict) else {"units": value}))
+
+
+def parse_operation(row, account_id):
+    fields = text_fields(row, "id", "brokerAccountId", "parentOperationId", "type", "state", "date",
+                         "instrumentUid", "figi", "assetUid", "positionUid", "cancelDateTime", "cancelReason",
+                         "name", "description", "ticker", "exchange", "instrumentType")
+    if fields.get("brokerAccountId", account_id) != account_id or not all(fields.get(k) for k in ("id", "type", "date")):
+        raise InvestError("invalid_response")
+    fields["sourceDate"] = fields["date"]
+    fields["date"] = utc_text(fields["date"])
+    fields["state"] = fields.get("state", "OPERATION_STATE_UNSPECIFIED")
+    for key in ("payment", "price", "commission", "accruedInt"):
+        value = row.get(key)
+        if value is not None and value != {}:
+            fields[key] = money(value)
+    for key in ("quantity", "quantityRest", "quantityDone"):
+        if row.get(key) is not None:
+            fields[key] = quantity_text(row[key])
+    trades = row.get("tradesInfo")
+    if trades is not None:
+        if not isinstance(trades, dict):
+            raise InvestError("invalid_response")
+        fields["trades"] = [parse_trade(trade) for trade in rows(trades, "trades")]
+    return fields
+
+
+def parse_trade(row):
+    trade = text_fields(row, "num", "date")
+    if "date" in trade:
+        trade["date"] = utc_text(trade["date"])
+    if row.get("quantity") is not None:
+        trade["quantity"] = quantity_text(row["quantity"])
+    for key in ("price", "yield"):
+        if row.get(key):
+            trade[key] = money(row[key])
+    if row.get("yieldRelative") is not None:
+        trade["yieldRelative"] = quantity_text(row["yieldRelative"])
+    return trade
+
+
+def require_dict(value):
+    if not isinstance(value, dict):
+        raise InvestError("invalid_response")
+    return value
+
+
+def report_error(error):
+    if error.code not in (400, 404):
+        return None
+    header = error.headers.get("x-error-code") if error.headers else None
+    try:
+        payload = json.loads(error.read(8192))
+    except (ValueError, OSError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    code = str(payload.get("code"))
+    message = str(payload.get("message", "")).strip().lower()
+    supplied = {code, header, message.partition(":")[0].strip()}
+    if "30058" in supplied or (code == "3" and "task not completed yet" in message):
+        return "report_pending"
+    if "50007" in supplied or (code == "5" and "task not found" in message):
+        return "report_task_missing"
+    return None
 
 
 def read_only_accounts(accounts):
@@ -143,6 +238,8 @@ class InvestClient:
         return build_opener(HTTPSHandler(context=context), NoRedirect())
 
     def _post(self, method, payload):
+        if method not in METHODS:
+            raise InvestError("unsupported_method")
         request = Request(BASE_URL + method, data=json.dumps(payload).encode(), method="POST",
                           headers={"Authorization": "Bearer " + self._token, "Content-Type": "application/json",
                                    "Accept": "application/json"})
@@ -153,8 +250,9 @@ class InvestClient:
                 raise InvestError("invalid_response")
             parsed = json.loads(body)
         except HTTPError as error:
+            domain_error = report_error(error) if method == "OperationsService/GetBrokerReport" else None
             error.close()
-            raise InvestError(HTTP_FAILURES.get(error.code, "unavailable")) from None
+            raise InvestError(domain_error or HTTP_FAILURES.get(error.code, "unavailable")) from None
         except TimeoutError:
             raise InvestError("timeout") from None
         except URLError as error:
@@ -209,3 +307,130 @@ class InvestClient:
         return {"money": [money(row) for row in rows(result, "money")],
                 "blocked": [money(row) for row in rows(result, "blocked")],
                 "state": "loading" if loading else "ready"}
+
+    def fetch_operations(self, account_id, start_utc, end_utc, *, limit=200):
+        start, end = utc_text(start_utc), utc_text(end_utc)
+        if not 3 <= limit <= 1000 or start > end:
+            raise InvestError("invalid_window")
+        query = {"accountId": account_id, "from": start, "to": end, "limit": limit,
+                 "withoutCommissions": False, "withoutTrades": False, "withoutOvernights": False}
+        cursors = set()
+        items = {}
+        try:
+            for _ in range(500):
+                result = self._post("OperationsService/GetOperationsByCursor", dict(query))
+                if result and not {"items", "hasNext", "nextCursor"}.intersection(result):
+                    raise InvestError("invalid_response")
+                for row in rows(result, "items"):
+                    item = parse_operation(row, account_id)
+                    if not start <= item["date"] <= end:
+                        continue
+                    previous = items.setdefault(item["id"], item)
+                    if previous != item:
+                        raise InvestError("operation_changed_during_read")
+                has_next = result.get("hasNext", False)
+                if not isinstance(has_next, bool):
+                    raise InvestError("invalid_response")
+                if not has_next:
+                    return OperationWindow(start, end, tuple(items.values()))
+                cursor = result.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise InvestError("repeated_cursor")
+                cursors.add(cursor)
+                query["cursor"] = cursor
+        except InvestError as error:
+            return OperationWindow(start, end, (), error.code)
+        return OperationWindow(start, end, (), "operation_page_limit")
+
+    def get_instrument(self, uid):
+        fields = self._post("InstrumentsService/GetInstrumentBy", {"idType": "INSTRUMENT_ID_TYPE_UID", "id": uid})
+        item = require_dict(fields.get("instrument"))
+        result = text_fields(item, "uid", "figi", "ticker", "classCode", "name", "currency", "instrumentType",
+                             "instrumentKind", "first1dayCandleDate")
+        if result.pop("uid", None) != uid:
+            raise InvestError("invalid_response")
+        kind = result.get("instrumentType", "").lower()
+        if not kind:
+            kind = result.get("instrumentKind", "").removeprefix("INSTRUMENT_TYPE_").lower()
+        return result | {"id": uid, "kind": kind, "priceUnit": "points" if kind in {"bond", "futures"} else "money",
+                         "nominal": optional(item, "nominal", money)}
+
+    def get_daily_candles(self, instrument, start, end):
+        result = self._post("MarketDataService/GetCandles", {
+            "instrumentId": instrument["id"], "from": start, "to": end, "interval": "CANDLE_INTERVAL_DAY",
+        })
+        currency = result.get("priceCurrency") or instrument.get("currency")
+        if not isinstance(currency, str) or not CURRENCY.fullmatch(currency):
+            currency = None
+        candles = []
+        for row in rows(result, "candles"):
+            if row.get("isComplete") is not True:
+                continue
+            prices = {side: decimal_text(quotation(row[side])) for side in ("open", "high", "low", "close")
+                      if row.get(side) is not None}
+            if "close" not in prices:
+                raise InvestError("invalid_response")
+            candles.append({"time": utc_text(row.get("time")), "currency": currency.upper() if currency else None,
+                            "unit": instrument["priceUnit"], "source": "t-invest-rest"} | prices)
+        return candles
+
+    def get_issuer_events(self, instrument, start, end):
+        if instrument["kind"] == "bond":
+            method, field, day, payment, kind = ("InstrumentsService/GetBondCoupons", "events", "couponDate",
+                                                  "payOneBond", "coupon")
+        elif instrument["kind"] == "share":
+            method, field, day, payment, kind = ("InstrumentsService/GetDividends", "dividends", "paymentDate",
+                                                  "dividendNet", "dividend")
+        else:
+            return []
+        result = self._post(method, {"instrumentId": instrument["id"], "from": start, "to": end})
+        events = []
+        for row in rows(result, field):
+            occurred = row.get(day)
+            reference = row.get("recordDate") if kind == "dividend" else occurred
+            if occurred and reference:
+                status = "canceled" if str(row.get("dividendType")).strip().lower() in {"cancelled","canceled"} else "announced"
+                events.append({"time": utc_text(occurred), "amount": optional(row, payment, money),
+                               "sourceTime": utc_text(reference),
+                               "kind": kind, "status": status, "source": "t-invest-rest"})
+        return events
+
+    def generate_report(self, account, start, end):
+        data = self._post("OperationsService/GetBrokerReport", {
+            "generateBrokerReportRequest": {"accountId": account, "from": start, "to": end},
+        })
+        detail = require_dict(data.get("generateBrokerReportResponse"))
+        task = detail.get("taskId")
+        if not isinstance(task, str) or not task:
+            raise InvestError("invalid_response")
+        return task
+
+    def read_report(self, task):
+        page = 1
+        index_base = None
+        export = []
+        while page <= 1000:
+            result = self._post("OperationsService/GetBrokerReport", {
+                "getBrokerReportRequest": {"taskId": task, "page": page},
+            })
+            response = require_dict(result.get("getBrokerReportResponse"))
+            if response.get("taskId", task) != task:
+                raise InvestError("invalid_response")
+            count = response.get("pagesCount", 0)
+            received = response.get("page", 0)
+            if type(count) is not int or type(received) is not int or not 0 <= count <= 1000:
+                raise InvestError("invalid_response")
+            if index_base is None:
+                if received not in (0, 1):
+                    raise InvestError("report_page_mismatch")
+                index_base, expected_pages = received, count
+            if count != expected_pages or received != page + index_base - 1:
+                raise InvestError("report_page_mismatch")
+            export.extend(rows(response, "brokerReport"))
+            if page >= count:
+                expected_items = response.get("itemsCount", len(export))
+                if type(expected_items) is not int or len(export) != expected_items:
+                    raise InvestError("report_item_count_mismatch")
+                return export
+            page += 1
+        raise InvestError("report_page_mismatch")

@@ -6,9 +6,11 @@ import {URL} from "node:url";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("./investments.js", import.meta.url), "utf8");
+const journalSource = readFileSync(new URL("./invest-journal.js", import.meta.url), "utf8");
 const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const context = vm.createContext({});
 vm.runInContext(source, context);
+vm.runInContext(journalSource, context);
 const {readRoute, renderInvestments} = context.financeInvestments;
 
 const price = (value, currency = "RUB") => ({value, currency});
@@ -56,6 +58,47 @@ test("direct links and unknown account keep an explicit route", () => {
   assert.match(unknown, /href="#invest"/);
 });
 
+test("journal links retain account scope and CSV uses the same filters as the table", () => {
+  const route = readRoute("#invest/operations/closed%2Faccount");
+  assert.equal(route.account, "closed/account");
+  assert.equal(route.journal, true);
+  const filters = {account:route.account, from:"2026-06-01", to:"2026-06-30",
+    instrument:"synthetic", kind:"OPERATION_TYPE_COUPON", state:"OPERATION_STATE_EXECUTED", page:"1"};
+  const body = render("#invest/operations/closed%2Faccount", {filters, journal:{
+    rows:[{date:"2026-06-12T09:30:00Z", type:"OPERATION_TYPE_COUPON", state:"OPERATION_STATE_EXECUTED",
+      payment:price("21.50")}], coverage:[], total:1, limit:50, refresh:{state:"ready"},
+  }});
+  assert.match(body, /Журнал операций/);
+  assert.match(body, /Купон/);
+  assert.match(body, /operations\.csv\?[^"]*account=closed%2Faccount[^"]*kind=OPERATION_TYPE_COUPON/);
+  assert.match(body, /Брокерский отчёт/);
+});
+
+test("applying a filter updates CSV URL even when the table stays empty", async () => {
+  const elements = new Map(), handlers = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {addEventListener(){}});
+    return elements.get(id);
+  };
+  const document = {querySelector:element, getElementById:element, querySelectorAll:() => [],
+    addEventListener:(name, handler) => handlers.set(name, handler)};
+  const browser = vm.createContext({document, window:{addEventListener(){}}, location:{hash:"#invest/operations"},
+    FormData:class {constructor(element) { return new Map(Object.entries(element.fields)); }},
+    fetch:async url=>({ok:true,json:async()=>url==="/api/invest/overview" ? overview
+      : {rows:[],coverage:[],total:0,limit:50,refresh:{state:"idle"},operations:[],series:[]}}),
+    setInterval(){}});
+  vm.runInContext(source, browser);
+  vm.runInContext(journalSource, browser);
+  vm.runInContext(app, browser);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(element("#view").innerHTML, /kind=OPERATION_TYPE_BUY/);
+  handlers.get("submit")({preventDefault(){}, target:{id:"invest-journal-filters", fields:{
+    from:"2026-04-01",to:"2026-04-30",account:"",kind:"OPERATION_TYPE_BUY",
+  }}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(element("#view").innerHTML, /operations\.csv\?[^"]*from=2026-04-01[^"]*kind=OPERATION_TYPE_BUY/);
+});
+
 test("partial and stale states distinguish unavailable amounts and preserved totals", () => {
   const partial = render("#invest", {overview:{state:"partial", total:null, accounts:[],
     coverage:{known:2, assessed:1, excluded:[{id:"first", reason:"rate_limit"}]}}});
@@ -95,6 +138,7 @@ test("app opens a deep portfolio link while CSV polling leaves the investments v
   const browser = vm.createContext({document, window, location, fetch,
     setInterval:(handler, delay) => timers.push({handler, delay})});
   vm.runInContext(source, browser);
+  vm.runInContext(journalSource, browser);
   vm.runInContext(app, browser);
   await new Promise(resolve => setImmediate(resolve));
   const before = get("#view").innerHTML;
@@ -129,6 +173,7 @@ async function openInvestmentApp(hash, responses) {
   const browser = vm.createContext({document, location:{hash}, window:{addEventListener(){}}, fetch,
     setInterval:(handler, delay) => intervals.set(delay, handler)});
   vm.runInContext(source, browser);
+  vm.runInContext(journalSource, browser);
   vm.runInContext(app, browser);
   await new Promise(resolve => setImmediate(resolve));
   return {view:element("#view"), status:element("invest-job-status"), poll:intervals.get(1800),
