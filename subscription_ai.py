@@ -125,7 +125,7 @@ def model_result(merchant, evidence):
     kind = evidence.get("kind")
     result = {"sources":sources, "explanation":public.get("reason", ""),
               "service":public.get("service", "")[:120], "category":public.get("category", "")[:120]}
-    if kind not in KINDS or kind == "unknown" or not result["explanation"]:
+    if kind not in KINDS or kind == "unknown":
         return result | {"state":"needs_review", "reason":"model_uncertain"}
     return result | {"state":"determined", "kind":kind}
 
@@ -169,15 +169,40 @@ def apply_candidate_result(db, job, evidence):
     return save_candidate_result(db, job, result=result)
 
 
+def legacy_decision(item, row, jobs):
+    from subscription_forecast import paid_rows
+
+    paid = paid_rows(item["payments"])
+    latest = paid[-1]
+    merchant = public_merchant(row["label"])
+    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
+                "count":min(2, len({payment["date"] for payment in paid})),
+                "uniform":all((public_merchant(payment["label"]), payment["currency"], payment["cents"])
+                              == (merchant, latest["currency"], latest["cents"]) for payment in paid)}
+    fields = [1, merchant, row["confidence"], observed]
+    feature = hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    prior = jobs.get((item["id"], feature))
+    return prior if prior is not None and prior["state"] == "determined" else None
+
+
 def decorate_candidate(item, row, jobs, *, allow_clean_labels=False):
     candidate = current_candidate(row, item["payments"], allow_clean_labels=allow_clean_labels)
     if candidate is None:
         return item
     job = jobs.get((item["id"], candidate["feature"]))
+    refresh_state = job["state"] if job is not None else None
+    if refresh_state in {None, "queued", "running", "unavailable", "obsolete"}:
+        prior = legacy_decision(item, row, jobs)
+        if prior is not None:
+            job = prior
+        else:
+            refresh_state = None
     if job is None or job["state"] == "obsolete":
         return item
     details = json.loads(job["result"]) if job["result"] else {}
     item["ai"] = (details or {}) | {"state":job["state"], "checkedAt":datetime.fromtimestamp(job["updated"], UTC).isoformat()}
+    if refresh_state in {"queued", "running", "unavailable"}:
+        item["ai"]["refreshState"] = refresh_state
     if job["state"] == "determined":
         status = "confirmed" if details["kind"] == "subscription" else "rejected"
         item.update(kind=details["kind"], decisionSource="ai", status=status,

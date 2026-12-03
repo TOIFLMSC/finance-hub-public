@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -115,6 +116,12 @@ class CandidateAITests(unittest.TestCase):
         self.assertIsNone(clean_merchant("1234567890123456"))
         self.assertEqual(clean_merchant("Music Shop заказ ABC12345"),"Music Shop")
 
+    def test_cleaning_does_not_treat_person_names_or_free_text_as_merchant_names(self):
+        for text in ("Анна Сергеевна Петрова", "Иван Петров", "John Smith", "Фитнес для Анны Петровой",
+                     "Тренировка для Ани в понедельник", "SPIN STUDIO for John Smith", "GYM John Smith"):
+            with self.subTest(text=text):
+                self.assertIsNone(clean_merchant(text))
+
     def test_late_result_does_not_override_manual_decision(self):
         self.add_series("demo", "Spotify")
         self.enqueue()
@@ -188,6 +195,7 @@ class CandidateAITests(unittest.TestCase):
     def test_model_verdict_drives_the_result_without_a_local_price_filter(self):
         result = model_result("Spotify", EVIDENCE | {"plans":[OFFER | {"amount":"11.99"}]})
         self.assertEqual((result["state"],result["kind"]),("determined","subscription"))
+        self.assertEqual(model_result("Spotify", EVIDENCE | {"reason":""})["state"],"determined")
         uncertain = model_result("Spotify", EVIDENCE | {"kind":"unknown", "sources":["https://unrelated.example"]})
         self.assertEqual((uncertain["state"],uncertain["sources"]),("needs_review",[]))
 
@@ -203,6 +211,22 @@ class CandidateAITests(unittest.TestCase):
         self.assertTrue(self.worker.run_once())
         self.assertEqual(subscription_review(self.db,"demo")["decisionSource"],"ai")
         self.assertEqual(subscription_review(self.db,"owner")["decisionSource"],"manual")
+
+    def test_compatible_previous_decision_remains_visible_until_recalculated(self):
+        self.add_series("demo", "Spotify")
+        old_observed={"cadence":"месяц", "currency":"USD", "amount":1099, "count":2, "uniform":True}
+        legacy=hashlib.sha256(json.dumps([1,"Spotify","На проверку",old_observed],ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        old_result=json.dumps({"kind":"subscription", "category":"Музыка", "sources":[PUBLIC_URL]})
+        with self.db:
+            self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                VALUES ('demo',?,'Spotify','determined',1,1,?)""", (legacy,old_result))
+        self.assertEqual(subscription_review(self.db,"demo")["status"],"confirmed")
+        self.assertEqual(self.enqueue(),1)
+        pending=subscription_review(self.db,"demo")
+        self.assertEqual((pending["status"],pending["ai"]["refreshState"]),("confirmed","queued"))
+        self.provider.return_value=EVIDENCE | {"kind":"unknown"}
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual(subscription_review(self.db,"demo")["status"],"candidate")
 
     def test_provider_unavailable_preserves_data_and_retries_after_restart(self):
         self.add_series("demo", "Spotify")

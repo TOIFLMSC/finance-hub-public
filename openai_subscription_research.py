@@ -52,7 +52,13 @@ MERCHANT_TAIL = re.compile(r"(?:[•|;,\n\r]|https?://|\S+@\S+|\*{2,}|\b(?:ка�
 PERSON_OR_TRANSFER = re.compile(r"(?:\b(?:перевод|transfer|p2p|сбп|физлицо|заём|займ|кредит|счёт|получатель|отправитель|"
                                 r"recipient|sender|cardholder)\b|\bи\.?п\.?\s|"
                                 r"\b[а-яё]+(?:ов|ев|ин|ова|ева|ина|ский|ская)\s+[а-яё]\.?\s+[а-яё]\b|"
-                                r"\b[а-яё]+\s+[а-яё]+\s+[а-яё]+(?:ович|евич|овна|евна|инична)\b)", re.IGNORECASE)
+                                r"\b[а-яё]{2,}(?:ович|евич|овна|евна|инична)\b)", re.IGNORECASE)
+FREE_TEXT = re.compile(r"\b(?:для|кому|мне|от|из|в|на|for|from|to|via|paid|gift|personal)\b", re.IGNORECASE)
+BUSINESS = re.compile(r"\b(?:ооо|пао|зао|ао|llc|ltd|inc|corp|gmbh|shop|store|club|studio|gym|fitness|telecom|"
+                      r"спортзал|фитнес|клуб|студия|магазин|аптека|кинотеатр|кино|сервисы|связь|такси|кафе|"
+                      r"cafe|market|маркет|провайдер|subscription|подписка)\b", re.IGNORECASE)
+LEGAL_PREFIX = re.compile(r"(?:ооо|пао|зао|ао|llc|ltd|inc|corp|gmbh)", re.IGNORECASE)
+MERCHANT_DOMAIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{1,50}[a-z0-9])?\.(?:ru|com|net|org|io|ai|app|tv|club|shop)", re.IGNORECASE)
 
 
 def clean_merchant(label):
@@ -63,8 +69,14 @@ def clean_merchant(label):
         return None
     prefix = MERCHANT_TAIL.split(text, maxsplit=1)[0]
     prefix = re.split(r"(?:\+?\d[\d ()-]{4,}|\d{4,}|[/@#])", prefix, maxsplit=1)[0]
+    domain = prefix.strip()
+    if MERCHANT_DOMAIN.fullmatch(domain):
+        return domain.casefold()
     name = " ".join(re.findall(r"[^\W\d_]+(?:[-'.][^\W\d_]+)*", prefix, re.UNICODE))
-    if not 3 <= len(name) <= 64 or len(name.split()) > 7:
+    words = name.split()
+    if not 3 <= len(name) <= 64 or not 2 <= len(words) <= 5 or FREE_TEXT.search(name):
+        return None
+    if not (BUSINESS.fullmatch(words[-1]) or LEGAL_PREFIX.fullmatch(words[0]) or (len(words) == 2 and BUSINESS.fullmatch(words[0]))):
         return None
     return name
 

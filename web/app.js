@@ -810,5 +810,7 @@ setInterval(updateInvestments, 1800);
 setInterval(updateAssetMarket, 2200);
 setInterval(() => updateSync(), 10000);
 setInterval(() => {
-  if (reviewModel?.items.some(item => ["queued", "running"].includes(item.ai?.state))) updateSubscriptionReview(false, true);
+  if (reviewModel?.items.some(item => ["queued", "running"].includes(item.ai?.refreshState || item.ai?.state))) {
+    updateSubscriptionReview(false, true);
+  }
 }, 5000);
