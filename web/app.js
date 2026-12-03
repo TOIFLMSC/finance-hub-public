@@ -5,20 +5,20 @@ const notice = document.querySelector("#notice");
 const investments = globalThis.financeInvestments;
 const journalUI = globalThis.financeJournal;
 const analyticsUI = globalThis.financeAnalytics;
+const spendingUI = globalThis.financeSpending;
 const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
 const money = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:2, signDisplay:"negative"});
-const monthName = new Intl.DateTimeFormat("ru-RU", {month:"long", year:"numeric", timeZone:"UTC"});
 const countFormat = new Intl.NumberFormat("ru-RU");
 const rub = cents => money.format(cents / 100);
 const day = iso => iso.slice(0,10).split("-").reverse().join(".");
-const titleMonth = value => monthName.format(new Date(value + "-01T00:00:00Z"));
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const amountHtml = (cents, currency) => currency === "RUB" ? rub(cents) : countFormat.format(cents / 100) + " " + escapeHtml(currency);
 const sum = rows => rows.reduce((total, row) => total + row.cents, 0);
-const sortedUnique = values => [...new Set(values)].sort((a,b) => a.localeCompare(b,"ru"));
 const byId = id => document.getElementById(id);
-let operations = [], series = [], months = [], accounts = [], page = 0;
-let month = "", account = "", category = "", queue = "candidate", confidence = "", ledgerMode = "spend";
+let operations = [], series = [];
+let queue = "candidate", confidence = "";
+let spendState = null, spendFilters = {}, spendRequest = 0, spendingPending = null, openedOperation = null;
+let spendOperationRequest = 0;
 let openedSeries = null;
 let investState = {overview:null, routeKey:null};
 let investRequest = 0, investPendingRoute = null, investManual = false, investManualError = false;
@@ -31,11 +31,6 @@ let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
 let marketInstrument = null, marketPending = false;
 let liveInstrument = null, investEvents = null, streamTimer = null;
 let liveQuoteRequest = 0;
-const pageSize = 30;
-const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
-function isExpenseCategory(op) {
-  return op.status === "Ок" && op.currency === "RUB" && op.in_analytics && !movementCategories.has(op.category);
-}
 function select(id, label, entries, current) {
   const options = entries.map(([value,text]) => `<option value="${escapeHtml(value)}" ${value===current?"selected":""}>${escapeHtml(text)}</option>`).join("");
   return `<label>${label}<select id="${id}">${options}</select></label>`;
@@ -48,31 +43,6 @@ function operationTable(rows) {
   return `<table><thead><tr><th>Дата</th><th>Получатель / описание</th><th class="hide-small">Категория</th><th>Сумма</th></tr></thead><tbody>` +
     rows.map(op => `<tr><td>${day(op.occurred)}</td><td>${escapeHtml(op.merchant)}<small class="stack">${escapeHtml(op.account)}${op.status==="Ок"?"":" · "+escapeHtml(op.status)}</small></td>
       <td class="hide-small">${escapeHtml(op.category)}</td><td class="money">${amountHtml(op.cents,op.currency)}</td></tr>`).join("") + "</tbody></table>";
-}
-function spending() {
-  const scoped = operations.filter(op => (!month || op.occurred.startsWith(month)) && (!account || op.account===account));
-  const expenses = scoped.filter(isExpenseCategory);
-  const net = -sum(expenses);
-  const categories = new Map();
-  for (const op of expenses) categories.set(op.category, (categories.get(op.category)||0)-op.cents);
-  const ranked = [...categories.entries()].sort((a,b)=>b[1]-a[1]);
-  const ledger = (ledgerMode==="all"?scoped:expenses).filter(op=>!category||op.category===category);
-  const pages = Math.max(1, Math.ceil(ledger.length/pageSize));
-  page = Math.min(page,pages-1);
-  const pending = series.filter(s=>s.status==="candidate").length;
-  return section("Траты","История личных счетов Т‑Банка") +
-    '<div class="filters">' + select("period","Период",[["","Весь срез"],...months.map(m=>[m,titleMonth(m)])],month) +
-    select("account","Счёт",[["","Все счета"],...accounts.map(a=>[a,a])],account) + '</div>' +
-    `<div class="cols"><article class="panel hero"><span class="eyebrow">Расходы по выбранным категориям</span><strong class="big">${rub(net)}</strong>
-    <span class="note">Списания ${rub(-sum(expenses.filter(o=>o.cents<0)))} · Зачисления в тех же категориях ${rub(sum(expenses.filter(o=>o.cents>0)))}</span></article>
-    <article class="panel callout"><h2>Проверка подписок</h2><strong>Серий в очереди: ${pending}</strong><a class="cta" href="#subscriptions">Разобрать платежи →</a></article></div>
-    <article class="panel"><h2>Категории расходов</h2><p class="note">Успешные рублёвые операции, включённые банком в аналитику. Переводы, наличные и финансовые движения доступны в полном журнале.</p>
-    <div class="categories">${ranked.slice(0,8).map(([cat,value])=>`<button class="cat" data-category="${escapeHtml(cat)}"><span>${escapeHtml(cat)}</span><progress aria-hidden="true" max="${Math.max(1,ranked[0][1])}" value="${Math.max(0,value)}"></progress><b>${rub(value)}</b></button>`).join("")||'<p class="empty">Нет расходов</p>'}</div></article>
-    <article id="journal" class="panel space"><div class="between"><h2>Операции</h2><span class="note">${countFormat.format(ledger.length)} записей</span></div><div class="filters space">`+
-    select("mode","Журнал",[["spend","Расходные категории"],["all","Все движения и статусы"]],ledgerMode)+
-    select("category","Категория",[["","Все категории"],...sortedUnique((ledgerMode==="all"?scoped:expenses).map(o=>o.category)).map(c=>[c,c])],category)+
-    '</div>'+operationTable(ledger.slice(page*pageSize,(page+1)*pageSize))+
-    `<div class="pager"><button class="light" data-page="-1" ${page===0?"disabled":""}>Назад</button><small>${page+1} / ${pages}</small><button class="light" data-page="1" ${page+1===pages?"disabled":""}>Далее</button></div></article>`;
 }
 function subscriptions() {
   const confirmed = series.filter(s=>["confirmed","review"].includes(s.status));
@@ -108,7 +78,8 @@ function renderNavigation(section) {
     const primary = Boolean(a.closest(".topbar"));
     const route = investments.readRoute(location.hash);
     const subpage = route.analytic || (route.journal ? "operations" : "");
-    const current = primary ? (isInvest ? "#invest" : "#spend") : subpage ? "#invest/" + subpage : "#" + section;
+    const spendingTab = {"spend-analytics":"#spend/analytics", "spend-operations":"#spend/operations"}[section];
+    const current = primary ? (isInvest ? "#invest" : "#spend") : subpage ? "#invest/" + subpage : spendingTab || "#" + section;
     if (a.hash === current) {
       a.setAttribute("aria-current", primary && section === "subscriptions" ? "location" : "page");
     } else {
@@ -137,7 +108,80 @@ function render() {
     }
     return;
   }
-  view.innerHTML = route.section === "subscriptions" ? subscriptions() : spending();
+  if (route.section === "subscriptions") view.innerHTML = subscriptions();
+  else if (spendingUI) {
+    const selection = spendingUI.filters(location.hash, spendFilters);
+    const state = spendState?.hash === location.hash ? spendState : {selection};
+    view.innerHTML = spendingUI.render(route, state, series.filter(item => item.status === "candidate").length);
+  }
+}
+
+async function updateSpending() {
+  const hash = location.hash;
+  const route = investments.readRoute(hash);
+  if (!spendingUI || !route.section.startsWith("spend") || dialog.open || spendingPending === hash) return;
+  const selection = spendingUI.filters(hash, spendFilters);
+  const request = ++spendRequest;
+  spendingPending = hash;
+  const params = spendingUI.query(selection);
+  try {
+    const response = path => fetch(`/api/spend/${path}?${params}`).then(result => {
+      if (!result.ok) throw Error("Проверьте период и фильтры трат.");
+      return result.json();
+    });
+    const [summary, journal] = await Promise.all([response("overview"), route.section === "spend-operations" ? response("operations") : null]);
+    if (request !== spendRequest || location.hash !== hash || dialog.open) return;
+    spendState = {hash, selection, summary, operations:journal};
+    spendFilters = {start:selection.start, end:selection.end, currency:selection.currency, account:selection.account, mode:selection.mode};
+    render();
+  } catch (error) {
+    if (request === spendRequest && location.hash === hash) {
+      spendState = {hash, selection, error:error.message || "История трат недоступна."};
+      render();
+    }
+  } finally {
+    if (request === spendRequest) spendingPending = null;
+  }
+}
+
+async function showOperation(id, insideDialog = false) {
+  const hash = location.hash;
+  const request = ++spendOperationRequest;
+  try {
+    const response = await fetch("/api/spend/operation?id=" + encodeURIComponent(id));
+    if (!response.ok) throw Error("Не удалось открыть операцию.");
+    const current = await response.json();
+    if (location.hash !== hash || request !== spendOperationRequest || (dialog.open && !insideDialog)) return;
+    openedOperation = current;
+    byId("details").innerHTML = spendingUI.operationDetails(current);
+    if (!dialog.open) dialog.showModal();
+  } catch {
+    notice.textContent = "Не удалось открыть операцию.";
+  }
+}
+
+async function saveOperation(form) {
+  const row = openedOperation;
+  if (!row) return;
+  const data = new FormData(form);
+  const category = String(data.get("category") || "").trim() || null;
+  const draft = {id:row.id};
+  if (category !== row.localCategory) draft.category = category;
+  if (data.has("refundOf")) {
+    const value = data.get("refundOf") ? Number(data.get("refundOf")) : null;
+    if (value !== row.refundOf) draft.refundOf = value;
+  }
+  try {
+    if (Object.keys(draft).length > 1) {
+      const response = await fetch("/api/spend/operation", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(draft)});
+      if (!response.ok) throw Error((await response.json()).error || "Не удалось сохранить операцию.");
+    }
+    if (openedOperation === row && dialog.open) dialog.close();
+    await updateSpending();
+  } catch (error) {
+    const status = byId("spending-edit-status");
+    if (status && openedOperation === row) status.textContent = error.message || "Не удалось сохранить операцию.";
+  }
 }
 
 async function readInvestOverview() {
@@ -414,18 +458,6 @@ async function saveDecision(status) {
     byId("save-error").textContent="Сохранить решение не удалось. Повторите попытку.";
   } finally {buttons.forEach(b=>b.disabled=false);}
 }
-document.addEventListener("change",e=>{
-  const el=e.target;
-  switch(el.id){
-    case "period": month=el.value; category="";break;
-    case "account": account=el.value; category="";break;
-    case "category": category=el.value;break;
-    case "mode": ledgerMode=el.value; category="";break;
-    case "confidence": confidence=el.value;break;
-    default:return;
-  }
-  page=0;render();byId(el.id)?.focus();
-});
 document.addEventListener("click",e=>{
   if (e.target.closest(".skip-link")) {
     e.preventDefault();
@@ -436,6 +468,7 @@ document.addEventListener("click",e=>{
   if(!b)return;
   const d=b.dataset;
   if(b.id==="close")dialog.close();
+  else if(d.spendOperation)showOperation(d.spendOperation, Boolean(b.closest("dialog")));
   else if(d.investAsset!==undefined){
     const position = investState.portfolio?.positions?.[Number(d.investAsset)];
     if (!position) return;
@@ -464,10 +497,23 @@ document.addEventListener("click",e=>{
   else if(d.series)showSeries(d.series);
   else if(d.status)saveDecision(d.status);
   else if(d.queue){queue=d.queue;render();view.querySelector('[data-queue="'+queue+'"]').focus();}
-  else if(d.page){page+=Number(d.page);render();byId("journal").scrollIntoView();}
-  else if(d.category){category=d.category;ledgerMode="spend";page=0;render();byId("journal").scrollIntoView();}
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "spending-filters") {
+    event.preventDefault();
+    const route = investments.readRoute(location.hash);
+    const selection = spendingUI.filters(location.hash, spendFilters);
+    const values = Object.fromEntries(new FormData(event.target));
+    const next = spendingUI.link(route.section, {...selection, ...values, page:"1"});
+    if (location.hash !== next) location.hash = next;
+    else updateSpending();
+    return;
+  }
+  if (event.target.id === "spending-edit") {
+    event.preventDefault();
+    saveOperation(event.target);
+    return;
+  }
   if (event.target.id === "invest-analytics-filters") {
     event.preventDefault();
     const route = investments.readRoute(location.hash);
@@ -491,6 +537,11 @@ document.addEventListener("submit", event => {
   else updateInvestments();
 });
 document.addEventListener("change", event => {
+  if (event.target.id === "confidence") {
+    confidence = event.target.value;
+    render();
+    byId("confidence")?.focus();
+  }
   if (event.target.id === "analytics-structure") {
     analyticsStructure = event.target.value;
     render();
@@ -504,12 +555,15 @@ window.addEventListener("hashchange",()=>{
   if(dialog.open)dialog.close();
   marketInstrument = null;
   liveInstrument = null;
+  openedOperation = null;
+  spendOperationRequest += 1;
   const route = investments.readRoute(location.hash);
   if (route.journal) journalFilters = {...journalFilters, account:route.account || "", page:"1"};
   if (route.analytic) analyticsError = "";
   notice.textContent="";
   render();
   updateInvestments();
+  updateSpending();
   watchInvestments();
   if (location.hash !== "#page-main") {
     byId("page-main").focus({preventScroll:true});
@@ -528,9 +582,8 @@ async function start() {
       return {...s,history,paid:history.filter(op=>op.status==="Ок" && op.cents<0)};
     });
     series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")||b.history.length-a.history.length||b.history[0].occurred.localeCompare(a.history[0].occurred));
-    months=sortedUnique(operations.map(o=>o.occurred.slice(0,7))).reverse();
-    accounts=sortedUnique(operations.map(o=>o.account));
     if (investments.readRoute(location.hash).section !== "invest") render();
+    updateSpending();
     return true;
   } catch {
     if (!operations.length && investments.readRoute(location.hash).section !== "invest") {
@@ -586,6 +639,7 @@ if (initialRoute.journal) journalFilters.account = initialRoute.account || "";
 renderNavigation(initialSection);
 if (initialSection === "invest") render();
 updateInvestments();
+updateSpending();
 updateSync();
 watchInvestments();
 setInterval(updateInvestments, 1800);

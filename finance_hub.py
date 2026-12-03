@@ -22,6 +22,15 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 from invest_client import InvestError, utc_text
+from spending import (
+    bank_evidence,
+    initialize_spending,
+    list_spending_operations,
+    save_bank_evidence,
+    spending_operation,
+    summarize_spending,
+    update_operation_details,
+)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "private-data"
@@ -42,6 +51,7 @@ STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
           "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
           "/invest-analytics.js": ("web/invest-analytics.js", "text/javascript; charset=utf-8"),
+          "/spending.js": ("web/spending.js", "text/javascript; charset=utf-8"),
           "/styles.css": ("web/styles.css", "text/css; charset=utf-8")}
 
 
@@ -62,6 +72,7 @@ def connect(path):
                 seq TEXT REFERENCES series(id), op INTEGER PRIMARY KEY REFERENCES operation(id));
             CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, status TEXT NOT NULL);
         """)
+        initialize_spending(db)
         yield db
     finally:
         db.close()
@@ -116,6 +127,7 @@ def import_snapshot(db, bank_path, series_path, *, require_empty=False):
         for table in ("link", "series", "operation", "batch"):
             db.execute("DELETE FROM " + table)
         ops = {}
+        evidence = {}
         for i, row in enumerate(read_bank_rows(bank_blob), 1):
             when = datetime.strptime(row["Дата операции"], "%d.%m.%Y %H:%M:%S").isoformat()
             op = (i, when, row["Имя счёта"], row["Описание"],
@@ -123,9 +135,12 @@ def import_snapshot(db, bank_path, series_path, *, require_empty=False):
                   row["Валюта операции"], cents(row["Сумма операции"]),
                   row["Статус"], int(row["Учёт в аналитике"] == "Да"))
             ops[i] = op
+            evidence[i] = bank_evidence(row)
         if not ops:
             raise ValueError("В срезе нет операций")
         db.executemany("INSERT INTO operation VALUES (?,?,?,?,?,?,?,?,?)", ops.values())
+        for key, details in evidence.items():
+            save_bank_evidence(db, key, details)
         occurrences = Counter()
         identities = {}
         for i, op in ops.items():
@@ -200,6 +215,21 @@ def invest_query(query):
     return {key: value[0] for key, value in fields.items()}
 
 
+def spending_query(query):
+    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=20)
+    if fields.keys() - {"start", "end", "account", "currency", "mode", "merchant", "category", "kind", "status", "q", "page"} or any(
+        (key != "account" and len(values) != 1) or any(len(value) > 200 for value in values)
+        for key, values in fields.items()
+    ):
+        raise ValueError("Проверьте фильтры расходов")
+    today = datetime.now(MOSCOW).date()
+    get = lambda key, default="": fields.get(key, [default])[0] or default
+    return {"start":get("start", today.replace(day=1).isoformat()), "end":get("end", today.isoformat()),
+            "accounts":[value for value in fields.get("account", ()) if value], "currency":get("currency", "RUB"),
+            "category":get("category"), "merchant":get("merchant"), "kind":get("kind"), "status":get("status"),
+            "q":get("q"), "page":int(get("page", "1")), "mode":get("mode", "all")}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -229,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.invest_update_events()
         if self.path.startswith("/api/invest/"):
             return self.read_investment()
+        if self.path.startswith("/api/spend/"):
+            return self.read_spending()
         if self.path == "/api/health":
             return self.reply(200, {"application": "finance-hub"})
         if self.path == "/api/sync":
@@ -240,6 +272,32 @@ class Handler(BaseHTTPRequestHandler):
             with connect(self.server.database) as db:
                 return self.reply(200, snapshot(db))
         return self.reply(404, {})
+
+    def read_spending(self):
+        request = urlsplit(self.path)
+        if request.path not in {"/api/spend/overview", "/api/spend/operations", "/api/spend/operation"}:
+            return self.reply(404, {})
+        try:
+            with connect(self.server.database) as db:
+                db.execute("BEGIN")
+                if request.path.endswith("/operation"):
+                    fields = invest_query(request.query)
+                    if fields.keys() != {"id"} or not fields["id"].isascii() or not fields["id"].isdecimal():
+                        raise ValueError("Укажите операцию")
+                    summary = spending_operation(db, int(fields["id"]))
+                elif request.path.endswith("overview"):
+                    filters = spending_query(request.query)
+                    summary = summarize_spending(db, filters["start"], filters["end"], filters["accounts"], filters["currency"])
+                else:
+                    filters = spending_query(request.query)
+                    summary = list_spending_operations(db, filters, filters["mode"])
+            return self.reply(200, summary)
+        except (ValueError, OverflowError):
+            return self.reply(400, {"error":"Проверьте даты, валюту и фильтры расходов"})
+        except LookupError:
+            return self.reply(404, {"error":"Операция не найдена"})
+        except sqlite3.Error:
+            return self.reply(503, {"error":"История трат временно недоступна"})
 
     def read_investment(self):
         try:
@@ -350,6 +408,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": "Сервис временно недоступен"})
         if self.headers.get("Origin") != "http://" + self.headers["Host"]:
             return self.reply(403, {})
+        if self.path == "/api/spend/operation":
+            return self.write_spending()
         if self.path == "/api/sync":
             return self.reply(200, self.server.sync.request_now())
         if self.path == "/api/invest/refresh":
@@ -377,6 +437,20 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             return self.reply(503, {"error": "Не удалось сохранить решение. Повторите попытку."})
         self.reply(200, {"saved": True})
+
+    def write_spending(self):
+        try:
+            request = self.read_json(2048)
+            operation_id = request.pop("id", None)
+            with connect(self.server.database) as db:
+                result = update_operation_details(db, operation_id, request)
+            return self.reply(200, result)
+        except (ValueError, UnicodeError) as error:
+            return self.reply(400, {"error":str(error) if error.args else "Проверьте операцию"})
+        except LookupError:
+            return self.reply(404, {"error":"Операция не найдена"})
+        except sqlite3.Error:
+            return self.reply(503, {"error":"Изменения не сохранены"})
 
     def request_investment_history(self):
         updates = getattr(self.server, "invest_updates", None)

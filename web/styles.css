@@ -78,3 +78,7 @@ aside .local{color:#c0cfc7}
 .analytics-list li > span {flex-grow:1}
 .analytics-list meter {width:5.5rem;align-self:center}
 [data-analytics-pane][aria-pressed="true"] {color:#fff;background:#234c93;border-color:#234c93}
+.spend-rank {text-decoration:none}
+.spend-table {overflow:auto}
+#spending-filters input,#spending-edit input,#spending-edit select {border:1px solid var(--line);border-radius:7px;padding:7px 10px;font:inherit;font-size:14px;background:var(--panel);color:var(--ink)}
+#spending-filters button {align-self:flex-end}

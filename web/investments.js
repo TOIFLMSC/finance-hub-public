@@ -67,6 +67,9 @@ globalThis.financeInvestments = (() => {
   const accountHref = id => `#invest/${escape(encodeURIComponent(id))}`;
 
   function readRoute(hash) {
+    const path = hash.split("?")[0];
+    if (path === "#spend/analytics") return {section:"spend-analytics"};
+    if (path === "#spend/operations") return {section:"spend-operations"};
     if (hash === "#subscriptions") return {section:"subscriptions"};
     if (hash === "#invest") return {section:"invest", account:null};
     if (hash === "#invest/operations") return {section:"invest", journal:true, account:null};

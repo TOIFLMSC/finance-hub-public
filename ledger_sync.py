@@ -1,8 +1,11 @@
 """Incremental merge of all-product T-Bank CSV exports into the local ledger."""
 import csv
 from collections import Counter, defaultdict, deque
+from dataclasses import astuple
 from datetime import date, datetime
 from decimal import DecimalException
+
+from spending import BankEvidence, bank_evidence, save_bank_evidence
 
 # Values are grouped by the recorded second, account, merchant and currency.
 # Within a group these four attributes may change when the bank posts a payment.
@@ -29,7 +32,7 @@ def _parse(blob, start, end):
         key = (occurred.isoformat(), account, merchant, currency)
         details = (minor_units, status, row["Ваша категория"].strip() or row["Категория по-умолчанию"],
                    int(analytics == "Да"))
-        incoming[key].append(details)
+        incoming[key].append((details, bank_evidence(row)))
     return incoming
 
 
@@ -50,10 +53,14 @@ def _merge(db, incoming, start, end):
         for op_id, details in previous:
             ids[details].append(op_id)
 
+        evidence_by_details = defaultdict(set)
+        for details, evidence in observations:
+            evidence_by_details[details].add(evidence)
+
         unmatched = []
-        for details in observations:
+        for details, _ in observations:
             if ids[details]:
-                ids[details].popleft()
+                _record_evidence(db, ids[details].popleft(), evidence_by_details[details])
                 counts["unchanged"] += 1
             else:
                 unmatched.append(details)
@@ -70,12 +77,24 @@ def _merge(db, incoming, start, end):
                 raise ValueError("Смена направления платежа требует сверки")
             db.execute("UPDATE operation SET cents=?, status=?, category=?, in_analytics=? WHERE id=?",
                        (*new, op_id))
+            _record_evidence(db, op_id, evidence_by_details[new])
             counts["updated"] += 1
-        if unmatched:
-            db.executemany(f"INSERT INTO operation ({COLUMNS}) VALUES (?,?,?,?,?,?,?,?)",
-                           ((*key, *details) for details in unmatched))
-            counts["inserted"] += len(unmatched)
+        for details in unmatched:
+            operation = db.execute(f"INSERT INTO operation ({COLUMNS}) VALUES (?,?,?,?,?,?,?,?)", (*key, *details)).lastrowid
+            _record_evidence(db, operation, evidence_by_details[details])
+            counts["inserted"] += 1
     return counts
+
+
+def _record_evidence(db, operation, candidates):
+    if len(candidates) == 1:
+        save_bank_evidence(db, operation, next(iter(candidates)))
+        return
+    common = []
+    for columns in zip(*(astuple(candidate) for candidate in candidates), strict=True):
+        values = set(columns)
+        common.append(values.pop() if len(values) == 1 else None)
+    save_bank_evidence(db, operation, BankEvidence(*common), clear=True)
 
 
 def import_csv(db, blob, start, end):
