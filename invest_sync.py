@@ -1,0 +1,250 @@
+"""Collect current investment observations and retain the last complete total."""
+
+import sqlite3
+import threading
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, localcontext
+from uuid import uuid4
+
+from invest_client import FULL_ACCESS, NO_ACCESS, READ_ONLY, InvestError, decimal_text
+
+SUPPORTED_TYPES = {"ACCOUNT_TYPE_TINKOFF", "ACCOUNT_TYPE_TINKOFF_IIS"}
+INACTIVE_STATES = {"closed", "pending", "unsupported"}
+WINDOW = timedelta(seconds=60)
+
+
+def now():
+    return datetime.now(UTC)
+
+
+def money_total(values):
+    with localcontext() as context:
+        context.prec = 38
+        return {"value": decimal_text(sum((Decimal(value["value"]) for value in values), Decimal(0))),
+                "currency": "RUB"}
+
+
+def daily_result(portfolios):
+    amounts = [portfolio["daily"]["amount"] for portfolio in portfolios]
+    amount = (money_total(amounts) if amounts and
+              all(value is not None and value["currency"] == "RUB" for value in amounts) else None)
+    return {
+        "amount": amount,
+        "amountReason": None if amount is not None else "daily_amount_unavailable",
+        "percent": None,
+        "percentReason": "combined_daily_base_unverified",
+        "basis": "broker_daily_yield",
+    }
+
+
+def account_summary(account):
+    return {"id": account.id, "name": account.name, "type": account.type, "status": account.status,
+            "openedAt": account.opened_at, "closedAt": account.closed_at,
+            "total": None, "asOf": None, "reason": None}
+
+
+def empty_result():
+    return {"accounts": [], "details": {}, "coverage": {"known": 0, "assessed": 0, "excluded": [],
+             "scope": "accounts_visible_to_token"}, "total": None, "asOf": None, "attemptedAt": None,
+            "daily": daily_result([]), "state": "disconnected", "lastOutcome": None, "error": None}
+
+
+class InvestSync:
+    def __init__(self, store, client_factory, *, configured=lambda: True, clock=now):
+        self.store = store
+        self.client_factory = client_factory
+        self.configured = configured
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._active_id = None
+        self._worker = None
+        self._closed = False
+        self._worker_failure = None
+
+    def request_refresh(self):
+        with self._lock:
+            if self._active_id:
+                return {"jobId": self._active_id, "state": "loading"}
+            if self._closed or not self.configured():
+                return {"jobId": None, "state": "disconnected"}
+            job_id = uuid4().hex
+            worker = threading.Thread(target=self._run_job, name="finance-hub-invest", daemon=True)
+            self._active_id = job_id
+            self._worker_failure = None
+            try:
+                worker.start()
+            except RuntimeError:
+                self._active_id = None
+                raise
+            self._worker = worker
+            return {"jobId": job_id, "state": "loading"}
+
+    def _run_job(self):
+        error = None
+        try:
+            self.refresh_snapshot()
+        except sqlite3.Error:
+            error = "storage_unavailable"
+        finally:
+            with self._lock:
+                self._worker_failure = error
+                self._active_id = None
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            worker = self._worker
+        if worker is not None:
+            worker.join()
+
+    def overview(self):
+        with self._lock:
+            job, worker_failure = self._active_id, self._worker_failure
+        latest = self.store.read().get("latest", empty_result() | {"version": 0})
+        result = {key: value for key, value in latest.items() if key != "details"}
+        if job is not None:
+            return result | {"state": "loading", "snapshotState": result["state"], "jobId": job}
+        if not self.configured():
+            return result | {"state": "disconnected", "jobId": None}
+        if worker_failure is not None:
+            state = "stale" if result["total"] is not None else "error"
+            return result | {"state": state, "lastOutcome": "error", "error": worker_failure, "jobId": None}
+        return result | {"jobId": None}
+
+    def portfolio(self, account_id):
+        latest = self.store.read().get("latest", {})
+        return latest.get("details", {}).get(account_id)
+
+    def refresh_snapshot(self):
+        with self._refresh_lock:
+            previous = self.store.read()
+            latest = previous.get("latest") or empty_result()
+            complete = previous.get("complete")
+            started = self.clock()
+            try:
+                client = self.client_factory()
+                if client is None:
+                    return "disconnected"
+                result = self._collect(client, latest, started)
+            except InvestError as error:
+                result = self._failed(latest, error.code)
+            result["attemptedAt"] = self.clock().isoformat()
+            if result["state"] == "error":
+                result["lastOutcome"] = "error"
+            if result["state"] in {"partial", "error"} and complete and complete["state"] == "ready":
+                result |= {key: complete[key] for key in ("total", "daily", "asOf")}
+                result["state"] = "stale"
+                result["lastOutcome"] = "stale"
+            success = result["state"] in {"ready", "empty"}
+            if result["state"] == "ready":
+                result["lastOutcome"] = "unchanged" if self._same_values(result, complete) else "updated"
+            elif result["lastOutcome"] is None:
+                result["lastOutcome"] = result["state"]
+            self.store.publish(result, complete=success)
+            return result["lastOutcome"]
+
+    @staticmethod
+    def _same_values(result, previous):
+        if previous is None:
+            return False
+
+        def values(snapshot):
+            return {account_id: {key: value for key, value in details.items() if key != "asOf"}
+                    for account_id, details in snapshot["details"].items()}
+
+        return result["total"] == previous["total"] and values(result) == values(previous)
+
+    @staticmethod
+    def _failed(previous, error):
+        result = empty_result() | {"state": "error", "error": error}
+        def unavailable(account):
+            if account["state"] in INACTIVE_STATES:
+                return account
+            return account | {"state": "stale", "reason": error}
+
+        details = {key: unavailable(detail) for key, detail in previous["details"].items()}
+        summaries = [unavailable(account) for account in previous["accounts"]]
+        excluded = [{"id": account["id"], "reason": account["reason"]} for account in summaries if account["reason"]]
+        result["coverage"] |= {"known": len(summaries), "excluded": excluded}
+        return result | {"accounts": summaries, "details": details}
+
+    def _collect(self, client, previous, started):
+        accounts = {}
+        for account in client.get_accounts():
+            prior = accounts.setdefault(account.id, account)
+            if account.access == FULL_ACCESS:
+                raise InvestError("write_access")
+            if prior != account:
+                raise InvestError("invalid_response")
+        historical = previous["details"]
+        details = {}
+        for account_id, account in accounts.items():
+            details[account_id] = self._account_detail(client, account, started, historical.get(account_id))
+        for account_id, detail in historical.items():
+            if account_id in accounts:
+                continue
+            details[account_id] = detail if detail["state"] in INACTIVE_STATES else detail | {
+                "state": "unavailable", "reason": "account_not_visible",
+            }
+        summaries = [{key: value for key, value in detail.items() if key not in {"positions", "balances"}}
+                     for detail in details.values()]
+        assessed = [detail for detail in details.values() if detail["state"] == "ready"]
+        excluded = [{"id": account["id"], "reason": account["reason"]} for account in summaries if account["reason"]]
+        incomplete = any(account["state"] in {"error", "unavailable"} for account in summaries)
+        state = ("partial" if assessed else "error") if incomplete else ("ready" if assessed else "empty")
+        return empty_result() | {"accounts": summaries, "details": details, "state": state,
+                                 "total": money_total([detail["total"] for detail in assessed]) if assessed else None,
+                                 "asOf": max((detail["asOf"] for detail in assessed), default=None),
+                                 "daily": daily_result(assessed),
+                                 "coverage": {"known": len(summaries), "assessed": len(assessed),
+                                              "excluded": excluded, "scope": "accounts_visible_to_token"}}
+
+    def _account_detail(self, client, account, started, previous):
+        detail = account_summary(account) | {"positions": [], "balances": None}
+        if account.status == "ACCOUNT_STATUS_CLOSED":
+            return detail | {"state": "closed", "reason": "closed_account"}
+        if account.status == "ACCOUNT_STATUS_NEW":
+            return detail | {"state": "pending", "reason": "account_opening"}
+        if account.type == "ACCOUNT_TYPE_INVEST_BOX":
+            return detail | {"state": "unsupported", "reason": "invest_box_unsupported"}
+        if account.access != READ_ONLY:
+            reason = "access_denied" if account.access == NO_ACCESS else "unverified_scope"
+            return self._unavailable(detail, previous, reason)
+        if account.status != "ACCOUNT_STATUS_OPEN" or account.type not in SUPPORTED_TYPES:
+            return self._unavailable(detail, previous, "unsupported_account")
+        try:
+            if self.clock() - started > WINDOW:
+                raise InvestError("window_elapsed")
+            portfolio = client.get_portfolio(account.id, currency="RUB")
+            observation = self.clock()
+            if observation - started > WINDOW:
+                raise InvestError("window_elapsed")
+        except InvestError as error:
+            return self._unavailable(detail, previous, error.code)
+        balances = None
+        balances_reason = None
+        try:
+            if self.clock() - started > WINDOW:
+                raise InvestError("window_elapsed")
+            balances = client.get_positions(account.id)
+        except InvestError as error:
+            balances_reason = error.code
+        return detail | {"state": "ready", "total": portfolio.total, "asOf": observation.isoformat(),
+                         "positions": portfolio.positions, "balances": balances, "balancesReason": balances_reason,
+                         "expectedYield": (decimal_text(portfolio.expected_yield)
+                                           if portfolio.expected_yield is not None else None),
+                         "daily": {"amount": portfolio.daily_amount,
+                                   "amountReason": None if portfolio.daily_amount else "daily_amount_unavailable",
+                                   "percent": (decimal_text(portfolio.daily_relative)
+                                               if portfolio.daily_relative is not None else None),
+                                   "percentReason": (None if portfolio.daily_relative is not None
+                                                     else "daily_percent_unavailable"),
+                                   "basis": "broker_daily_yield"}}
+
+    @staticmethod
+    def _unavailable(detail, previous, reason):
+        if previous and previous["total"] is not None:
+            detail |= {key: value for key, value in previous.items() if key not in detail or
+                       key in {"total", "asOf", "positions", "balances"}}
+        return detail | {"state": "unavailable", "reason": reason}
