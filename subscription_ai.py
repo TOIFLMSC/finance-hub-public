@@ -175,7 +175,8 @@ def save_candidate_result(db, job, *, result=None, failure=None, now=None):
                 state = "queued"
                 next_attempt = now + 60 * job["attempts"]
             else:
-                state = "unavailable" if failure.shared else "needs_review"
+                # A failed platform refresh cannot replace a prior verdict.
+                state = "unavailable" if failure.shared or is_payment_platform(job["merchant"]) else "needs_review"
             details = {"reason":failure.code}
         else:
             state, details = result["state"], result

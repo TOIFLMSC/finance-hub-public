@@ -315,6 +315,27 @@ class CandidateAITests(unittest.TestCase):
         self.assertIn("distinct billing dates", platform["instructions"])
         self.assertNotIn("separate payment type from service identity", unnamed["instructions"])
 
+    def test_incomplete_platform_refresh_keeps_the_prior_verdict_until_retry(self):
+        self.add_series("demo", "Boosty")
+        previous = json.dumps({"kind":"subscription", "category":"Подписки", "sources":[]})
+        feature = feature_hash([3, "Boosty", model_input(1099, "USD")])
+        with self.db:
+            self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                VALUES ('demo',?,'Boosty','determined',1,1,?)""", (feature,previous))
+        self.assertEqual(self.enqueue(), 1)
+        previous_version = subscription_review(self.db, "demo")["version"]
+        self.provider.side_effect = ResearchError("research_incomplete")
+        self.assertTrue(self.worker.run_once())
+        failed = subscription_review(self.db, "demo")
+        self.assertEqual((failed["status"], failed["ai"]["state"], failed["ai"]["refreshState"], failed["version"]),
+                         ("confirmed", "determined", "unavailable", previous_version))
+        self.provider.side_effect = None
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
+        self.worker.seed()
+        self.assertTrue(self.worker.run_once())
+        retried = subscription_review(self.db, "demo")
+        self.assertEqual((retried["status"], retried["ai"]["state"]), ("candidate", "needs_review"))
+
     def test_provider_unavailable_preserves_data_and_retries_after_restart(self):
         self.add_series("demo", "Spotify")
         self.add_series("owner", "Netflix")
