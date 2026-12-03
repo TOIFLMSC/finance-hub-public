@@ -40,6 +40,8 @@ def initialize_subscription_ai(db):
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), allow_clean_labels INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS subscription_ai_detail_preference (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS subscription_ai_detail_active (
+        series TEXT PRIMARY KEY REFERENCES series(id) ON DELETE CASCADE, feature TEXT NOT NULL)""")
 
 
 def merchant_labels_enabled(db):
@@ -140,8 +142,12 @@ def enqueue_pending(db, now=None):
                 WHERE subscription_ai_job.state='obsolete'""",
             (key,candidate["feature"],merchant,now,now))
         inserted += cursor.rowcount
-        if cursor.rowcount and options["detail_context"] is not None:
-            db.execute("UPDATE subscription_review SET version=version+1 WHERE series=?", (key,))
+        if options["detail_context"] is not None:
+            active = db.execute("""INSERT INTO subscription_ai_detail_active VALUES (?,?)
+                ON CONFLICT(series) DO UPDATE SET feature=excluded.feature
+                WHERE subscription_ai_detail_active.feature<>excluded.feature""", (key,candidate["feature"]))
+            if active.rowcount:
+                db.execute("UPDATE subscription_review SET version=version+1 WHERE series=?", (key,))
     return inserted
 
 
@@ -300,6 +306,10 @@ class SubscriptionAI:
     def seed(self):
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if not self.allow_payment_details and payment_details_enabled(db):
+                db.execute("""UPDATE subscription_review SET version=version+1
+                    WHERE series IN (SELECT series FROM subscription_ai_detail_active WHERE series NOT IN (SELECT id FROM decision))""")
+                db.execute("DELETE FROM subscription_ai_detail_active")
             db.execute("""INSERT INTO subscription_ai_preferences VALUES (1,?)
                 ON CONFLICT(singleton) DO UPDATE SET allow_clean_labels=excluded.allow_clean_labels""", (self.allow_clean_labels,))
             db.execute("""INSERT INTO subscription_ai_detail_preference VALUES (1,?)

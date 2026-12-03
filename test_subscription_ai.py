@@ -242,6 +242,27 @@ class CandidateAITests(unittest.TestCase):
         self.assertTrue(worker.run_once())
         self.assertEqual(self.provider.call_args.args[1]["payment_details"]["adjacent_same_amount_segments"], [])
 
+    def test_removing_adjacent_evidence_restores_the_cached_verdict_with_a_new_editor_version(self):
+        self.add_series("demo", "Boosty")
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        worker.seed()
+        self.assertTrue(worker.run_once())
+        self.add_series("sibling", "Boosty")
+        with self.db:
+            self.db.execute("""UPDATE operation SET occurred=replace(replace(occurred,'2026-10','2026-07'),'2026-11','2026-08')
+                WHERE id IN (SELECT op FROM link WHERE seq='sibling')""")
+        worker.seed()
+        self.provider.return_value = EVIDENCE | {"kind":"oneoff"}
+        while worker.run_once():
+            pass
+        before = subscription_review(self.db, "demo")
+        self.assertEqual(before["status"], "rejected")
+        set_decision(self.db, "sibling", "rejected")
+        restored = subscription_review(self.db, "demo")
+        self.assertEqual(restored["status"], "confirmed")
+        self.assertGreater(restored["version"], before["version"])
+        self.assertFalse(worker.run_once())
+
     def test_worker_sends_public_merchant_and_payment_features(self):
         self.add_series("private-id", "SPOTIFY AB")
         self.assertEqual(self.enqueue(), 1)
