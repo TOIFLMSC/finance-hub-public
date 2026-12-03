@@ -74,12 +74,14 @@ def _merge(db, incoming, start, end):
         remaining_evidence = defaultdict(set)
         for details, item in pending:
             remaining_evidence[details].add(item)
+        unresolved_details = {details for details, notes in remaining_evidence.items() if ids[details] and len(notes) > 1}
         for details, item in pending:
+            notes = remaining_evidence[details] if details in unresolved_details else {item}
             if ids[details]:
-                _record_evidence(db, ids[details].popleft(), remaining_evidence[details])
+                _record_evidence(db, ids[details].popleft(), notes)
                 counts["unchanged"] += 1
             else:
-                unmatched.append((details, item))
+                unmatched.append((details, notes))
         unresolved = [(op_id, details) for details, remaining in ids.items() for op_id in remaining]
         if unresolved:
             # An exact match leaves an unambiguous 1:1 change only if the old
@@ -88,16 +90,16 @@ def _merge(db, incoming, start, end):
                     multiplicity[unresolved[0][1]] != 1):
                 raise ValueError("Неоднозначное изменение или пропуск совпадающих операций")
             op_id, old = unresolved[0]
-            new, item = unmatched.pop()
+            new, notes = unmatched.pop()
             if old[0] * new[0] < 0:
                 raise ValueError("Смена направления платежа требует сверки")
             db.execute("UPDATE operation SET cents=?, status=?, category=?, in_analytics=? WHERE id=?",
                        (*new, op_id))
-            save_bank_evidence(db, op_id, item)
+            _record_evidence(db, op_id, notes)
             counts["updated"] += 1
-        for details, item in unmatched:
+        for details, notes in unmatched:
             operation = db.execute(f"INSERT INTO operation ({COLUMNS}) VALUES (?,?,?,?,?,?,?,?)", (*key, *details)).lastrowid
-            save_bank_evidence(db, operation, item)
+            _record_evidence(db, operation, notes)
             counts["inserted"] += 1
     return counts
 

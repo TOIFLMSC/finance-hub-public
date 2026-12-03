@@ -117,6 +117,20 @@ class SpendingTests(unittest.TestCase):
         self.assertEqual(import_csv(self.db, bank_csv(second, first), *ranges)["unchanged"], 2)
         self.assertEqual(self.db.execute(query).fetchall(), before)
 
+    def test_mixed_old_and_new_duplicates_stay_unconfirmed_on_every_replay(self):
+        ranges = ("2026-06-01", "2026-06-06")
+        first = bank_row("02.06.2026", "Демо", "-10", posted="03.06.2026")
+        second = bank_row("02.06.2026", "Демо", "-10", posted="04.06.2026")
+        legacy = list(first)
+        legacy[-2] = ""
+        import_csv(self.db, bank_csv(legacy), *ranges)
+        update_operation_details(self.db, 1, {"category":"Моя категория"})
+        query = "SELECT operation,posted FROM spending_bank_evidence ORDER BY operation"
+        for incoming in ((first, second), (first, second), (second, first)):
+            import_csv(self.db, bank_csv(*incoming), *ranges)
+            self.assertEqual([tuple(row) for row in self.db.execute(query)], [(1,None),(2,None)])
+        self.assertEqual(self.db.execute("SELECT category FROM spending_operation_edit WHERE operation=1").fetchone()[0], "Моя категория")
+
     def test_corrected_original_invalidates_refunds_without_erasing_links(self):
         ranges = ("2026-06-01", "2026-06-06")
         refund1 = bank_row("03.06.2026", "Первый возврат", "300", kind="Возврат")
@@ -158,6 +172,14 @@ class SpendingTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["state"], "partial")
         self.receipt(day, day, identity="after-close")
         self.assertEqual(summarize_spending(self.db, day, day, [], "RUB")["net"], 0)
+
+    def test_legacy_receipt_after_midnight_does_not_confirm_its_final_day(self):
+        with self.db:
+            stamp = int(datetime(2026,6,1,21,1,tzinfo=UTC).timestamp())
+            self.db.execute("INSERT INTO export_receipt VALUES (?,?,?,?,?,?)",
+                            ("legacy", stamp, "2026-05-26", "2026-06-01", "demo", "{}"))
+        self.assertIsNone(summarize_spending(self.db, "2026-06-01", "2026-06-01", [], "RUB")["net"])
+        self.assertEqual(summarize_spending(self.db, "2026-05-31", "2026-05-31", [], "RUB")["net"], 0)
 
     def test_empty_bank_categories_match_exact_category_drilldown(self):
         source = list(bank_row("02.06.2026", "Покупка", "-8"))

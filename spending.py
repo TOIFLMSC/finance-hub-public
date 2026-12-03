@@ -141,11 +141,14 @@ def coverage_for(db, start, end, accounts):
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='export_receipt'").fetchone():
         return {"state":"unconfirmed", "days":0, "basis":"operation_date"}
     scoped = defaultdict(set)
-    windows = db.execute("""SELECT r.start,r.end,p.product,coalesce(s.observed_at,r.received) FROM export_receipt r
+    windows = db.execute("""SELECT r.start,r.end,p.product,s.observed_at,r.received FROM export_receipt r
         LEFT JOIN spending_receipt_scope s ON s.job=r.job LEFT JOIN spending_receipt_product p ON p.job=r.job
         WHERE r.start<=? AND r.end>=?""", (end, start))
-    for first, last, account, observed_at in windows:
-        full_until = (datetime.fromtimestamp(observed_at, MOSCOW).date() - timedelta(days=1)).isoformat()
+    for first, last, account, observed_at, received in windows:
+        observed_on = datetime.fromtimestamp(observed_at if observed_at is not None else received, MOSCOW).date()
+        if observed_at is None:
+            observed_on = min(observed_on, date.fromisoformat(last))
+        full_until = (observed_on - timedelta(days=1)).isoformat()
         entry = (max(first, start), min(last, end), full_until)
         scoped[None].add(entry)
         if account is not None:
