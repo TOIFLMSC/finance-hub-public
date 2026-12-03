@@ -82,6 +82,11 @@ class InvestLedger:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
+    def latest_window_end(self, account):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT max(end) FROM invest_operation_coverage WHERE account=?", (account,)).fetchone()
+        return row[0]
+
     def merge(self, account_id, window):
         if window.error:
             return MergeResult("incomplete", reason=window.error)

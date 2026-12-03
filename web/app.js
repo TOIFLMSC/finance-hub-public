@@ -29,6 +29,7 @@ let payoutKind = "";
 let analyticsCache = null, analyticsNextRead = 0;
 let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
 let marketInstrument = null, marketPending = false;
+let liveInstrument = null, investEvents = null, streamTimer = null;
 const pageSize = 30;
 const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
 function isExpenseCategory(op) {
@@ -142,6 +143,57 @@ async function readInvestOverview() {
   const response = await fetch("/api/invest/overview");
   if (!response.ok) throw Error("Unable to load investment overview");
   return response.json();
+}
+
+function watchInvestments() {
+  const active = investments.readRoute(location.hash).section === "invest";
+  if (!active && investEvents) {
+    investEvents.close();
+    investEvents = null;
+    return;
+  }
+  if (!active || investEvents || typeof EventSource !== "function") return;
+  investEvents = new EventSource("/api/invest/updates");
+  investEvents.addEventListener("message", event => {
+    let status;
+    try { status = JSON.parse(event.data); } catch { return; }
+    if (!status || typeof status !== "object") return;
+    const states = {
+      fresh:status.mode === "stream" ? "Актуально · поток банка" : "Актуально · периодическая сверка",
+      reconciling:"Сверяем оценку и журнал", stale:"Оценка требует сверки", market_closed:"Торговая сессия закрыта",
+      disconnected:"Источник не подключён", paused:"Пауза по лимиту банка",
+    };
+    const element = byId("invest-update-status");
+    const stamp = status.lastSuccessAt && Number.isFinite(Date.parse(status.lastSuccessAt));
+    const label = states[status.state] || "";
+    const detail = stamp ? " · " + checkTime.format(new Date(status.lastSuccessAt)) + " МСК" : "";
+    if (element.textContent !== label + detail) element.textContent = label + detail;
+    if (streamTimer !== null) return;
+    streamTimer = setTimeout(() => {
+      streamTimer = null;
+      updateInvestments();
+      updateLiveQuote();
+    }, 180);
+  });
+  investEvents.addEventListener("error", () => {
+    byId("invest-update-status").textContent = "Восстанавливаем связь с локальным сервисом";
+  });
+}
+
+async function updateLiveQuote() {
+  const instrument = liveInstrument;
+  const target = byId("invest-live-quote");
+  if (!instrument || !target || !dialog.open) return;
+  try {
+    const response = await fetch("/api/invest/quote?instrument=" + encodeURIComponent(instrument));
+    const quote = (response.ok ? await response.json() : {}).quote;
+    if (!dialog.open || instrument !== liveInstrument) return;
+    target.hidden = !quote;
+    if (quote) target.textContent = "Котировка из потока · " + new Intl.NumberFormat("ru-RU", {maximumFractionDigits:9})
+      .format(Number(quote.value)) + " · " + checkTime.format(new Date(quote.at)) + " МСК";
+  } catch {
+    target.hidden = true;
+  }
 }
 
 async function readInvestPortfolio(account) {
@@ -387,7 +439,9 @@ document.addEventListener("click",e=>{
     if (!position) return;
     byId("details").innerHTML = investments.assetDetails(position);
     marketInstrument = null;
+    liveInstrument = position.instrumentUid;
     dialog.showModal();
+    updateLiveQuote();
     byId("invest-market-request")?.addEventListener("click", () => requestAssetMarket(position.instrumentUid));
   }
   else if(b.id==="invest-journal-refresh")requestJournalWork("operations");
@@ -447,12 +501,14 @@ document.addEventListener("change", event => {
 window.addEventListener("hashchange",()=>{
   if(dialog.open)dialog.close();
   marketInstrument = null;
+  liveInstrument = null;
   const route = investments.readRoute(location.hash);
   if (route.journal) journalFilters = {...journalFilters, account:route.account || "", page:"1"};
   if (route.analytic) analyticsError = "";
   notice.textContent="";
   render();
   updateInvestments();
+  watchInvestments();
   if (location.hash !== "#page-main") {
     byId("page-main").focus({preventScroll:true});
     window.scrollTo(0,0);
@@ -529,6 +585,7 @@ renderNavigation(initialSection);
 if (initialSection === "invest") render();
 updateInvestments();
 updateSync();
+watchInvestments();
 setInterval(updateInvestments, 1800);
 setInterval(updateAssetMarket, 2200);
 setInterval(() => updateSync(), 10000);

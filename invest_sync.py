@@ -7,7 +7,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from uuid import uuid4
 
-from invest_client import FULL_ACCESS, NO_ACCESS, READ_ONLY, InvestError, decimal_text
+from invest_client import (
+    FULL_ACCESS,
+    NO_ACCESS,
+    READ_ONLY,
+    InvestClient,
+    InvestError,
+    decimal_text,
+)
 
 SUPPORTED_TYPES = {"ACCOUNT_TYPE_TINKOFF", "ACCOUNT_TYPE_TINKOFF_IIS"}
 INACTIVE_STATES = {"closed", "pending", "unsupported"}
@@ -74,6 +81,7 @@ class InvestSync:
         self._worker = None
         self._closed = False
         self._worker_failure = None
+        self.on_published = None
 
     def request_refresh(self):
         with self._lock:
@@ -103,6 +111,8 @@ class InvestSync:
             with self._lock:
                 self._worker_failure = error
                 self._active_id = None
+        if self.on_published:
+            self.on_published()
 
     def close(self):
         with self._lock:
@@ -129,6 +139,39 @@ class InvestSync:
         latest = self.store.read().get("latest", {})
         detail = latest.get("details", {}).get(account_id)
         return detail | {"version": latest["version"]} if detail is not None else None
+
+    def stream_targets(self):
+        result = self.store.read().get("latest") or empty_result()
+        if result.get("error") in {"write_access", "no_read_access", "wrong_token"}:
+            return (), ()
+        ready = [detail for detail in result["details"].values() if detail["state"] == "ready"]
+        accounts = tuple(sorted(detail["id"] for detail in ready))
+        assets = tuple(sorted({row["instrumentUid"] for detail in ready for row in detail["positions"]
+                               if row.get("instrumentUid") and row.get("instrumentType") != "currency"}))
+        return accounts, assets
+
+    def publish_stream_portfolio(self, document):
+        account = document.get("accountId")
+        portfolio = InvestClient.parse_portfolio(document, account)
+        with self._refresh_lock:
+            result = self.store.read().get("latest")
+            if not result or result["state"] != "ready":
+                return None
+            details = result["details"]
+            before = details.get(account)
+            if not before or before["state"] != "ready":
+                return None
+            details[account] = self._apply_portfolio(before, portfolio, self.clock(), before["balances"], before.get("balancesReason"))
+            if stable_details(before) == stable_details(details[account]):
+                return None
+            ready = [entry for entry in details.values() if entry["state"] == "ready"]
+            summaries = [{key:value for key, value in entry.items() if key not in {"positions", "balances"}}
+                         for entry in details.values()]
+            result.update({"accounts": summaries, "total": money_total([entry["total"] for entry in ready]),
+                           "daily": daily_result(ready), "lastOutcome": "updated",
+                           "asOf": min(entry["asOf"] for entry in ready), "source": "t-invest-stream"})
+            result.pop("version", None)
+            return self.store.publish(result, complete=True)
 
     def refresh_snapshot(self):
         with self._refresh_lock:
@@ -254,6 +297,10 @@ class InvestSync:
             balances = received_balances
         except InvestError as error:
             balances_reason = error.code
+        return self._apply_portfolio(detail, portfolio, observation, balances, balances_reason)
+
+    @staticmethod
+    def _apply_portfolio(detail, portfolio, observation, balances, balances_reason):
         return detail | {"state": "ready", "total": portfolio.total, "asOf": observation.isoformat(),
                          "positions": portfolio.positions, "balances": balances, "balancesReason": balances_reason,
                          "expectedYield": (decimal_text(portfolio.expected_yield)

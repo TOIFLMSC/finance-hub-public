@@ -220,14 +220,18 @@ def position(data):
     return details
 
 
-def verified_opener(ca_file=None):
+def verified_context(ca_file=None):
     context = ssl.create_default_context()
     if ca_file is not None:
         try:
             context.load_verify_locations(cafile=str(ca_file))
         except OSError:
             raise InvestError("invalid_ca_file") from None
-    return build_opener(HTTPSHandler(context=context), NoRedirect())
+    return context
+
+
+def verified_opener(ca_file=None):
+    return build_opener(HTTPSHandler(context=verified_context(ca_file)), NoRedirect())
 
 
 class InvestClient:
@@ -236,6 +240,7 @@ class InvestClient:
             raise InvestError("invalid_token")
         self._token = token
         self.timeout = timeout
+        self.ca_file = ca_file
         self.opener = verified_opener(ca_file) if opener is None else opener
 
     def _post(self, method, payload):
@@ -286,6 +291,10 @@ class InvestClient:
 
     def get_portfolio(self, account_id, currency="RUB"):
         result = self._post("OperationsService/GetPortfolio", {"accountId": account_id, "currency": currency})
+        return self.parse_portfolio(result, account_id, currency)
+
+    @staticmethod
+    def parse_portfolio(result, account_id, currency="RUB"):
         if result.get("accountId") != account_id:
             raise InvestError("invalid_response")
         total = money(result.get("totalAmountPortfolio"))

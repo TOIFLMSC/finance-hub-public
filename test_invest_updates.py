@@ -1,0 +1,134 @@
+import json
+import threading
+import unittest
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from unittest.mock import Mock
+
+from finance_hub import Handler
+from invest_client import InvestError
+from invest_streams import InvestStreams, requests, subscribe_reply
+from invest_updates import InvestUpdater
+
+START = datetime(2026, 6, 8, 12, tzinfo=UTC)
+
+
+class UpdateStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.now = START
+        self.snapshot = Mock(return_value=19)
+        self.journal = Mock()
+        self.updater = InvestUpdater(self.snapshot, self.journal, clock=lambda: self.now)
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+    def test_reconnect_reconciles_before_fresh(self):
+        self.assertEqual(self.updater.reconcile()["state"], "fresh")
+        self.assertEqual(self.updater.status()["mode"], "polling")
+        self.updater.stream_ready()
+        self.assertEqual(self.updater.status()["state"], "reconciling")
+        self.journal.side_effect = InvestError("unavailable")
+        self.assertEqual(self.updater.reconcile()["state"], "reconciling")
+        self.journal.side_effect = None
+        self.updater.reconcile()
+        self.assertEqual(self.updater.status()["state"], "fresh")
+        self.assertEqual(self.updater.status()["mode"], "stream")
+        self.assertEqual(self.updater.status()["snapshotVersion"], 19)
+
+    def test_rate_limit_delays_retry(self):
+        self.snapshot.side_effect = InvestError("rate_limit")
+        self.assertEqual(self.updater.reconcile()["state"], "paused")
+        self.updater.stream_ready()
+        self.advance(59)
+        self.updater.reconcile()
+        self.assertEqual(self.snapshot.call_count, 1)
+        self.advance(1)
+        self.snapshot.side_effect = None
+        self.updater.reconcile()
+        self.assertEqual(self.snapshot.call_count, 2)
+        self.assertEqual(self.updater.status()["state"], "fresh")
+
+    def test_market_closed_is_not_transport_error(self):
+        self.updater.stream_ready()
+        self.updater.reconcile()
+        self.updater.market_state("closed")
+        self.assertEqual(self.updater.status()["state"], "market_closed")
+        self.assertIsNone(self.updater.status()["reason"])
+        self.updater.stream_failure("stream_timeout")
+        self.assertEqual(self.updater.status()["mode"], "polling")
+        self.assertEqual(self.updater.status()["reason"], "stream_timeout")
+        self.advance(300)
+        self.assertEqual(self.updater.status()["state"], "stale")
+
+    def test_rest_schedule_uses_confirmed_mode(self):
+        self.updater.reconcile()
+        self.advance(59)
+        self.assertFalse(self.updater.due())
+        self.advance(1)
+        self.assertTrue(self.updater.due())
+        self.updater.stream_ready()
+        self.updater.reconcile()
+        self.advance(299)
+        self.assertFalse(self.updater.due())
+        self.advance(1)
+        self.assertTrue(self.updater.due())
+        self.assertEqual(self.updater.status()["state"], "stale")
+
+    def test_sse_starts_with_status_and_publishes_versions_without_blocking_health(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        server.invest_event_slots = threading.BoundedSemaphore(1)
+        server.invest_updates = self.updater
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(self.updater.close)
+        port = server.server_port
+        with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as receiver:
+            receiver.request("GET", "/api/invest/updates")
+            event = receiver.getresponse()
+            self.assertEqual(event.status, 200)
+            self.assertEqual(event.headers.get_content_type(), "text/event-stream")
+            self.assertTrue(event.readline().startswith(b"retry:"))
+            self.assertEqual(event.readline(), b"\n")
+            self.assertTrue(event.readline().startswith(b"id:"))
+            self.assertEqual(json.loads(event.readline().removeprefix(b"data: "))["state"], "reconciling")
+            self.assertEqual(event.readline(), b"\n")
+            with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as independent:
+                independent.request("GET", "/api/health")
+                self.assertEqual(json.load(independent.getresponse()), {"application":"finance-hub"})
+            self.updater.data_published(20)
+            self.assertTrue(event.readline().startswith(b"id:"))
+            self.assertEqual(json.loads(event.readline().removeprefix(b"data: "))["snapshotVersion"], 20)
+
+    def test_subscription_ack_requires_full_scope_and_position_invalidates_snapshot(self):
+        sync = Mock()
+        reader = InvestStreams(lambda: None, sync, self.updater)
+        ids, expected = {"demo"}, {"positions"}
+        pending = {"subscriptions"}
+        position = {"accountId":"demo"}
+        self.assertFalse(reader._message("positions", "position", position, ids, pending, expected))
+        self.assertEqual(requests("positions", ["demo"])[0]["withInitialPositions"], True)
+        with self.assertRaises(InvestError):
+            reader._message("positions", "subscriptions", {"accounts":[]}, ids, pending, expected)
+        ack = {"accounts":[{"accountId":"demo", "subscriptionStatus":"POSITIONS_SUBSCRIPTION_STATUS_SUCCESS"}]}
+        self.assertTrue(reader._message("positions", "subscriptions", ack, ids, pending, expected))
+        self.assertFalse(pending)
+        self.assertEqual(self.updater.status()["mode"], "stream")
+        self.assertTrue(reader._message("positions", "position", position, ids, pending, expected))
+        sync.request_refresh.assert_called_once()
+
+    def test_market_status_and_quotes_are_scoped_to_subscribed_instruments(self):
+        sync = Mock()
+        reader = InvestStreams(lambda: None, sync, self.updater)
+        payload = {"infoSubscriptions":[{"instrumentUid":"asset", "subscriptionStatus":"SUBSCRIPTION_STATUS_SUCCESS"}]}
+        self.assertEqual(subscribe_reply("market", "subscribeInfoResponse", payload), {"asset"})
+        self.assertFalse(reader._message("market", "lastPrice", {"instrumentUid":"other"}, {"asset"}, set(), {"market"}))
+        quote = {"instrumentUid":"asset", "time":START.isoformat(), "price":{"units":"120"}}
+        self.assertTrue(reader._message("market", "lastPrice", quote, {"asset"}, set(), {"market"}))
+        self.assertEqual(reader.quote("asset")["value"], "120")
+        self.assertIsNone(reader.quote("other"))

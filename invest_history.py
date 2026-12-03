@@ -25,8 +25,11 @@ class InvestHistory:
         self._stop = threading.Event()
 
     def close(self):
-        self._stop.set()
+        self.stop()
         self._executor.shutdown(wait=True, cancel_futures=True)
+
+    def stop(self):
+        self._stop.set()
 
     def status(self, kind, scope=None, start=None, end=None):
         with self._lock:
@@ -117,6 +120,41 @@ class InvestHistory:
             return {"state": "partial" if complete else "error", "reason": failures[0]["reason"],
                     "failures": failures}
         return {"state": "ready" if complete else "empty", "reason": None}
+
+    def reconcile_operations(self, now, last_success):
+        client = self.client_factory()
+        if client is None:
+            raise InvestError("disconnected")
+        default_start = (last_success or now - timedelta(days=7)) - timedelta(days=2)
+        for account in self._accounts(client, None):
+            if account.status == "ACCOUNT_STATUS_CLOSED":
+                if not account.closed_at:
+                    raise InvestError("closing_date_unknown")
+                finish = min(now, datetime.fromisoformat(utc_text(account.closed_at)))
+                if finish < default_start:
+                    continue
+            else:
+                finish = now
+            if not account.opened_at:
+                raise InvestError("opening_date_unknown")
+            with self._lock:
+                account_lock = self._account_locks.setdefault(account.id, threading.Lock())
+            with account_lock:
+                covered = self.ledger.latest_window_end(account.id)
+                start = min(default_start, datetime.fromisoformat(covered) - timedelta(days=2)) if covered else default_start
+                self._reconcile_account(client, account, start, finish)
+
+    def _reconcile_account(self, client, account, start, finish):
+        start = max(start, datetime.fromisoformat(utc_text(account.opened_at)))
+        while start < finish and not self._stop.is_set():
+            end = min(start + timedelta(days=30), finish)
+            fetched = client.fetch_operations(account.id, start.isoformat(), end.isoformat())
+            outcome = self.ledger.merge(account.id, fetched)
+            if outcome.state != "complete":
+                raise InvestError(outcome.reason)
+            start = end
+        if self._stop.is_set():
+            raise InvestError("service_stopping")
 
     def _load_account_history(self, client, account):
         if not account.opened_at:

@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import sys
+import threading
 import warnings
 import webbrowser
 from collections import Counter
@@ -16,6 +17,7 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
@@ -223,6 +225,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():
             return self.reply(403, {})
+        if self.path == "/api/invest/updates":
+            return self.invest_update_events()
         if self.path.startswith("/api/invest/"):
             return self.read_investment()
         if self.path == "/api/health":
@@ -242,6 +246,11 @@ class Handler(BaseHTTPRequestHandler):
             target = urlsplit(self.path)
             if target.path == "/api/invest/overview" and not target.query:
                 return self.reply(200, self.server.invest.overview())
+            if target.path == "/api/invest/quote":
+                query = invest_query(target.query)
+                if query.keys() != {"instrument"} or not query["instrument"]:
+                    raise ValueError("Укажите один инструмент")
+                return self.reply(200, {"quote":self.server.invest_streams.quote(query["instrument"])})
             if target.path in {"/api/invest/analytics", "/api/invest/payouts"}:
                 return self.read_investment_analytics(target.path, invest_query(target.query))
             if target.path in {"/api/invest/operations", "/api/invest/operations.csv",
@@ -261,6 +270,35 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": error.code})
         except sqlite3.Error:
             return self.reply(503, {"error": "Инвестиционный снимок временно недоступен"})
+
+    def invest_update_events(self):
+        if not self.server.invest_event_slots.acquire(blocking=False):
+            return self.reply(503, {"error":"Слишком много открытых вкладок"})
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.connection.settimeout(4)
+            self.wfile.write(b"retry: 2500\n\n")
+            token, limit = None, monotonic() + 180
+            while monotonic() < limit:
+                status, current = self.server.invest_updates.signals(token, 8)
+                if status is None:
+                    break
+                if current == token:
+                    self.wfile.write(b": heartbeat\n\n")
+                else:
+                    packet = f"id: {current}\ndata: {json.dumps(status, separators=(',', ':'))}\n\n"
+                    self.wfile.write(packet.encode())
+                self.wfile.flush()
+                token = current
+        except (OSError, ConnectionError):
+            pass
+        finally:
+            self.server.invest_event_slots.release()
 
     def read_investment_analytics(self, path, query):
         if query.keys() - {"account", "from", "to"}:
@@ -315,6 +353,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/sync":
             return self.reply(200, self.server.sync.request_now())
         if self.path == "/api/invest/refresh":
+            updates = getattr(self.server, "invest_updates", None)
+            if updates and updates.broker_paused():
+                return self.reply(429, {"error":"rate_limit"})
             try:
                 job = self.server.invest.request_refresh()
             except RuntimeError:
@@ -382,7 +423,9 @@ def main():
     from invest_market import InvestMarket
     from invest_references import InvestReferences
     from invest_store import InvestStore
+    from invest_streams import InvestStreams
     from invest_sync import InvestSync
+    from invest_updates import InvestUpdater
     from sync_service import SyncService
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -453,14 +496,42 @@ def main():
         ledger, market = InvestLedger(args.database), InvestMarket(args.database)
         analytics = InvestHistorical(ledger, market, InvestReferences(args.database, ca_file=args.invest_ca_file))
         server.invest_history = InvestHistory(ledger, market, client_factory, analytics=analytics)
+        server.invest_event_slots = threading.BoundedSemaphore(8)
+
+        def reconcile_snapshot():
+            outcome = server.invest.refresh_snapshot()
+            overview = server.invest.store.read().get("latest", {})
+            if outcome not in {"updated", "unchanged", "empty"}:
+                problem = overview.get("error") or next((entry["reason"] for entry in overview.get("accounts", [])
+                                                        if entry.get("reason") == "rate_limit"), None)
+                raise InvestError(problem or outcome)
+            return overview["version"]
+
+        updates = InvestUpdater(reconcile_snapshot, server.invest_history.reconcile_operations, configured=token_path.is_file)
+        streams = InvestStreams(client_factory, server.invest, updates)
+        server.invest_updates = updates
+        server.invest_streams = streams
+
+        def notify_snapshot():
+            try:
+                version = server.invest.store.read().get("latest", {}).get("version")
+            except sqlite3.Error:
+                version = None
+            updates.data_published(version)
+
+        server.invest.on_published = notify_snapshot
         try:
             if token_path.is_file():
-                server.invest.request_refresh()
+                updates.start()
+                streams.start()
             print(f"Finance Hub: http://127.0.0.1:{server.server_port}/", flush=True)
             if args.open_browser:
                 webbrowser.open(url)
             server.serve_forever()
         finally:
+            server.invest_history.stop()
+            streams.close()
+            updates.close()
             server.invest_history.close()
             server.invest.close()
 
