@@ -1,0 +1,266 @@
+"""Local desktop web app for reviewing the verified T-Bank snapshot."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import re
+import sqlite3
+import webbrowser
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "private-data"
+DB = DATA / "finance-hub.sqlite3"
+STATUSES = {"candidate", "confirmed", "review", "rejected"}
+AMOUNT_FORMAT = re.compile(
+    r"[+-]?(?:(?:\d+|\d{1,3}(?:[ \xa0]\d{3})+)(?:[.,]\d*)?|[.,]\d+)", re.ASCII
+)
+BRIDGE_ORIGIN = "chrome-extension://okhhdacjcbflagpdpgdplaolnnafbopo"
+STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
+          "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
+          "/styles.css": ("web/styles.css", "text/css; charset=utf-8")}
+
+
+@contextmanager
+def connect(path):
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    try:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS batch (signature TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS operation (
+                id INTEGER PRIMARY KEY, occurred TEXT, account TEXT, merchant TEXT,
+                category TEXT, currency TEXT, cents INTEGER, status TEXT, in_analytics INTEGER);
+            CREATE TABLE IF NOT EXISTS series (
+                id TEXT PRIMARY KEY, label TEXT, confidence TEXT, cadence TEXT, reason TEXT);
+            CREATE TABLE IF NOT EXISTS link (
+                seq TEXT REFERENCES series(id), op INTEGER PRIMARY KEY REFERENCES operation(id));
+            CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+        """)
+        yield db
+    finally:
+        db.close()
+
+
+def read_rows(blob):
+    return csv.DictReader(io.StringIO(blob.decode("utf-8-sig"), newline=""), delimiter=";")
+
+
+def cents(value):
+    value = value.strip()
+    if not AMOUNT_FORMAT.fullmatch(value):
+        raise ValueError("Некорректная денежная сумма")
+    amount = Decimal(value.replace(" ", "").replace("\xa0", "").replace(",", "."))
+    numerator, denominator = amount.as_integer_ratio()
+    minor_units, remainder = divmod(numerator * 100, denominator)
+    if remainder:
+        raise ValueError("Некорректная денежная сумма")
+    return minor_units
+
+
+def import_snapshot(db, bank_path, series_path, *, require_empty=False):
+    bank_blob, series_blob = bank_path.read_bytes(), series_path.read_bytes()
+    bank_digest = hashlib.sha256(bank_blob).hexdigest()
+    series_digest = hashlib.sha256(series_blob).hexdigest()
+    signature = "v2:" + bank_digest + ":" + series_digest
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM batch WHERE signature=?", (signature,)).fetchone():
+            return
+        if require_empty and db.execute("SELECT 1 FROM operation LIMIT 1").fetchone():
+            raise ValueError("Для начального импорта нужна пустая база")
+        for table in ("link", "series", "operation", "batch"):
+            db.execute("DELETE FROM " + table)
+        ops = {}
+        for i, row in enumerate(read_rows(bank_blob), 1):
+            when = datetime.strptime(row["Дата операции"], "%d.%m.%Y %H:%M:%S").isoformat()
+            op = (i, when, row["Имя счёта"], row["Описание"],
+                  row["Ваша категория"].strip() or row["Категория по-умолчанию"],
+                  row["Валюта операции"], cents(row["Сумма операции"]),
+                  row["Статус"], int(row["Учёт в аналитике"] == "Да"))
+            ops[i] = op
+        if not ops:
+            raise ValueError("В срезе нет операций")
+        db.executemany("INSERT INTO operation VALUES (?,?,?,?,?,?,?,?,?)", ops.values())
+        occurrences = Counter()
+        identities = {}
+        for i, op in ops.items():
+            evidence = (op[1], op[2], op[3], op[5], op[6], op[7])
+            occurrences[evidence] += 1
+            identities[i] = (*evidence, occurrences[evidence])
+        candidates = list(read_rows(series_blob))
+        if not candidates:
+            raise ValueError("Отсутствует проверенная очередь кандидатов")
+        for row in candidates:
+            refs = [int(i) for i in row["Номера записей CSV (от 1 без заголовка)"].split(",")]
+            selected = sorted((ops[i] for i in refs), key=lambda op: (op[1], op[0]))
+            last = selected[-1]
+            if (len(refs) != int(row["Наблюдений"]) or len(refs) != len(set(refs))
+                    or any(op[7] != "Ок" or op[6] >= 0 or op[5] != row["Валюта операции"] for op in selected)
+                    or -sum(op[6] for op in selected) != cents(row["Списано по выбранным строкам"])
+                    or -last[6] != cents(row["Последняя сумма"])):
+                raise ValueError("Список кандидатов расходится с выгрузкой")
+            identity = sorted(identities[i] for i in refs)
+            key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+            legacy = [(op[1], op[2], op[3], op[5], op[6], op[0]) for op in selected]
+            legacy_key = hashlib.sha256(json.dumps(legacy, ensure_ascii=False).encode()).hexdigest()
+            db.execute("INSERT OR IGNORE INTO decision SELECT ?,status FROM decision WHERE id=?", (key, legacy_key))
+            db.execute("INSERT INTO series VALUES (?,?,?,?,?)",
+                       (key, last[3], row["Основание проверки"], row["Периодичность"], row["Критерий выбора"]))
+            db.executemany("INSERT INTO link VALUES (?,?)", [(key, i) for i in refs])
+        db.execute("INSERT INTO batch VALUES (?)", (signature,))
+
+
+def snapshot(db):
+    with db:
+        db.execute("BEGIN")
+        ops = [dict(r) for r in db.execute("SELECT * FROM operation ORDER BY occurred DESC, id")]
+        series = {r["id"]: dict(r, operations=[]) for r in db.execute("""
+            SELECT s.*, coalesce(d.status, 'candidate') AS status FROM series s
+            LEFT JOIN decision d ON s.id=d.id ORDER BY label, id""")}
+        for row in db.execute("SELECT seq,op FROM link ORDER BY op"):
+            series[row["seq"]]["operations"].append(row["op"])
+        return {"operations": ops, "series": list(series.values())}
+
+
+def set_decision(db, key, status):
+    if status not in STATUSES:
+        raise ValueError("Неизвестный статус")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM series WHERE id=?", (key,)).fetchone():
+            raise ValueError("Серия отсутствует")
+        db.execute("INSERT INTO decision VALUES (?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status",
+                   (key, status))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, payload, mime="application/json; charset=utf-8"):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def valid_host(self):
+        port = self.server.server_port
+        return self.headers.get("Host") in {f"localhost:{port}", f"127.0.0.1:{port}"}
+
+    def do_GET(self):
+        if not self.valid_host():
+            return self.reply(403, {})
+        if self.path == "/api/health":
+            return self.reply(200, {"application": "finance-hub"})
+        if self.path == "/api/sync":
+            return self.reply(200, self.server.sync.status())
+        if self.path in STATIC:
+            name, mime = STATIC[self.path]
+            return self.reply(200, (ROOT / name).read_bytes(), mime)
+        if self.path == "/api/snapshot":
+            with connect(self.server.database) as db:
+                return self.reply(200, snapshot(db))
+        return self.reply(404, {})
+
+    def do_POST(self):
+        if not self.valid_host():
+            return self.reply(403, {})
+        if self.path in {"/api/bridge/job", "/api/bridge/result"}:
+            if self.headers.get("Origin") != BRIDGE_ORIGIN:
+                return self.reply(403, {})
+            try:
+                if self.path.endswith("/job"):
+                    return self.reply(200, self.server.sync.claim())
+                receipt = self.read_json(2048)
+                return self.reply(200, self.server.sync.finish(receipt))
+            except (ValueError, UnicodeError, TypeError):
+                return self.reply(400, {"error": "Некорректный результат выгрузки"})
+            except (sqlite3.Error, OSError):
+                return self.reply(503, {"error": "Сервис временно недоступен"})
+        if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+            return self.reply(403, {})
+        if self.path == "/api/sync":
+            return self.reply(200, self.server.sync.request_now())
+        if self.path != "/api/decision":
+            return self.reply(404, {})
+        try:
+            data = self.read_json(1024)
+            if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("id","status")):
+                return self.reply(400, {})
+            with connect(self.server.database) as db:
+                set_decision(db, data["id"], data["status"])
+        except (ValueError, UnicodeError):
+            return self.reply(400, {"error": "Проверьте данные решения"})
+        except sqlite3.Error:
+            return self.reply(503, {"error": "Не удалось сохранить решение. Повторите попытку."})
+        self.reply(200, {"saved": True})
+
+    def read_json(self, limit):
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= limit or self.headers.get_content_type() != "application/json":
+            raise ValueError("Неверный формат запроса")
+        data = json.loads(self.rfile.read(size))
+        if not isinstance(data, dict):
+            raise ValueError("Ожидался объект")  # noqa: TRY004 - malformed JSON input is a validation error
+        return data
+
+
+def main():
+    from sync_service import SyncService
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--database", type=Path, default=DB)
+    parser.add_argument("--downloads", type=Path, help="Папка загрузок Chrome, если она отличается от системной")
+    parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--import-bank", type=Path, help="Начальная выписка для пустой базы")
+    parser.add_argument("--import-candidates", type=Path, help="Список кандидатов для начальной выписки")
+    args = parser.parse_args()
+    if (args.import_bank is None) != (args.import_candidates is None):
+        parser.error("Для начального импорта укажите оба CSV-файла")
+    args.database.parent.mkdir(parents=True, exist_ok=True)
+    if args.import_bank is not None:
+        try:
+            with connect(args.database) as db:
+                import_snapshot(db, args.import_bank, args.import_candidates, require_empty=True)
+        except (OSError, KeyError, ValueError, csv.Error, sqlite3.Error, OverflowError):
+            parser.exit(1, "Начальный импорт не выполнен. Проверьте файлы и используйте пустую базу.\n")
+        return
+    url = f"http://127.0.0.1:{args.port}/"
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        if args.open_browser:
+            with urlopen(url + "api/health", timeout=2) as response:
+                if json.load(response) == {"application": "finance-hub"}:
+                    webbrowser.open(url)
+                    return
+        raise
+    with server:
+        with connect(args.database):
+            pass
+        server.database = args.database
+        server.sync = SyncService(args.database, downloads=args.downloads)
+        print(f"Finance Hub: http://127.0.0.1:{server.server_port}/", flush=True)
+        if args.open_browser:
+            webbrowser.open(url)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

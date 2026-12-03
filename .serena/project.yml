@@ -1,0 +1,42 @@
+project_name: finance-hub
+encoding: utf-8
+read_only: true
+agent_interface: tools
+fixed_tools:
+- find_symbol
+- find_referencing_symbols
+- get_symbols_overview
+- initial_instructions
+ignore_all_files_in_gitignore: true
+ignored_paths:
+- private-data/**
+- .tools/**
+- .codegraph/**
+- .codex/**
+- .serena/**
+- .venv/**
+- node_modules/**
+- .pnpm-store/**
+- .env
+- .env.*
+language_servers:
+- python
+- typescript
+default_modes: null
+added_modes: null
+included_apis: []
+excluded_apis: []
+excluded_tools: []
+included_optional_tools: []
+symbol_info_budget: null
+language_backend: null
+line_ending: null
+read_only_memory_patterns: []
+ignored_memory_patterns: []
+ls_specific_settings: {}
+ls_workspace_folders:
+- .
+ls_additional_workspace_folders: []
+initial_prompt: ''
+activation_command: null
+activation_command_timeout: 180.0

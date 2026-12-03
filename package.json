@@ -1,0 +1,15 @@
+{
+  "name": "finance-hub",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "lint": "eslint web chrome-sync eslint.config.js --max-warnings 0",
+    "test": "node --test chrome-sync/test.mjs web/test.mjs docs/finance-hub-design/design.test.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "globals": "16.5.0"
+  }
+}

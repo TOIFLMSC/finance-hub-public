@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Finance Hub · экспорт Т-Банка",
+  "version": "1.0.3",
+  "description": "Штатный CSV из открытого сеанса банка для Finance Hub на этом ПК.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqmN8oHET5xjHDQrd5kVh7ITZXkvTL0D05oqUS5QultR16eyqsmQ6bU/aM6OpetOw1foCF7XyhLUYh9de2w8DI1Fn/AkxKBRMjp238O+bSZS4Z6brvhXnwKxzNpeiaGKMXbRr61aE2oyCAyADA4FF0TizVyIJJ4m6rQQNk7EdiGC/Rtw6rBOxmCf3ir4utT+9/xqnIT9Q/mHaMip6CeOO/ATW72dTXUcKwuF+P2WwxfKF+Eduh1tpldwWW9+bLJOliIIWvm19f+O1Xl706iOrVbGaBi3XFchnTrKs2ZeSPQu9SHRCZxhELnSKivsoyxlMCQ1qk5Zpt5TRFAo0lDHVUQIDAQAB",
+  "permissions": [
+    "alarms",
+    "scripting",
+    "downloads",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://www.tbank.ru/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  }
+}

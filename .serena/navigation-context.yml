@@ -1,0 +1,4 @@
+name: finance-hub-navigation
+single_project: true
+description: Read-only symbol navigation for the active Finance Hub checkout.
+prompt: Use Serena to inspect definitions and references in this checkout.

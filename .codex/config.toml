@@ -1,0 +1,22 @@
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+
+[agents]
+max_concurrent_threads_per_session = 3
+
+[features]
+multi_agent_v2 = true
+
+[mcp_servers.codegraph]
+command = "python"
+args = ["-B", "tools/dev_navigation.py", "codegraph"]
+enabled_tools = ["codegraph_explore", "codegraph_node"]
+startup_timeout_sec = 30
+tool_timeout_sec = 60
+
+[mcp_servers.serena]
+command = "python"
+args = ["-B", "tools/dev_navigation.py", "serena"]
+enabled_tools = ["find_symbol", "find_referencing_symbols", "get_symbols_overview", "initial_instructions"]
+startup_timeout_sec = 90
+tool_timeout_sec = 90

@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true
+  },
+  "include": [
+    "web/**/*.js",
+    "web/**/*.mjs",
+    "chrome-sync/**/*.js",
+    "chrome-sync/**/*.mjs",
+    "eslint.config.js"
+  ],
+  "exclude": [
+    "private-data",
+    ".tools",
+    ".codegraph",
+    ".serena",
+    ".git",
+    "**/.venv",
+    "**/node_modules",
+    "**/.pnpm-store"
+  ]
+}

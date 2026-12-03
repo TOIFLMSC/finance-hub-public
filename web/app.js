@@ -1,0 +1,206 @@
+"use strict";
+const view = document.querySelector("#view");
+const dialog = document.querySelector("dialog");
+const notice = document.querySelector("#notice");
+const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
+const money = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:2, signDisplay:"negative"});
+const monthName = new Intl.DateTimeFormat("ru-RU", {month:"long", year:"numeric", timeZone:"UTC"});
+const countFormat = new Intl.NumberFormat("ru-RU");
+const rub = cents => money.format(cents / 100);
+const day = iso => iso.slice(0,10).split("-").reverse().join(".");
+const titleMonth = value => monthName.format(new Date(value + "-01T00:00:00Z"));
+const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const amountHtml = (cents, currency) => currency === "RUB" ? rub(cents) : countFormat.format(cents / 100) + " " + escapeHtml(currency);
+const sum = rows => rows.reduce((total, row) => total + row.cents, 0);
+const sortedUnique = values => [...new Set(values)].sort((a,b) => a.localeCompare(b,"ru"));
+const byId = id => document.getElementById(id);
+let operations = [], series = [], months = [], accounts = [], page = 0;
+let month = "", account = "", category = "", queue = "candidate", confidence = "", ledgerMode = "spend";
+let openedSeries = null;
+const pageSize = 30;
+const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
+function isExpenseCategory(op) {
+  return op.status === "Ок" && op.currency === "RUB" && op.in_analytics && !movementCategories.has(op.category);
+}
+function select(id, label, entries, current) {
+  const options = entries.map(([value,text]) => `<option value="${escapeHtml(value)}" ${value===current?"selected":""}>${escapeHtml(text)}</option>`).join("");
+  return `<label>${label}<select id="${id}">${options}</select></label>`;
+}
+function section(title, subtitle) {
+  return `<div class="section-head"><div><h1>${title}</h1><p class="sub">${subtitle}</p></div></div>`;
+}
+function operationTable(rows) {
+  if (!rows.length) return '<p class="empty">За выбранный период операций нет.</p>';
+  return `<table><thead><tr><th>Дата</th><th>Получатель / описание</th><th class="hide-small">Категория</th><th>Сумма</th></tr></thead><tbody>` +
+    rows.map(op => `<tr><td>${day(op.occurred)}</td><td>${escapeHtml(op.merchant)}<small class="stack">${escapeHtml(op.account)}${op.status==="Ок"?"":" · "+escapeHtml(op.status)}</small></td>
+      <td class="hide-small">${escapeHtml(op.category)}</td><td class="money">${amountHtml(op.cents,op.currency)}</td></tr>`).join("") + "</tbody></table>";
+}
+function spending() {
+  const scoped = operations.filter(op => (!month || op.occurred.startsWith(month)) && (!account || op.account===account));
+  const expenses = scoped.filter(isExpenseCategory);
+  const net = -sum(expenses);
+  const categories = new Map();
+  for (const op of expenses) categories.set(op.category, (categories.get(op.category)||0)-op.cents);
+  const ranked = [...categories.entries()].sort((a,b)=>b[1]-a[1]);
+  const ledger = (ledgerMode==="all"?scoped:expenses).filter(op=>!category||op.category===category);
+  const pages = Math.max(1, Math.ceil(ledger.length/pageSize));
+  page = Math.min(page,pages-1);
+  const pending = series.filter(s=>s.status==="candidate").length;
+  return section("Траты","История личных счетов Т‑Банка") +
+    '<div class="filters">' + select("period","Период",[["","Весь срез"],...months.map(m=>[m,titleMonth(m)])],month) +
+    select("account","Счёт",[["","Все счета"],...accounts.map(a=>[a,a])],account) + '</div>' +
+    `<div class="cols"><article class="panel hero"><span class="eyebrow">Расходы по выбранным категориям</span><strong class="big">${rub(net)}</strong>
+    <span class="note">Списания ${rub(-sum(expenses.filter(o=>o.cents<0)))} · Зачисления в тех же категориях ${rub(sum(expenses.filter(o=>o.cents>0)))}</span></article>
+    <article class="panel callout"><h2>Проверка подписок</h2><strong>Серий в очереди: ${pending}</strong><a class="cta" href="#subscriptions">Разобрать платежи →</a></article></div>
+    <article class="panel"><h2>Категории расходов</h2><p class="note">Успешные рублёвые операции, включённые банком в аналитику. Переводы, наличные и финансовые движения доступны в полном журнале.</p>
+    <div class="categories">${ranked.slice(0,8).map(([cat,value])=>`<button class="cat" data-category="${escapeHtml(cat)}"><span>${escapeHtml(cat)}</span><progress aria-hidden="true" max="${Math.max(1,ranked[0][1])}" value="${Math.max(0,value)}"></progress><b>${rub(value)}</b></button>`).join("")||'<p class="empty">Нет расходов</p>'}</div></article>
+    <article id="journal" class="panel space"><div class="between"><h2>Операции</h2><span class="note">${countFormat.format(ledger.length)} записей</span></div><div class="filters space">`+
+    select("mode","Журнал",[["spend","Расходные категории"],["all","Все движения и статусы"]],ledgerMode)+
+    select("category","Категория",[["","Все категории"],...sortedUnique((ledgerMode==="all"?scoped:expenses).map(o=>o.category)).map(c=>[c,c])],category)+
+    '</div>'+operationTable(ledger.slice(page*pageSize,(page+1)*pageSize))+
+    `<div class="pager"><button class="light" data-page="-1" ${page===0?"disabled":""}>Назад</button><small>${page+1} / ${pages}</small><button class="light" data-page="1" ${page+1===pages?"disabled":""}>Далее</button></div></article>`;
+}
+function subscriptions() {
+  const confirmed = series.filter(s=>["confirmed","review"].includes(s.status));
+  const monthly = confirmed.filter(s=>s.cadence==="месяц" && s.paid.length);
+  const totals = new Map();
+  for (const s of monthly) {
+    const {currency, cents} = s.paid[0];
+    totals.set(currency, (totals.get(currency) || 0) - cents);
+  }
+  const monthlyPrices = [...totals].map(([currency, cents]) => amountHtml(cents, currency)).join(" + ") || rub(0);
+  const tabs = Object.entries(statusNames).map(([key,label])=>`<button class="light" data-queue="${key}" aria-pressed="${queue===key}">${label} · ${series.filter(s=>s.status===key).length}</button>`).join("");
+  const rows = series.filter(s=>s.status===queue && (!confidence||s.confidence===confidence));
+  return section("Подписки","Проверяйте повторные платежи по их датам, суммам и получателям.")+
+    `<div class="cols"><article class="panel hero"><strong class="eyebrow">Подтверждённые месячные серии</strong><strong class="big">${monthlyPrices}</strong><span class="note">В месяц по последней цене · ${monthly.length} серий, включая помеченные к пересмотру</span></article>
+    <article class="panel callout"><h2>Очередь проверки</h2><strong>${series.filter(s=>s.status==="candidate").length} серий</strong><span class="note">У одной площадки могут быть несколько подписок. У каждой серии своя история списаний.</span></article></div>
+    <article class="panel"><h2>Регулярные платежи</h2><div class="actions">${tabs}</div>`+
+    select("confidence","Основание",[["","Все основания"],["Выраженный повтор","Выраженный повтор"],["На проверку","Возможный повтор"]],confidence)+
+    `<div class="list space">${rows.map(s=>{
+      const latest=s.paid[0];
+      return `<button class="series" data-series="${s.id}"><span><strong>${escapeHtml(s.label)}</strong>
+      <small>${escapeHtml((latest || s.history[0]).account)} · ${s.paid.length} списаний · ${escapeHtml(s.cadence)}</small></span>
+      <span class="end">${latest ? `<b>${amountHtml(-latest.cents,latest.currency)}</b><small>последнее ${day(latest.occurred)}</small>`
+        : "<small>Нет успешных списаний</small>"}</span></button>`;
+    }).join("")||'<p class="empty">Серий с таким статусом и основанием пока нет.</p>'}</div></article>`;
+}
+function render() {
+  const name=location.hash==="#subscriptions"?"subscriptions":"spending";
+  for(const a of document.querySelectorAll("nav a")) {
+    if(a.hash==="#"+name) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
+  }
+  view.innerHTML=name==="subscriptions"?subscriptions():spending();
+}
+function showSeries(id) {
+  const s=series.find(item=>item.id===id);
+  openedSeries=s;
+  const choices=Object.entries({confirmed:"Подтвердить подписку",review:"К пересмотру",rejected:"Исключить",candidate:"Вернуть на проверку"}).filter(([key])=>key!==s.status && (key!=="review"||s.status==="confirmed"));
+  byId("details").innerHTML=`<span class="badge">${escapeHtml(s.confidence)}</span><h2 id="dialog-title">${escapeHtml(s.label)}</h2>
+    <p>${escapeHtml(s.reason)}</p><p class="note space">Статус: ${statusNames[s.status]} · Списано по серии: ${amountHtml(Math.abs(sum(s.paid)),s.history[0].currency)}</p>
+    <div class="actions">${choices.map(([key,label])=>`<button class="${key==="confirmed"?"decision":"light"}" data-status="${key}">${label}</button>`).join("")}</div>
+    <p id="save-error" role="alert"></p><h3 class="space">Исходные списания</h3>${operationTable(s.history)}`;
+  dialog.showModal();
+}
+async function saveDecision(status) {
+  const s=openedSeries;
+  const buttons=dialog.querySelectorAll("[data-status]");
+  buttons.forEach(b=>b.disabled=true);
+  try {
+    const res=await fetch("/api/decision",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:s.id,status})});
+    if(!res.ok) throw Error();
+    s.status=status;
+    dialog.close();
+    render();
+    notice.textContent="Решение сохранено: "+s.label+" · "+statusNames[status];
+    view.querySelector('[data-queue="'+queue+'"]')?.focus();
+  } catch {
+    byId("save-error").textContent="Сохранить решение не удалось. Повторите попытку.";
+  } finally {buttons.forEach(b=>b.disabled=false);}
+}
+document.addEventListener("change",e=>{
+  const el=e.target;
+  switch(el.id){
+    case "period": month=el.value; category="";break;
+    case "account": account=el.value; category="";break;
+    case "category": category=el.value;break;
+    case "mode": ledgerMode=el.value; category="";break;
+    case "confidence": confidence=el.value;break;
+    default:return;
+  }
+  page=0;render();byId(el.id)?.focus();
+});
+document.addEventListener("click",e=>{
+  const b=e.target.closest("button");
+  if(!b)return;
+  const d=b.dataset;
+  if(b.id==="close")dialog.close();
+  else if(d.series)showSeries(d.series);
+  else if(d.status)saveDecision(d.status);
+  else if(d.queue){queue=d.queue;render();view.querySelector('[data-queue="'+queue+'"]').focus();}
+  else if(d.page){page+=Number(d.page);render();byId("journal").scrollIntoView();}
+  else if(d.category){category=d.category;ledgerMode="spend";page=0;render();byId("journal").scrollIntoView();}
+});
+window.addEventListener("hashchange",()=>{if(dialog.open)dialog.close();notice.textContent="";render();window.scrollTo(0,0);});
+async function start() {
+  try {
+    const response=await fetch("/api/snapshot");
+    if(!response.ok)throw Error();
+    const data=await response.json();
+    operations=data.operations;
+    const lookup=new Map(operations.map(o=>[o.id,o]));
+    series=data.series.map(s=>{
+      const history=s.operations.map(id=>lookup.get(id)).sort((a,b)=>b.occurred.localeCompare(a.occurred)||b.id-a.id);
+      return {...s,history,paid:history.filter(op=>op.status==="Ок" && op.cents<0)};
+    });
+    series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")||b.history.length-a.history.length||b.history[0].occurred.localeCompare(a.history[0].occurred));
+    months=sortedUnique(operations.map(o=>o.occurred.slice(0,7))).reverse();
+    accounts=sortedUnique(operations.map(o=>o.account));
+    render();
+    return true;
+  } catch {
+    if (!operations.length) view.innerHTML='<h1>История недоступна</h1><p>Проверьте запуск Finance Hub и обновите страницу.</p>';
+    return false;
+  }
+}
+
+const checkTime = new Intl.DateTimeFormat("ru-RU", {
+  day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit", timeZone:"Europe/Moscow"
+});
+const sourceStates = {
+  waiting:"Ожидание помощника Chrome", working:"Загрузка CSV",
+  login:"Требуется вход в Т-Банк", unavailable:"Выгрузка недоступна",
+  error:"Не удалось импортировать CSV", ok:"Синхронизировано"
+};
+let loadedAt, checking = false;
+async function updateSync(manual = false) {
+  if (checking) return;
+  checking = true;
+  try {
+    const response = await fetch("/api/sync", {method: manual ? "POST" : "GET"});
+    if (!response.ok) throw Error();
+    const sync = await response.json();
+    const stamp = sync.last_success || null;
+    const checked = sync.last_check ? " · Проверка " + checkTime.format(new Date(sync.last_check)) : "";
+    const next = Date.parse(sync.next_check) > Date.now() ? " · Следующая " + checkTime.format(new Date(sync.next_check)) : "";
+    const connected = sync.bridge_seen && Date.now() - Date.parse(sync.bridge_seen) < 180000;
+    const stateLabel = sync.problem || sourceStates[sync.state];
+    const helper = connected || sync.state === "waiting" ? "" : " · Ожидание помощника Chrome";
+    byId("sync-state").textContent = stateLabel + checked + next + helper;
+    byId("refresh").disabled = sync.state === "working";
+    if (loadedAt !== stamp && !dialog.open && await start()) {
+      loadedAt = stamp;
+      byId("coverage").textContent = stamp && sync.start && sync.end
+        ? `Последняя выгрузка ${day(sync.start)} – ${day(sync.end)} · Импорт ${checkTime.format(new Date(stamp))} МСК`
+        : "Охват выгрузки пока не подтверждён";
+    }
+  } catch {
+    byId("sync-state").textContent = "Сервис обновления недоступен";
+    byId("refresh").disabled = false;
+    if (loadedAt === undefined) await start();
+  } finally {
+    checking = false;
+  }
+}
+byId("refresh").addEventListener("click", () => updateSync(true));
+updateSync();
+setInterval(() => updateSync(), 10000);

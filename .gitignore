@@ -1,0 +1,16 @@
+/private-data/
+__pycache__/
+*.csv
+*.sqlite*
+*.db
+*.db-*
+.env
+.env.*
+*.pem
+*.key
+.venv/
+.ruff_cache/
+node_modules/
+.pnpm-store/
+.tools/
+/.codegraph/

@@ -1,0 +1,16 @@
+{
+  "include": ["*.py", "tools"],
+  "exclude": [
+    "private-data",
+    ".tools",
+    ".codegraph",
+    ".serena",
+    ".git",
+    "**/.venv",
+    "**/node_modules",
+    "**/.pnpm-store",
+    "**/__pycache__"
+  ],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "off"
+}

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Кликабельные десктопные макеты Finance Hub на демонстрационных данных">
+  <title>Finance Hub · макеты</title>
+  <link rel="stylesheet" href="design.css">
+  <script src="demo.js" defer></script>
+  <script src="design.js" defer></script>
+</head>
+<body>
+  <a class="skip" id="skip" href="#main">К содержанию</a>
+  <header class="topbar">
+    <a class="brand" href="#invest" aria-label="Finance Hub, главная">
+      <span class="brand-sign" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>Finance Hub</span>
+    </a>
+    <nav id="topnav" class="topnav" aria-label="Основные разделы"></nav>
+    <div class="top-actions">
+      <span class="demo-label">Демонстрационные данные</span>
+      <button class="icon-button" id="privacy" type="button" aria-pressed="false" aria-label="Скрыть суммы" title="Скрыть суммы"><span aria-hidden="true">◉</span></button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="Навигация раздела" id="sidebar"></aside>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <dialog id="modal" aria-labelledby="modal-title">
+    <div class="modal-heading"><h2 id="modal-title"></h2><form method="dialog"><button class="icon-button" aria-label="Закрыть">×</button></form></div>
+    <div id="modal-content"></div>
+  </dialog>
+  <div class="notice" id="notice" role="status" aria-live="polite"></div>
+  <noscript>Для просмотра интерактивных макетов нужно включить JavaScript.</noscript>
+</body>
+</html>
