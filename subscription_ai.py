@@ -1,28 +1,25 @@
-"""Queue candidate research and match its public evidence against local payments."""
+"""Queue candidate research and apply the model's verdict to the current series."""
 
 import hashlib
 import json
 import logging
-import re
 import sqlite3
 import threading
 import time
 from datetime import UTC, datetime
-from decimal import Decimal
 from uuid import uuid4
 
 from openai_subscription_research import (
-    CADENCES,
-    MERCHANTS,
+    KINDS,
     ResearchError,
-    official_url,
+    clean_merchant,
     public_merchant,
+    source_url,
 )
 
 LOG = logging.getLogger(__name__)
 LEASE_SECONDS = 120
 ATTEMPT_LIMIT = 3
-PRICE = re.compile(r"[0-9]{1,9}(\.[0-9]{1,2})?", re.ASCII)
 
 
 def initialize_subscription_ai(db):
@@ -34,9 +31,16 @@ def initialize_subscription_ai(db):
     db.execute("""CREATE INDEX IF NOT EXISTS subscription_ai_ready ON subscription_ai_job(state,next_attempt)""")
     db.execute("""CREATE TABLE IF NOT EXISTS subscription_ai_pause (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), until INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS subscription_ai_preferences (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), allow_clean_labels INTEGER NOT NULL)""")
 
 
-def current_candidate(row, payments):
+def merchant_labels_enabled(db):
+    row = db.execute("SELECT allow_clean_labels FROM subscription_ai_preferences WHERE singleton=1").fetchone()
+    return bool(row and row[0])
+
+
+def current_candidate(row, payments, *, allow_clean_labels=False):
     from subscription_forecast import paid_rows
 
     if row["status"] is not None or row["manual"]:
@@ -45,13 +49,11 @@ def current_candidate(row, payments):
     if not paid:
         return None
     merchant = public_merchant(row["label"])
+    if merchant is None and allow_clean_labels:
+        merchant = clean_merchant(row["label"])
     latest = paid[-1]
-    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
-                "count":min(2, len({payment["date"] for payment in paid}))}
-    # A matching recent price alone can't establish a series combining multiple services or currencies.
-    observed["uniform"] = all((public_merchant(payment["label"]), payment["currency"], payment["cents"])
-                              == (merchant, latest["currency"], latest["cents"]) for payment in paid)
-    feature_fields = [1, merchant, row["confidence"], observed]
+    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"]}
+    feature_fields = [2, merchant, observed]
     feature = hashlib.sha256(json.dumps(feature_fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return {"merchant":merchant, "feature":feature, "observed":observed}
 
@@ -60,7 +62,9 @@ def load_candidate(db, key):
     from subscription_forecast import _series_rows, linked_payments
 
     row = _series_rows(db, key).fetchone()
-    return current_candidate(row, linked_payments(db, key)[key]) if row is not None else None
+    if row is None:
+        return None
+    return current_candidate(row, linked_payments(db, key)[key], allow_clean_labels=merchant_labels_enabled(db))
 
 
 def enqueue_pending(db, now=None):
@@ -68,30 +72,30 @@ def enqueue_pending(db, now=None):
 
     now = int(time.time()) if now is None else now
     payments = linked_payments(db)
+    allow_clean_labels = merchant_labels_enabled(db)
     inserted = 0
     for row in _series_rows(db):
         key = row["id"]
-        candidate = current_candidate(row, payments[key])
+        candidate = current_candidate(row, payments[key], allow_clean_labels=allow_clean_labels)
         if candidate is None:
             continue
         merchant = candidate["merchant"]
-        reason = "public_name_unverified" if merchant is None else "intermediary" if MERCHANTS[merchant][2] else None
-        state = "needs_review" if reason else "queued"
-        details = json.dumps({"reason":reason}) if reason else None
         cursor = db.execute("""INSERT INTO subscription_ai_job
-            (series,feature,merchant,state,updated,next_attempt,result) VALUES (?,?,?,?,?,?,?)
+            (series,feature,merchant,state,updated,next_attempt) VALUES (?,?,?,'queued',?,?)
             ON CONFLICT(series,feature) DO UPDATE SET state=excluded.state, updated=excluded.updated,
                 next_attempt=excluded.next_attempt, attempts=0, lease=NULL, result=excluded.result
                 WHERE subscription_ai_job.state='obsolete'""",
-            (key,candidate["feature"],merchant,state,now,now,details))
+            (key,candidate["feature"],merchant,now,now))
         inserted += cursor.rowcount
     return inserted
 
 
-def claim_candidate(db, now=None):
+def claim_candidate(db, now=None, *, allow_clean_labels=None):
     now = int(time.time()) if now is None else now
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if allow_clean_labels is not None and merchant_labels_enabled(db) != allow_clean_labels:
+            return None
         db.execute("""UPDATE subscription_ai_job SET state='unavailable', lease=NULL, updated=?,result=?
             WHERE state='running' AND next_attempt<=? AND attempts>=?""",
             (now, json.dumps({"reason":"provider_unavailable"}), now, ATTEMPT_LIMIT))
@@ -114,35 +118,16 @@ def claim_candidate(db, now=None):
     return None
 
 
-def match_evidence(merchant, observed, evidence):
-    placeholder = {"state":"needs_review", "reason":"insufficient_public_evidence"}
-    if merchant not in MERCHANTS or MERCHANTS[merchant][2]:
-        return placeholder | {"reason":"intermediary"}
-    sources = sorted({url for url in evidence.get("sources", []) if official_url(merchant, url)})[:8]
+def model_result(merchant, evidence):
+    sources = sorted({url for url in evidence.get("sources", []) if source_url(merchant, url)})[:8]
     public = {name:value.strip()[:360] for name in ("service", "category", "reason")
               if isinstance(value := evidence.get(name), str)}
-    placeholder.update({"sources":sources, "explanation":public.get("reason", "")})
     kind = evidence.get("kind")
-    if kind not in {"subscription", "recurring", "oneoff"} or evidence.get("ambiguous") is not False \
-            or evidence.get("identified") is not True or not sources or not observed.get("uniform", True):
-        return placeholder
-    once = kind == "oneoff"
-    if (once and observed["count"] != 1) or (not once and (observed["count"] < 2 or observed["cadence"] not in CADENCES)):
-        return placeholder
-    period = "once" if once else observed["cadence"]
-    matches = set()
-    for plan in evidence.get("plans", []):
-        if not isinstance(plan, dict):
-            continue
-        value, name, source = plan.get("amount"), plan.get("service"), plan.get("source")
-        if (isinstance(value, str) and PRICE.fullmatch(value) and isinstance(name, str) and name.strip()
-                and source in sources and plan.get("unrestricted") is True and plan.get("currency") == observed["currency"]
-                and plan.get("cadence") == period and Decimal(value) * 100 == observed["amount"]):
-            matches.add(name.strip()[:120])
-    if len(matches) != 1 or not public.get("reason"):
-        return placeholder
-    return {"state":"determined", "kind":kind, "service":matches.pop(), "category":public.get("category", "")[:120],
-            "explanation":public["reason"], "sources":sources}
+    result = {"sources":sources, "explanation":public.get("reason", ""),
+              "service":public.get("service", "")[:120], "category":public.get("category", "")[:120]}
+    if kind not in KINDS or kind == "unknown":
+        return result | {"state":"needs_review", "reason":"model_uncertain"}
+    return result | {"state":"determined", "kind":kind}
 
 
 def save_candidate_result(db, job, *, result=None, failure=None, now=None):
@@ -180,21 +165,47 @@ def save_candidate_result(db, job, *, result=None, failure=None, now=None):
 
 
 def apply_candidate_result(db, job, evidence):
-    result = match_evidence(job["merchant"], job["observed"], evidence)
+    result = model_result(job["merchant"], evidence)
     return save_candidate_result(db, job, result=result)
 
 
-def decorate_candidate(item, row, jobs):
-    candidate = current_candidate(row, item["payments"])
+def legacy_decision(item, row, jobs):
+    from subscription_forecast import paid_rows
+
+    paid = paid_rows(item["payments"])
+    latest = paid[-1]
+    merchant = public_merchant(row["label"])
+    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
+                "count":min(2, len({payment["date"] for payment in paid})),
+                "uniform":all((public_merchant(payment["label"]), payment["currency"], payment["cents"])
+                              == (merchant, latest["currency"], latest["cents"]) for payment in paid)}
+    fields = [1, merchant, row["confidence"], observed]
+    feature = hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    prior = jobs.get((item["id"], feature))
+    return prior if prior is not None and prior["state"] == "determined" else None
+
+
+def decorate_candidate(item, row, jobs, *, allow_clean_labels=False):
+    candidate = current_candidate(row, item["payments"], allow_clean_labels=allow_clean_labels)
     if candidate is None:
         return item
     job = jobs.get((item["id"], candidate["feature"]))
+    refresh_state = job["state"] if job is not None else None
+    if refresh_state in {None, "queued", "running", "unavailable", "obsolete"}:
+        prior = legacy_decision(item, row, jobs)
+        if prior is not None:
+            job = prior
+        else:
+            refresh_state = None
     if job is None or job["state"] == "obsolete":
         return item
     details = json.loads(job["result"]) if job["result"] else {}
     item["ai"] = (details or {}) | {"state":job["state"], "checkedAt":datetime.fromtimestamp(job["updated"], UTC).isoformat()}
+    if refresh_state in {"queued", "running", "unavailable"}:
+        item["ai"]["refreshState"] = refresh_state
     if job["state"] == "determined":
-        item.update(kind=details["kind"], decisionSource="ai", status="confirmed",
+        status = "confirmed" if details["kind"] == "subscription" else "rejected"
+        item.update(kind=details["kind"], decisionSource="ai", status=status,
                     category=row["category"] or details["category"] or item["category"])
     return item
 
@@ -209,15 +220,18 @@ def candidate_jobs(db, key=None):
 
 
 class SubscriptionAI:
-    def __init__(self, connect, provider):
+    def __init__(self, connect, provider, *, allow_clean_labels=False):
         self.connect = connect
         self.provider = provider
+        self.allow_clean_labels = allow_clean_labels
         self.stopping = threading.Event()
         self.worker = threading.Thread(name="subscription-research", target=self._run, daemon=True)
 
     def seed(self):
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("""INSERT INTO subscription_ai_preferences VALUES (1,?)
+                ON CONFLICT(singleton) DO UPDATE SET allow_clean_labels=excluded.allow_clean_labels""", (self.allow_clean_labels,))
             db.execute("DELETE FROM subscription_ai_pause")
             db.execute("""UPDATE subscription_ai_job SET state='queued',attempts=0,next_attempt=?,result=NULL
                 WHERE state='unavailable'""", (int(time.time()),))
@@ -225,11 +239,11 @@ class SubscriptionAI:
 
     def run_once(self):
         with self.connect() as db:
-            job = claim_candidate(db)
+            job = claim_candidate(db, allow_clean_labels=self.allow_clean_labels)
         if job is None:
             return False
         try:
-            evidence = self.provider(job["merchant"])
+            evidence = self.provider(job["merchant"], job["observed"])
         except ResearchError as failure:
             with self.connect() as db:
                 save_candidate_result(db, job, failure=failure)

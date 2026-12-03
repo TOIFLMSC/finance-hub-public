@@ -589,6 +589,7 @@ def main():
     parser.add_argument("--enable-subscription-ai", action="store_true", help="Включить платный ИИ-разбор подписок")
     parser.add_argument("--openai-api-key-file", type=Path, help="Путь к существующему DPAPI-файлу ключа OpenAI")
     parser.add_argument("--openai-model", default=DEFAULT_MODEL, help="Модель для Responses API с веб-поиском")
+    parser.add_argument("--openai-merchant-labels", action="store_true", help="Разрешить отправку очищенных названий продавцов")
     args = parser.parse_args()
     token_path = args.invest_token_file or args.database.parent / TOKEN_FILENAME
     openai_path = args.openai_api_key_file or args.database.parent / KEY_FILENAME
@@ -644,6 +645,8 @@ def main():
             parser.exit(1, "Начальный импорт не выполнен. Проверьте файлы и используйте пустую базу.\n")
         return
     ai = None
+    if args.openai_merchant_labels and not args.enable_subscription_ai:
+        parser.error("--openai-merchant-labels требует --enable-subscription-ai")
     if args.enable_subscription_ai:
         try:
             secret = os.environ.get("OPENAI_API_KEY") or load_token(openai_path)
@@ -651,7 +654,8 @@ def main():
                 raise InvestError("token_storage_failed")
         except InvestError:
             parser.exit(1, "ИИ-разбор запрошен, но ключ OpenAI недоступен. Настройте ключ или уберите --enable-subscription-ai.\n")
-        ai = SubscriptionAI(lambda: connect(args.database), OpenAIResearch(secret, args.openai_model).research_merchant)
+        provider = OpenAIResearch(secret, args.openai_model, allow_clean_labels=args.openai_merchant_labels)
+        ai = SubscriptionAI(lambda: connect(args.database), provider.review_candidate, allow_clean_labels=args.openai_merchant_labels)
     url = f"http://127.0.0.1:{args.port}/"
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

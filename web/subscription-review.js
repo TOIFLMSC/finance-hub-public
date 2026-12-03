@@ -15,15 +15,17 @@ globalThis.financeSubscriptionReview = (() => {
   const option = ([value,label], current) => `<option value="${escape(value)}"${value === current ? " selected" : ""}>${escape(label)}</option>`;
   const options = (entries, current) => entries.map(item => option(item, current)).join("");
   const researchLabels = {determined:"Определено ИИ", needs_review:"На согласование", unavailable:"ИИ-разбор недоступен",
-    queued:"В очереди на ИИ-разбор", running:"ИИ проверяет источники"};
+    queued:"В очереди на ИИ-разбор", running:"ИИ разбирает платёж"};
   const researchReasons = {public_name_unverified:"Публичное название продавца не удалось безопасно определить.",
     intermediary:"Посредник принимает оплату за разные услуги. Уточните, за что было списание.",
     insufficient_public_evidence:"Открытых сведений недостаточно для однозначного совпадения с платежом.",
-    research_incomplete:"Проверка открытых источников не завершилась. Разберите платёж вручную.",
+    research_incomplete:"ИИ не завершил разбор. Проверьте платёж вручную.",
+    model_uncertain:"ИИ оставил решение за вами.",
     provider_unavailable:"OpenAI временно недоступен. Разберите платёж вручную или повторите проверку при следующем запуске."};
 
   function decisionLabel(item) {
     if (item.decisionSource === "manual") return "Вручную";
+    if (["queued", "running"].includes(item.ai?.refreshState)) return "Определено ИИ · на перепроверке";
     return researchLabels[item.ai?.state] || "";
   }
 

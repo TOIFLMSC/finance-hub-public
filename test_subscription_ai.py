@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -8,13 +9,18 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from finance_hub import connect, set_decision
-from openai_subscription_research import OpenAIResearch, ResearchError, parse_response
+from openai_subscription_research import (
+    OpenAIResearch,
+    ResearchError,
+    clean_merchant,
+    parse_response,
+)
 from subscription_ai import (
     SubscriptionAI,
     apply_candidate_result,
     claim_candidate,
     enqueue_pending,
-    match_evidence,
+    model_result,
 )
 from subscription_forecast import save_subscription_review, subscription_review
 from sync_service import MOSCOW, SyncService
@@ -53,27 +59,70 @@ class CandidateAITests(unittest.TestCase):
             self.db.execute("BEGIN IMMEDIATE")
             return enqueue_pending(self.db)
 
+    def test_all_eligible_candidates_get_a_model_verdict(self):
+        self.add_series("unknown", "DEMO PRIVATE LABEL 00123", cents=-37900,currency="RUB")
+        self.provider.return_value = {"kind":"recurring", "reason":"Повторяющийся платёж за услугу.",
+                                      "service":"", "category":"Услуги", "sources":[]}
+        self.assertEqual(self.enqueue(), 1)
+        self.assertTrue(self.worker.run_once())
+        self.provider.assert_called_once_with(None, {"amount":37900, "currency":"RUB", "cadence":"месяц"})
+        reviewed=subscription_review(self.db, "unknown")
+        self.assertEqual((reviewed["kind"], reviewed["status"], reviewed["decisionSource"]), ("recurring", "rejected", "ai"))
+
+    def test_sol_verdict_sends_payment_features_without_search_tools(self):
+        root={"status":"completed", "output":[{"type":"message", "content":[{"type":"output_text",
+            "text":json.dumps({"kind":"unknown", "reason":"Недостаточно признаков.", "service":"", "category":""})}]}]}
+        opener=MagicMock()
+        opener.open.return_value.__enter__.return_value.read.return_value=json.dumps(root).encode()
+        verdict=OpenAIResearch("sk-synthetic",opener=opener).review_candidate(None,{"amount":37900,"currency":"RUB","cadence":"месяц"})
+        self.assertEqual(verdict["kind"],"unknown")
+        payload=json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual((payload["model"],payload["reasoning"],payload["store"]),("gpt-6.2-sol",{"effort":"medium"},False))
+        self.assertNotIn("tools",payload)
+        self.assertEqual(json.loads(payload["input"])["payment"],{"amount":"379.00","currency":"RUB","cadence":"месяц"})
+
     def test_plain_purchase_does_not_create_outbound_request(self):
         self.add_payment("An ordinary grocery shop")
         self.assertEqual(self.enqueue(), 0)
         self.assertFalse(self.worker.run_once())
         self.provider.assert_not_called()
 
-    def test_worker_sends_public_merchant_only(self):
+    def test_worker_sends_public_merchant_and_payment_features(self):
         self.add_series("private-id", "SPOTIFY AB")
         self.assertEqual(self.enqueue(), 1)
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with("Spotify")
+        self.provider.assert_called_once_with("Spotify", {"amount":1099,"currency":"USD","cadence":"месяц"})
         row = subscription_review(self.db, "private-id")
         self.assertEqual((row["kind"], row["decisionSource"], row["status"]), ("subscription", "ai", "confirmed"))
 
     def test_unrecognized_private_description_stays_local(self):
         self.add_series("unknown", "PRIVATE PERSON 000000123 PAY")
+        self.provider.return_value = EVIDENCE | {"kind":"unknown", "reason":"Нужен продавец.", "sources":[]}
         self.enqueue()
-        self.assertFalse(self.worker.run_once())
-        self.provider.assert_not_called()
+        self.assertTrue(self.worker.run_once())
+        self.provider.assert_called_once_with(None, {"amount":1099,"currency":"USD","cadence":"месяц"})
         review = subscription_review(self.db, "unknown")["ai"]
-        self.assertEqual(review["reason"], "public_name_unverified")
+        self.assertEqual(review["reason"], "model_uncertain")
+
+    def test_opt_in_sends_clean_merchant_and_omits_unusable_labels(self):
+        self.add_series("demo", "FITNESS CLUB • карта ****1234 • заказ 987654")
+        self.add_series("transfer", "ПЕРЕВОД ИВАНОВ И.И. 001234")
+        worker=SubscriptionAI(lambda:connect(self.database), self.provider, allow_clean_labels=True)
+        self.assertEqual(worker.seed(),2)
+        self.assertTrue(worker.run_once())
+        self.assertTrue(worker.run_once())
+        self.assertEqual([call.args[0] for call in self.provider.call_args_list], ["FITNESS CLUB",None])
+        self.assertIsNone(clean_merchant("https://pay.example.com/secret"))
+        self.assertIsNone(clean_merchant("1234567890123456"))
+        self.assertEqual(clean_merchant("Music Shop заказ ABC12345"),"Music Shop")
+        self.assertEqual(clean_merchant("ООО Вектор клиент Иван Иванов"),"ООО Вектор")
+        self.assertEqual(clean_merchant("LLC Acme Customer John Smith"),"LLC Acme")
+
+    def test_cleaning_does_not_treat_person_names_or_free_text_as_merchant_names(self):
+        for text in ("Анна Сергеевна Петрова", "Иван Петров", "John Smith", "Фитнес для Анны Петровой",
+                     "Тренировка для Ани в понедельник", "SPIN STUDIO for John Smith", "GYM John Smith"):
+            with self.subTest(text=text):
+                self.assertIsNone(clean_merchant(text))
 
     def test_late_result_does_not_override_manual_decision(self):
         self.add_series("demo", "Spotify")
@@ -133,6 +182,7 @@ class CandidateAITests(unittest.TestCase):
         self.assertFalse(apply_candidate_result(self.db, job, EVIDENCE))
         self.assertIsNone(subscription_review(self.db, "demo")["decisionSource"])
         self.assertEqual(self.enqueue(), 1)
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
         self.assertTrue(self.worker.run_once())
         self.assertEqual(subscription_review(self.db, "demo")["ai"]["state"], "needs_review")
 
@@ -144,13 +194,41 @@ class CandidateAITests(unittest.TestCase):
         self.assertTrue(self.worker.run_once())
         self.assertEqual(self.worker.seed(), 0)
 
-    def test_matching_requires_one_direct_official_offer_and_exact_amount(self):
-        observed = {"currency":"USD", "cadence":"месяц", "amount":1099, "count":2}
-        self.assertEqual(match_evidence("Spotify", observed, EVIDENCE)["state"], "determined")
-        for evidence in (EVIDENCE | {"plans":[OFFER | {"amount":"11.99"}]}, EVIDENCE | {"ambiguous":True},
-                         EVIDENCE | {"sources":[]}, EVIDENCE | {"plans":[OFFER,OFFER | {"service":"Another plan"}]}):
-            self.assertEqual(match_evidence("Spotify", observed, evidence)["state"], "needs_review")
-        self.assertEqual(match_evidence("Apple", observed, EVIDENCE)["state"], "needs_review")
+    def test_model_verdict_drives_the_result_without_a_local_price_filter(self):
+        result = model_result("Spotify", EVIDENCE | {"plans":[OFFER | {"amount":"11.99"}]})
+        self.assertEqual((result["state"],result["kind"]),("determined","subscription"))
+        self.assertEqual(model_result("Spotify", EVIDENCE | {"reason":""})["state"],"determined")
+        uncertain = model_result("Spotify", EVIDENCE | {"kind":"unknown", "sources":["https://unrelated.example"]})
+        self.assertEqual((uncertain["state"],uncertain["sources"]),("needs_review",[]))
+
+    def test_old_model_jobs_are_requeued_once_and_explicit_manual_decisions_survive(self):
+        self.add_series("demo","Spotify")
+        self.add_series("owner","Netflix")
+        set_decision(self.db,"owner","rejected")
+        with self.db:
+            self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt)
+                VALUES ('demo','v1-feature','Spotify','needs_review',1,1)""")
+        self.assertEqual(self.worker.seed(),1)
+        self.assertEqual(self.worker.seed(),0)
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual(subscription_review(self.db,"demo")["decisionSource"],"ai")
+        self.assertEqual(subscription_review(self.db,"owner")["decisionSource"],"manual")
+
+    def test_compatible_previous_decision_remains_visible_until_recalculated(self):
+        self.add_series("demo", "Spotify")
+        old_observed={"cadence":"месяц", "currency":"USD", "amount":1099, "count":2, "uniform":True}
+        legacy=hashlib.sha256(json.dumps([1,"Spotify","На проверку",old_observed],ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        old_result=json.dumps({"kind":"subscription", "category":"Музыка", "sources":[PUBLIC_URL]})
+        with self.db:
+            self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                VALUES ('demo',?,'Spotify','determined',1,1,?)""", (legacy,old_result))
+        self.assertEqual(subscription_review(self.db,"demo")["status"],"confirmed")
+        self.assertEqual(self.enqueue(),1)
+        pending=subscription_review(self.db,"demo")
+        self.assertEqual((pending["status"],pending["ai"]["refreshState"]),("confirmed","queued"))
+        self.provider.return_value=EVIDENCE | {"kind":"unknown"}
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual(subscription_review(self.db,"demo")["status"],"candidate")
 
     def test_provider_unavailable_preserves_data_and_retries_after_restart(self):
         self.add_series("demo", "Spotify")
@@ -210,6 +288,7 @@ class CandidateAITests(unittest.TestCase):
         request = opener.open.call_args.args[0]
         payload = json.loads(request.data)
         self.assertEqual(payload["input"], "Spotify")
+        self.assertEqual((payload["model"],payload["reasoning"]),("gpt-6.2-sol",{"effort":"medium"}))
         self.assertFalse(payload["store"])
         self.assertEqual(payload["tools"][0]["type"], "web_search")
         self.assertEqual(payload["tools"][0]["filters"]["allowed_domains"], ["spotify.com"])
@@ -220,6 +299,40 @@ class CandidateAITests(unittest.TestCase):
         root["output"].pop(0)
         with self.assertRaises(ResearchError):
             parse_response(root)
+
+    def test_web_search_is_separate_from_verdict_and_only_sees_public_name(self):
+        web = {"status":"completed", "output":[{"type":"web_search_call", "status":"completed",
+            "action":{"type":"search", "sources":[{"url":PUBLIC_URL}]}},
+            {"type":"message", "content":[{"type":"output_text", "text":json.dumps(EVIDENCE)}]}]}
+        model = {"status":"completed", "output":[{"type":"message", "content":[{"type":"output_text", "text":json.dumps({
+            "kind":"subscription", "reason":"Есть признаки регулярной подписки.", "service":"Premium", "category":"Музыка"})}]}]}
+        opener=MagicMock()
+        opener.open.return_value.__enter__.return_value.read.side_effect=[json.dumps(web).encode(),json.dumps(model).encode()]
+        observed={"amount":1234,"currency":"private currency annotation","cadence":"месяц"}
+        result=OpenAIResearch("sk-synthetic",opener=opener).review_candidate("Spotify",observed)
+        first,second=[json.loads(call.args[0].data) for call in opener.open.call_args_list]
+        self.assertEqual(first["input"],"Spotify")
+        self.assertEqual(first["tools"][0]["type"],"web_search")
+        self.assertNotIn("tools",second)
+        self.assertEqual(json.loads(second["input"])["payment"],{"amount":"12.34","currency":None,"cadence":"месяц"})
+        self.assertEqual(result["sources"],[PUBLIC_URL])
+
+    def test_opt_in_research_uses_cleaned_name_without_domain_allowlist(self):
+        source="https://www.fitnessbrand.ru/memberships"
+        web={"status":"completed", "output":[{"type":"web_search_call", "status":"completed",
+             "action":{"type":"search", "sources":[{"url":source}]}},
+             {"type":"message", "content":[{"type":"output_text", "text":json.dumps(EVIDENCE | {"sources":[source]})}]}]}
+        model={"status":"completed", "output":[{"type":"message", "content":[{"type":"output_text", "text":json.dumps({
+            "kind":"subscription","reason":"Подходящий абонемент.","service":"Фитнес","category":"Спорт"})}]}]}
+        opener=MagicMock()
+        opener.open.return_value.__enter__.return_value.read.side_effect=[json.dumps(web).encode(),json.dumps(model).encode()]
+        result=OpenAIResearch("sk-synthetic",allow_clean_labels=True,opener=opener).review_candidate(
+            "FITNESS BRAND", {"amount":250000,"currency":"RUB","cadence":"месяц"})
+        payloads=[json.loads(call.args[0].data) for call in opener.open.call_args_list]
+        self.assertEqual(payloads[0]["input"],"FITNESS BRAND")
+        self.assertEqual(payloads[0]["tools"],[{"type":"web_search"}])
+        self.assertNotIn("tools",payloads[1])
+        self.assertEqual(result["sources"],[source])
 
     def test_interrupted_http_body_is_retryable_and_sanitized(self):
         opener = MagicMock()
