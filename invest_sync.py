@@ -127,7 +127,8 @@ class InvestSync:
 
     def portfolio(self, account_id):
         latest = self.store.read().get("latest", {})
-        return latest.get("details", {}).get(account_id)
+        detail = latest.get("details", {}).get(account_id)
+        return detail | {"version": latest["version"]} if detail is not None else None
 
     def refresh_snapshot(self):
         with self._refresh_lock:
