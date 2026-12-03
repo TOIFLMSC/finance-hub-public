@@ -1,11 +1,14 @@
 """Local desktop web app for reviewing the verified T-Bank snapshot."""
 import argparse
 import csv
+import getpass
 import hashlib
 import io
 import json
 import re
 import sqlite3
+import sys
+import warnings
 import webbrowser
 from collections import Counter
 from contextlib import contextmanager
@@ -13,6 +16,7 @@ from datetime import datetime
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent
@@ -189,6 +193,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():
             return self.reply(403, {})
+        if self.path.startswith("/api/invest/"):
+            return self.read_investment()
         if self.path == "/api/health":
             return self.reply(200, {"application": "finance-hub"})
         if self.path == "/api/sync":
@@ -200,6 +206,24 @@ class Handler(BaseHTTPRequestHandler):
             with connect(self.server.database) as db:
                 return self.reply(200, snapshot(db))
         return self.reply(404, {})
+
+    def read_investment(self):
+        try:
+            target = urlsplit(self.path)
+            if target.path == "/api/invest/overview" and not target.query:
+                return self.reply(200, self.server.invest.overview())
+            if target.path != "/api/invest/portfolio":
+                return self.reply(404, {})
+            query = parse_qs(target.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+            account = query.get("account", [])
+            if query.keys() != {"account"} or len(account) != 1 or not account[0]:
+                return self.reply(400, {"error": "Укажите один брокерский счёт"})
+            detail = self.server.invest.portfolio(account[0])
+            return self.reply(200, detail) if detail is not None else self.reply(404, {})
+        except ValueError:
+            return self.reply(400, {"error": "Проверьте параметры запроса"})
+        except sqlite3.Error:
+            return self.reply(503, {"error": "Инвестиционный снимок временно недоступен"})
 
     def do_POST(self):
         if not self.valid_host():
@@ -220,6 +244,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {})
         if self.path == "/api/sync":
             return self.reply(200, self.server.sync.request_now())
+        if self.path == "/api/invest/refresh":
+            try:
+                job = self.server.invest.request_refresh()
+            except RuntimeError:
+                return self.reply(503, {"error": "Обновление временно недоступно"})
+            return self.reply(202 if job["jobId"] else 409, job)
         if self.path != "/api/decision":
             return self.reply(404, {})
         try:
@@ -245,6 +275,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    from invest_client import InvestClient, InvestError
+    from invest_credentials import TOKEN_FILENAME, configure_token, load_token
+    from invest_store import InvestStore
+    from invest_sync import InvestSync
     from sync_service import SyncService
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -254,7 +288,33 @@ def main():
     parser.add_argument("--open-browser", action="store_true")
     parser.add_argument("--import-bank", type=Path, help="Начальная выписка для пустой базы")
     parser.add_argument("--import-candidates", type=Path, help="Список кандидатов для начальной выписки")
+    parser.add_argument("--configure-invest", action="store_true", help="Сохранить ключ Т-Инвестиций для чтения")
+    parser.add_argument("--invest-token-file", type=Path, help="Путь к существующему DPAPI-файлу ключа")
+    parser.add_argument("--invest-ca-file", type=Path, help="Дополнительный доверенный PEM для Т-Инвестиций")
     args = parser.parse_args()
+    token_path = args.invest_token_file or args.database.parent / TOKEN_FILENAME
+
+    def make_invest_client(token):
+        return InvestClient(token, ca_file=args.invest_ca_file)
+
+    if args.configure_invest:
+        if args.import_bank is not None or args.import_candidates is not None:
+            parser.error("Настройку инвестиций и импорт CSV запускайте отдельными командами")
+        if args.invest_token_file is not None or args.database.resolve() == token_path.resolve():
+            parser.error("Настройка записывает ключ рядом с базой. --invest-token-file применяется только при запуске")
+        if sys.platform != "win32":
+            parser.exit(1, "Хранилище ключа доступно в Windows. Раздел трат запускается без ключа.\n")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                token = getpass.getpass("Ключ Т-Инвестиций только для чтения: ").strip()
+            configure_token(token_path, token, client_factory=make_invest_client)
+        except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
+            parser.exit(1, "Откройте терминал с поддержкой скрытого ввода. Ключ не изменён.\n")
+        except InvestError as error:
+            parser.exit(1, f"Ключ не изменён ({error.code}). Проверьте права и доступность Т-Инвестиций.\n")
+        print("Ключ сохранён в локальном хранилище Windows.")
+        return
     if (args.import_bank is None) != (args.import_candidates is None):
         parser.error("Для начального импорта укажите оба CSV-файла")
     args.database.parent.mkdir(parents=True, exist_ok=True)
@@ -280,10 +340,21 @@ def main():
             pass
         server.database = args.database
         server.sync = SyncService(args.database, downloads=args.downloads)
-        print(f"Finance Hub: http://127.0.0.1:{server.server_port}/", flush=True)
-        if args.open_browser:
-            webbrowser.open(url)
-        server.serve_forever()
+
+        def client_factory():
+            token = load_token(token_path)
+            return make_invest_client(token) if token else None
+
+        server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
+        try:
+            if token_path.is_file():
+                server.invest.request_refresh()
+            print(f"Finance Hub: http://127.0.0.1:{server.server_port}/", flush=True)
+            if args.open_browser:
+                webbrowser.open(url)
+            server.serve_forever()
+        finally:
+            server.invest.close()
 
 
 if __name__ == "__main__":
