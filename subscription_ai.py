@@ -49,7 +49,7 @@ def series_context(paid):
     amounts = {-payment["cents"] for payment in paid}
     same_currency = all(payment["currency"] == latest["currency"] for payment in paid)
     codes = {code for payment in paid if (code := safe_mcc(payment.get("mcc"))) is not None}
-    return {"category":safe_bank_category(latest.get("bankCategory") or latest["category"]),
+    return {"category":safe_bank_category(latest.get("bankCategory")),
             "mcc":next(iter(codes)) if len(codes) == 1 else None,
             "debit_count":len(paid), "distinct_days":len(days),
             "interval_days":[(current - previous).days for previous, current in pairwise(days[-13:])],
@@ -199,7 +199,7 @@ def legacy_decision(item, row, jobs, *, allow_clean_labels):
     v2_merchant = merchant or (clean_merchant(row["label"]) if allow_clean_labels else None)
     observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"]}
     v2 = jobs.get((item["id"], feature_hash([2, v2_merchant, observed])))
-    if v2 is not None and v2["state"] == "determined":
+    if v2 is not None and v2["state"] in {"determined", "needs_review"}:
         return v2
     v1_observed = observed | {"count":min(2, len({payment["date"] for payment in paid})),
         "uniform":all((public_merchant(payment["label"], legacy=True), payment["currency"], payment["cents"])

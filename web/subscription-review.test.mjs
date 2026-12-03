@@ -58,3 +58,10 @@ test("restoring an outdated draft keeps its changed fields and leaves fresh evid
   assert.equal(fields.amount.value, "123,45");
   assert.equal(fields.category.value, "New provider category");
 });
+
+test("an uncertain earlier verdict stays on review while it is recalculated", () => {
+  const html = editor({label:"Public merchant", kind:"unknown", status:"candidate", payments:[],
+    ai:{state:"needs_review", refreshState:"queued", reason:"model_uncertain"}});
+  assert.match(html,/На согласование/);
+  assert.doesNotMatch(html,/Определено ИИ/);
+});

@@ -71,7 +71,7 @@ def _merge(db, incoming, start, end):
                 counts["unchanged"] += 1
             else:
                 pending.append((details, item))
-        pending, backfilled = _match_legacy_evidence(db, ids, evidence, pending)
+        pending, backfilled = _match_bank_evidence(db, ids, evidence, pending)
         counts["unchanged"] += backfilled
         remaining_evidence = defaultdict(set)
         for details, item in pending:
@@ -110,23 +110,35 @@ def _legacy_key(details, evidence):
     return (details, evidence.posted, evidence.kind, evidence.original, evidence.custom)
 
 
-def _match_legacy_evidence(db, ids, evidence, pending):
-    """Pair rows identified by existing bank evidence when MCC is the only new field."""
-    prior = defaultdict(list)
-    for details, remaining in ids.items():
-        for op_id in remaining:
-            prior[_legacy_key(details, evidence[op_id])].append(op_id)
-    incoming = Counter(_legacy_key(details, item) for details, item in pending)
-    unresolved = []
-    for details, item in pending:
-        key = _legacy_key(details, item)
-        if len(prior[key]) == 1 and incoming[key] == 1:
-            op_id = prior[key][0]
-            ids[details].remove(op_id)
-            save_bank_evidence(db, op_id, item)
-        else:
-            unresolved.append((details, item))
-    return unresolved, len(pending) - len(unresolved)
+def _mcc_key(details, evidence):
+    return (details, evidence.mcc) if evidence.mcc is not None else None
+
+
+def _compatible_bank_evidence(old, new):
+    fields = zip(astuple(old)[:-1], astuple(new)[:-1], strict=True)
+    return all(previous is None or current is None or previous == current for previous, current in fields)
+
+
+def _match_bank_evidence(db, ids, evidence, pending):
+    """Use existing bank details before trying a unique, compatible MCC match."""
+    total = len(pending)
+    for key in (_legacy_key, _mcc_key):
+        prior = defaultdict(list)
+        for details, remaining in ids.items():
+            for op_id in remaining:
+                prior[key(details, evidence[op_id])].append(op_id)
+        incoming = Counter(key(details, item) for details, item in pending)
+        unresolved = []
+        for details, item in pending:
+            identity = key(details, item)
+            candidates = prior[identity] if identity is not None else []
+            if len(candidates) == 1 and incoming[identity] == 1 and _compatible_bank_evidence(evidence[candidates[0]], item):
+                ids[details].remove(candidates[0])
+                save_bank_evidence(db, candidates[0], item)
+            else:
+                unresolved.append((details, item))
+        pending = unresolved
+    return pending, total - len(pending)
 
 
 def _record_evidence(db, operation, candidates):

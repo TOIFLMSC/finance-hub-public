@@ -86,6 +86,8 @@ class CandidateAITests(unittest.TestCase):
         self.assertEqual(result["series"],{"category":"Цифровые товары","mcc":"5817","debit_count":4,
             "distinct_days":3,"interval_days":[30,31],"amount_change":{"pattern":"varied","min_minor":89900,"max_minor":99900}})
         self.assertNotIn("ПЕРСОНАЛЬНАЯ", json.dumps(result,ensure_ascii=False))
+        custom_only=[p | {"bankCategory":None,"category":"Благотворительность"} for p in payments]
+        self.assertIsNone(current_candidate(row,custom_only)["observed"]["series"]["category"])
 
     def test_all_eligible_candidates_get_a_model_verdict(self):
         self.add_series("unknown", "DEMO PRIVATE LABEL 00123", cents=-37900,currency="RUB")
@@ -261,6 +263,20 @@ class CandidateAITests(unittest.TestCase):
         self.provider.return_value=EVIDENCE | {"kind":"unknown"}
         self.assertTrue(self.worker.run_once())
         self.assertEqual(subscription_review(self.db,"demo")["status"],"candidate")
+
+    def test_newer_uncertain_verdict_does_not_restore_older_confirmation(self):
+        self.add_series("demo", "Spotify")
+        observed={"cadence":"месяц", "currency":"USD", "amount":1099}
+        v1=[1,"Spotify","На проверку",observed | {"count":2,"uniform":True}]
+        v2=[2,"Spotify",observed]
+        def digest(fields):
+            return hashlib.sha256(json.dumps(fields,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        with self.db:
+            self.db.executemany("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                VALUES ('demo',?,'Spotify',?,?,1,?)""", ((digest(v1),"determined",1,'{"kind":"subscription","category":"Музыка"}'),
+                                                           (digest(v2),"needs_review",2,'{"reason":"model_uncertain"}')))
+        item=subscription_review(self.db,"demo")
+        self.assertEqual((item["status"],item["ai"]["state"]),("candidate","needs_review"))
 
     def test_provider_unavailable_preserves_data_and_retries_after_restart(self):
         self.add_series("demo", "Spotify")

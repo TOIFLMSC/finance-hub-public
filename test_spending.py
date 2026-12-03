@@ -158,6 +158,29 @@ class SpendingTests(unittest.TestCase):
             self.assertEqual(import_csv(self.db, bank_csv(*ordered, include_mcc=True), *ranges)["unchanged"], 2)
             self.assertEqual([tuple(row) for row in self.db.execute(query)], [(1,"2026-06-03",None),(2,"2026-06-04",None)])
 
+    def test_replay_without_posting_dates_preserves_previously_identified_mcc(self):
+        ranges = ("2026-06-01", "2026-06-06")
+        first = bank_row("02.06.2026", "Демо", "-10", posted="03.06.2026")
+        second = bank_row("02.06.2026", "Демо", "-10", posted="04.06.2026")
+        import_csv(self.db, bank_csv((*first,"5818"), (*second,"7372"), include_mcc=True), *ranges)
+        query = "SELECT operation,posted,mcc FROM spending_bank_evidence ORDER BY operation"
+        before = [(1,"2026-06-03","5818"),(2,"2026-06-04","7372")]
+        self.assertEqual([tuple(row) for row in self.db.execute(query)], before)
+        missing_date = [*first[:-2], "", first[-1]]
+        rows = ((*missing_date,"7372"), (*missing_date,"5818"))
+        for ordered in (rows, reversed(rows)):
+            self.assertEqual(import_csv(self.db, bank_csv(*ordered, include_mcc=True), *ranges)["unchanged"], 2)
+            self.assertEqual([tuple(row) for row in self.db.execute(query)], before)
+
+    def test_confirmed_mcc_does_not_override_conflicting_posting_evidence(self):
+        ranges = ("2026-06-01", "2026-06-06")
+        def payment(posted):
+            return bank_row("02.06.2026", "Демо", "-10", posted=posted)
+        import_csv(self.db, bank_csv((*payment("03.06.2026"),"5818"), (*payment("04.06.2026"),"7372"), include_mcc=True), *ranges)
+        import_csv(self.db, bank_csv((*payment("05.06.2026"),"7372"), (*payment("06.06.2026"),"5818"), include_mcc=True), *ranges)
+        query = "SELECT operation,posted,mcc FROM spending_bank_evidence ORDER BY operation"
+        self.assertEqual([tuple(row) for row in self.db.execute(query)], [(1,None,None),(2,None,None)])
+
     def test_ambiguous_optional_fields_do_not_attach_to_arbitrary_legacy_ids(self):
         ranges = ("2026-06-01", "2026-06-06")
         first = bank_row("02.06.2026", "Демо", "-10", posted="03.06.2026")
