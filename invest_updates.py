@@ -8,6 +8,8 @@ from invest_client import InvestError
 
 POLL_INTERVAL = timedelta(seconds=60)
 RECONCILE_INTERVAL = timedelta(minutes=5)
+BLOCK_JOURNAL = {"rate_limit", "disconnected", "wrong_token", "invalid_token", "access_denied", "no_read_access",
+                 "write_access", "broker_pause_active", "service_stopping"}
 
 
 class InvestUpdater:
@@ -67,8 +69,7 @@ class InvestUpdater:
                 self._next = self.clock()
                 self._generation += 1
             if reason == "rate_limit":
-                until = self.clock() + POLL_INTERVAL
-                self._pause = max(until, self._pause or until)
+                self._pause_until(self.clock())
             if self._stream or self._transport != reason:
                 self._stream = False
                 self._transport = reason
@@ -95,6 +96,15 @@ class InvestUpdater:
     def broker_paused(self):
         with self._changed:
             return self._pause is not None and self.clock() < self._pause
+
+    def _pause_until(self, now):
+        until = now + POLL_INTERVAL
+        self._pause = max(until, self._pause or until)
+
+    def rate_limited(self):
+        with self._changed:
+            self._pause_until(self.clock())
+            self._notify()
 
     def request_reconcile(self):
         with self._changed:
@@ -129,11 +139,18 @@ class InvestUpdater:
             version, error = None, None
             try:
                 version = self.snapshot()
-                self.journal(start, last_success)
             except InvestError as failure:
                 error = failure.code
             except sqlite3.Error:
                 error = "storage_unavailable"
+            if error not in BLOCK_JOURNAL:
+                try:
+                    self.journal(start, last_success)
+                except InvestError as failure:
+                    if failure.code == "rate_limit" or error is None:
+                        error = failure.code
+                except sqlite3.Error:
+                    error = error or "storage_unavailable"
             with self._changed:
                 finished = self.clock() if now is None else now
                 if version is not None:
@@ -141,13 +158,12 @@ class InvestUpdater:
                 self._reason = error
                 if generation == self._generation:
                     interval = RECONCILE_INTERVAL if self._stream and error is None else POLL_INTERVAL
-                    self._next = finished + interval
+                    self._next = start + interval
                     if error is None:
                         self._verified_generation = generation
-                        self._success = finished
+                        self._success = start
                 if error == "rate_limit":
-                    until = finished + POLL_INTERVAL
-                    self._pause = max(until, self._pause or until)
+                    self._pause_until(finished)
                 self._notify()
                 return self._status(finished)
 

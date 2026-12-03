@@ -107,6 +107,23 @@ test("payouts show unknown coverage and label canceled announcements", () => {
   assert.doesNotMatch(markup, /За выбранный период записей нет/);
 });
 
+test("live quote ignores older responses for the same instrument", async () => {
+  const requests = [];
+  const target = {hidden:true, textContent:""};
+  const quoteContext = vm.createContext({byId:() => target, dialog:{open:true}, liveInstrument:"asset", liveQuoteRequest:0,
+    checkTime:{format:() => "12:00"}, fetch:() => new Promise(resolve => requests.push(resolve))});
+  const quoteFunction = app.slice(app.indexOf("async function updateLiveQuote()"), app.indexOf("async function readInvestPortfolio"));
+  vm.runInContext(quoteFunction, quoteContext);
+  const earlier = quoteContext.updateLiveQuote(), later = quoteContext.updateLiveQuote();
+  const response = value => ({ok:true, json:async () => ({quote:{value,at:point}})});
+  requests[1](response("200"));
+  await later;
+  requests[0](response("100"));
+  await earlier;
+  assert.match(target.textContent, /200/);
+  assert.equal(target.hidden, false);
+});
+
 test("applying a filter updates CSV URL even when the table stays empty", async () => {
   const elements = new Map(), handlers = new Map();
   const element = id => {

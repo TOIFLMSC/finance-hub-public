@@ -30,6 +30,7 @@ let analyticsCache = null, analyticsNextRead = 0;
 let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
 let marketInstrument = null, marketPending = false;
 let liveInstrument = null, investEvents = null, streamTimer = null;
+let liveQuoteRequest = 0;
 const pageSize = 30;
 const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
 function isExpenseCategory(op) {
@@ -184,15 +185,16 @@ async function updateLiveQuote() {
   const instrument = liveInstrument;
   const target = byId("invest-live-quote");
   if (!instrument || !target || !dialog.open) return;
+  const request = ++liveQuoteRequest;
   try {
     const response = await fetch("/api/invest/quote?instrument=" + encodeURIComponent(instrument));
     const quote = (response.ok ? await response.json() : {}).quote;
-    if (!dialog.open || instrument !== liveInstrument) return;
+    if (!dialog.open || instrument !== liveInstrument || request !== liveQuoteRequest) return;
     target.hidden = !quote;
     if (quote) target.textContent = "Котировка из потока · " + new Intl.NumberFormat("ru-RU", {maximumFractionDigits:9})
       .format(Number(quote.value)) + " · " + checkTime.format(new Date(quote.at)) + " МСК";
   } catch {
-    target.hidden = true;
+    if (request === liveQuoteRequest) target.hidden = true;
   }
 }
 

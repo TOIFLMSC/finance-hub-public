@@ -8,7 +8,8 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import Mock
 
 from finance_hub import Handler
-from invest_client import InvestError
+from invest_client import READ_ONLY, Account, InvestError
+from invest_history import InvestHistory
 from invest_streams import InvestStreams, requests, subscribe_reply
 from invest_updates import InvestUpdater
 
@@ -41,6 +42,7 @@ class UpdateStatusTests(unittest.TestCase):
     def test_rate_limit_delays_retry(self):
         self.snapshot.side_effect = InvestError("rate_limit")
         self.assertEqual(self.updater.reconcile()["state"], "paused")
+        self.journal.assert_not_called()
         self.updater.stream_ready()
         self.advance(59)
         self.updater.reconcile()
@@ -76,6 +78,30 @@ class UpdateStatusTests(unittest.TestCase):
         self.advance(1)
         self.assertTrue(self.updater.due())
         self.assertEqual(self.updater.status()["state"], "stale")
+
+    def test_stale_backfill_records_observation_time_and_retries_promptly(self):
+        self.updater.stream_ready()
+        self.journal.side_effect = lambda *_: self.advance(480)
+        result = self.updater.reconcile()
+        self.assertEqual(result["state"], "stale")
+        self.assertEqual(result["lastSuccessAt"], START.isoformat())
+        self.assertTrue(self.updater.due())
+
+    def test_journal_still_updates_when_snapshot_is_partial(self):
+        self.snapshot.side_effect = InvestError("partial")
+        self.assertNotEqual(self.updater.reconcile()["state"], "fresh")
+        self.journal.assert_called_once_with(START, None)
+
+    def test_return_from_offline_completes_archived_account_after_its_close(self):
+        client, ledger = Mock(), Mock()
+        client.get_accounts.return_value = [Account("demo", "demo", "ACCOUNT_TYPE_TINKOFF", "ACCOUNT_STATUS_CLOSED",
+            READ_ONLY, "2026-03-01T00:00:00Z", "2026-05-15T00:00:00Z")]
+        ledger.latest_window_end.return_value = "2026-05-01T00:00:00+00:00"
+        ledger.merge.return_value.state = "complete"
+        history = InvestHistory(ledger, Mock(), lambda: client)
+        self.addCleanup(history.close)
+        history.reconcile_operations(START, None)
+        client.fetch_operations.assert_called_once_with("demo", "2026-04-29T00:00:00+00:00", "2026-05-15T00:00:00+00:00")
 
     def test_sse_starts_with_status_and_publishes_versions_without_blocking_health(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -120,7 +146,7 @@ class UpdateStatusTests(unittest.TestCase):
         self.assertFalse(pending)
         self.assertEqual(self.updater.status()["mode"], "stream")
         self.assertTrue(reader._message("positions", "position", position, ids, pending, expected))
-        sync.request_refresh.assert_called_once()
+        sync.request_refresh.assert_called_once_with(again=True)
 
     def test_market_status_and_quotes_are_scoped_to_subscribed_instruments(self):
         sync = Mock()

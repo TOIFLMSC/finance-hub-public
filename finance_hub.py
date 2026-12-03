@@ -379,6 +379,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"saved": True})
 
     def request_investment_history(self):
+        updates = getattr(self.server, "invest_updates", None)
+        if updates and updates.broker_paused():
+            return self.reply(429, {"error":"rate_limit"})
         try:
             data = self.read_json(2048)
             if any(not isinstance(value, str) or len(value) > 160 for value in data.values()):
@@ -501,6 +504,8 @@ def main():
         def reconcile_snapshot():
             outcome = server.invest.refresh_snapshot()
             overview = server.invest.store.read().get("latest", {})
+            if outcome == "rate_limit":
+                raise InvestError(outcome)
             if outcome not in {"updated", "unchanged", "empty"}:
                 problem = overview.get("error") or next((entry["reason"] for entry in overview.get("accounts", [])
                                                         if entry.get("reason") == "rate_limit"), None)
@@ -511,6 +516,10 @@ def main():
         streams = InvestStreams(client_factory, server.invest, updates)
         server.invest_updates = updates
         server.invest_streams = streams
+        server.invest.broker_paused = updates.broker_paused
+        server.invest.on_rate_limit = updates.rate_limited
+        server.invest_history.broker_paused = updates.broker_paused
+        server.invest_history.on_rate_limit = updates.rate_limited
 
         def notify_snapshot():
             try:

@@ -23,6 +23,8 @@ class InvestHistory:
         self._work = OrderedDict()
         self._account_locks = {}
         self._stop = threading.Event()
+        self.broker_paused = lambda: False
+        self.on_rate_limit = lambda: None
 
     def close(self):
         self.stop()
@@ -74,6 +76,8 @@ class InvestHistory:
         kind, scope, _, _ = key
         status = {"state": "error", "reason": "unexpected_error"}
         try:
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             client = self.client_factory()
             if client is None:
                 raise InvestError("disconnected")
@@ -83,6 +87,8 @@ class InvestHistory:
             else:
                 status = {"state": result.get("state", "ready"), "reason": result.get("reason")}
         except InvestError as error:
+            if error.code == "rate_limit":
+                self.on_rate_limit()
             status = {"state": "error", "reason": error.code}
         except sqlite3.Error:
             status = {"state": "error", "reason": "storage_unavailable"}
@@ -113,6 +119,8 @@ class InvestHistory:
                 with account_lock:
                     self._load_account_history(client, account)
             except InvestError as error:
+                if error.code == "rate_limit":
+                    raise
                 failures.append({"account": account.id, "reason": error.code})
             else:
                 complete += 1
@@ -131,8 +139,6 @@ class InvestHistory:
                 if not account.closed_at:
                     raise InvestError("closing_date_unknown")
                 finish = min(now, datetime.fromisoformat(utc_text(account.closed_at)))
-                if finish < default_start:
-                    continue
             else:
                 finish = now
             if not account.opened_at:
@@ -141,12 +147,17 @@ class InvestHistory:
                 account_lock = self._account_locks.setdefault(account.id, threading.Lock())
             with account_lock:
                 covered = self.ledger.latest_window_end(account.id)
-                start = min(default_start, datetime.fromisoformat(covered) - timedelta(days=2)) if covered else default_start
+                last_download = datetime.fromisoformat(covered) if covered else None
+                if finish < default_start and (last_download is None or last_download >= finish):
+                    continue
+                start = min(default_start, last_download - timedelta(days=2)) if last_download else default_start
                 self._reconcile_account(client, account, start, finish)
 
     def _reconcile_account(self, client, account, start, finish):
         start = max(start, datetime.fromisoformat(utc_text(account.opened_at)))
         while start < finish and not self._stop.is_set():
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             end = min(start + timedelta(days=30), finish)
             fetched = client.fetch_operations(account.id, start.isoformat(), end.isoformat())
             outcome = self.ledger.merge(account.id, fetched)
@@ -168,6 +179,8 @@ class InvestHistory:
         if current < beginning:
             raise InvestError("invalid_account_period")
         while not self._stop.is_set():
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             start = max(beginning, current - timedelta(days=30))
             fetched = client.fetch_operations(account.id, start.isoformat(), current.isoformat())
             outcome = self.ledger.merge(account.id, fetched)
