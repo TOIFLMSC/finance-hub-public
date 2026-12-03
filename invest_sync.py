@@ -84,7 +84,6 @@ class InvestSync:
         self._refresh_again = False
         self.on_published = None
         self.broker_paused = lambda: False
-        self.on_rate_limit = lambda: None
 
     def request_refresh(self, *, again=False):
         with self._lock:
@@ -174,8 +173,6 @@ class InvestSync:
                     return "disconnected"
                 result = self._collect(client, latest, started)
             except InvestError as error:
-                if error.code == "rate_limit":
-                    self.on_rate_limit()
                 result = self._failed(latest, error.code)
             result["attemptedAt"] = self.clock().isoformat()
             if result["state"] == "error":
@@ -236,14 +233,10 @@ class InvestSync:
                 if error.code not in PAUSE_REASONS:
                     raise
                 pause_reason = error.code
-                if pause_reason == "rate_limit":
-                    self.on_rate_limit()
                 details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=pause_reason)
             balance_error = details[account_id].get("balancesReason")
-            if balance_error in PAUSE_REASONS:
+            if details[account_id]["state"] == "ready" and balance_error in PAUSE_REASONS:
                 pause_reason = balance_error
-                if pause_reason == "rate_limit":
-                    self.on_rate_limit()
         for account_id, detail in historical.items():
             if account_id in accounts:
                 continue

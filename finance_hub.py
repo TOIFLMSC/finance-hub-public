@@ -493,7 +493,8 @@ def main():
 
         def client_factory():
             token = load_token(token_path)
-            return InvestClient(token, ca_file=args.invest_ca_file, paused=updates.broker_paused) if token else None
+            return InvestClient(token, ca_file=args.invest_ca_file, paused=updates.broker_paused,
+                                on_rate_limit=updates.rate_limited) if token else None
 
         server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
         ledger, market = InvestLedger(args.database), InvestMarket(args.database)
@@ -517,9 +518,7 @@ def main():
         server.invest_updates = updates
         server.invest_streams = streams
         server.invest.broker_paused = updates.broker_paused
-        server.invest.on_rate_limit = updates.rate_limited
         server.invest_history.broker_paused = updates.broker_paused
-        server.invest_history.on_rate_limit = updates.rate_limited
 
         def notify_snapshot():
             try:

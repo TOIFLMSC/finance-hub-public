@@ -234,14 +234,19 @@ def verified_opener(ca_file=None):
     return build_opener(HTTPSHandler(context=verified_context(ca_file)), NoRedirect())
 
 
+def retry_after_seconds(header):
+    return min(int(header), 7 * 86400) if header.isascii() and header.isdecimal() and len(header) <= 9 else 60
+
+
 class InvestClient:
-    def __init__(self, token, *, timeout=10, opener=None, ca_file=None, paused=lambda: False):
+    def __init__(self, token, *, timeout=10, opener=None, ca_file=None, paused=lambda: False, on_rate_limit=lambda _: None):
         if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise InvestError("invalid_token")
         self._token = token
         self.timeout = timeout
         self.ca_file = ca_file
         self.paused = paused
+        self.on_rate_limit = on_rate_limit
         self.opener = verified_opener(ca_file) if opener is None else opener
 
     def _post(self, method, payload):
@@ -259,6 +264,9 @@ class InvestClient:
                 raise InvestError("invalid_response")
             parsed = json.loads(body)
         except HTTPError as error:
+            if error.code == 429:
+                retry = error.headers.get("Retry-After", "") if error.headers else ""
+                self.on_rate_limit(retry_after_seconds(retry))
             domain_error = report_error(error) if method == "OperationsService/GetBrokerReport" else None
             error.close()
             raise InvestError(domain_error or HTTP_FAILURES.get(error.code, "unavailable")) from None

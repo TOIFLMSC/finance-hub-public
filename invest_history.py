@@ -24,7 +24,6 @@ class InvestHistory:
         self._account_locks = {}
         self._stop = threading.Event()
         self.broker_paused = lambda: False
-        self.on_rate_limit = lambda: None
 
     def close(self):
         self.stop()
@@ -87,8 +86,6 @@ class InvestHistory:
             else:
                 status = {"state": result.get("state", "ready"), "reason": result.get("reason")}
         except InvestError as error:
-            if error.code == "rate_limit":
-                self.on_rate_limit()
             status = {"state": "error", "reason": error.code}
         except sqlite3.Error:
             status = {"state": "error", "reason": "storage_unavailable"}

@@ -111,10 +111,8 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.sync.overview()["coverage"]["excluded"], [{"id": "beta", "reason": "window_elapsed"}])
 
     def test_positions_rate_limit_pauses_before_requesting_another_account(self):
-        self.sync.on_rate_limit = Mock()
         self.client.get_positions.side_effect = InvestError("rate_limit")
         self.assertEqual(self.sync.refresh_snapshot(), "partial")
-        self.sync.on_rate_limit.assert_called_once()
         self.assertEqual(self.sync.overview()["error"], "rate_limit")
         self.assertEqual(self.sync.overview()["total"]["value"], "100")
         self.assertIsNone(self.sync.portfolio("alpha")["balances"])
@@ -123,7 +121,6 @@ class SnapshotTests(unittest.TestCase):
     def test_global_pause_blocks_the_rest_calls_after_in_flight_portfolio(self):
         pause = threading.Event()
         self.sync.broker_paused = pause.is_set
-        self.sync.on_rate_limit = Mock()
 
         def first_portfolio(account_id, currency):
             pause.set()
@@ -135,7 +132,16 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.sync.portfolio("alpha")["total"]["value"], "100")
         self.client.get_portfolio.assert_called_once_with("alpha", currency="RUB")
         self.client.get_positions.assert_not_called()
-        self.sync.on_rate_limit.assert_not_called()
+
+    def test_previous_balance_limit_does_not_hide_another_account_on_next_read(self):
+        self.client.get_positions.side_effect = InvestError("rate_limit")
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.client.get_portfolio.side_effect = [InvestError("unavailable"), self.data["beta"]]
+        self.client.get_positions.side_effect = None
+        self.clock += timedelta(minutes=2)
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.assertIsNone(self.sync.overview()["error"])
+        self.assertEqual(self.sync.portfolio("beta")["total"]["value"], "200")
 
     def test_position_event_during_refresh_schedules_one_more_read(self):
         entered, released = threading.Event(), threading.Event()

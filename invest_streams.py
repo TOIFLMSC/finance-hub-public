@@ -12,6 +12,7 @@ from invest_client import (
     InvestError,
     decimal_text,
     quotation,
+    retry_after_seconds,
     utc_text,
     verified_context,
 )
@@ -172,6 +173,8 @@ class InvestStreams:
                     ws.send(json.dumps(payload))
                 self._receive(ws, kind, ids, expected)
         except InvalidStatus as error:
+            if error.response.status_code == 429:
+                self.updater.rate_limited(retry_after_seconds(error.response.headers.get("Retry-After", "")))
             raise InvestError(error_reason(error.response.status_code)) from None
         except ConnectionClosed as error:
             raise InvestError(error_reason(error.rcvd.code if error.rcvd else None)) from None

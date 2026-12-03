@@ -97,13 +97,13 @@ class InvestUpdater:
         with self._changed:
             return self._pause is not None and self.clock() < self._pause
 
-    def _pause_until(self, now):
-        until = now + POLL_INTERVAL
+    def _pause_until(self, now, seconds=60):
+        until = now + max(POLL_INTERVAL, timedelta(seconds=seconds))
         self._pause = max(until, self._pause or until)
 
-    def rate_limited(self):
+    def rate_limited(self, seconds=60):
         with self._changed:
-            self._pause_until(self.clock())
+            self._pause_until(self.clock(), seconds)
             self._notify()
 
     def request_reconcile(self):
@@ -162,7 +162,7 @@ class InvestUpdater:
                     if error is None:
                         self._verified_generation = generation
                         self._success = start
-                if error == "rate_limit":
+                if error == "rate_limit" and (self._pause is None or self._pause <= finished):
                     self._pause_until(finished)
                 self._notify()
                 return self._status(finished)

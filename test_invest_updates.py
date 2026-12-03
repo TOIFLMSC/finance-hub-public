@@ -1,15 +1,20 @@
 import json
+import tempfile
 import threading
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 from finance_hub import Handler
 from invest_client import READ_ONLY, Account, InvestClient, InvestError
 from invest_history import InvestHistory
+from invest_market import InvestMarket
 from invest_streams import InvestStreams, requests, subscribe_reply
 from invest_updates import InvestUpdater
 
@@ -176,3 +181,16 @@ class UpdateStatusTests(unittest.TestCase):
             client.get_accounts()
         self.assertEqual(result.exception.code, "broker_pause_active")
         opener.open.assert_not_called()
+
+    def test_report_429_honors_bank_retry_after_even_when_report_stores_the_error(self):
+        opener = Mock()
+        opener.open.side_effect = HTTPError("https://example.invalid", 429, "", {"Retry-After":"120"}, BytesIO(b"{}"))
+        client = InvestClient("synthetic", opener=opener, paused=self.updater.broker_paused, on_rate_limit=self.updater.rate_limited)
+        with tempfile.TemporaryDirectory() as temp:
+            market = InvestMarket(Path(temp) / "test.sqlite3")
+            result = market.refresh_report(client, "demo", "2026-06-01T00:00:00Z", "2026-06-07T00:00:00Z")
+        self.assertEqual(result["reason"], "rate_limit")
+        self.advance(119)
+        self.assertTrue(self.updater.broker_paused())
+        self.advance(1)
+        self.assertFalse(self.updater.broker_paused())
