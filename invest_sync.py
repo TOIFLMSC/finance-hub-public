@@ -7,11 +7,18 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from uuid import uuid4
 
-from invest_client import FULL_ACCESS, NO_ACCESS, READ_ONLY, InvestError, decimal_text
+from invest_client import (
+    FULL_ACCESS,
+    NO_ACCESS,
+    READ_ONLY,
+    InvestError,
+    decimal_text,
+)
 
 SUPPORTED_TYPES = {"ACCOUNT_TYPE_TINKOFF", "ACCOUNT_TYPE_TINKOFF_IIS"}
 INACTIVE_STATES = {"closed", "pending", "unsupported"}
 WINDOW = timedelta(seconds=60)
+PAUSE_REASONS = {"rate_limit", "broker_pause_active"}
 
 
 def now():
@@ -74,10 +81,14 @@ class InvestSync:
         self._worker = None
         self._closed = False
         self._worker_failure = None
+        self._refresh_again = False
+        self.on_published = None
+        self.broker_paused = lambda: False
 
-    def request_refresh(self):
+    def request_refresh(self, *, again=False):
         with self._lock:
             if self._active_id:
+                self._refresh_again |= again
                 return {"jobId": self._active_id, "state": "loading"}
             if self._closed or not self.configured():
                 return {"jobId": None, "state": "disconnected"}
@@ -94,15 +105,23 @@ class InvestSync:
             return {"jobId": job_id, "state": "loading"}
 
     def _run_job(self):
-        error = None
-        try:
-            self.refresh_snapshot()
-        except sqlite3.Error:
-            error = "storage_unavailable"
-        finally:
-            with self._lock:
-                self._worker_failure = error
-                self._active_id = None
+        while True:
+            error, repeated = None, False
+            try:
+                self.refresh_snapshot()
+            except sqlite3.Error:
+                error = "storage_unavailable"
+            finally:
+                with self._lock:
+                    self._worker_failure = error
+                    repeated = self._refresh_again and not self._closed and not self.broker_paused()
+                    self._refresh_again = False
+                    if not repeated:
+                        self._active_id = None
+            if self.on_published:
+                self.on_published()
+            if not repeated:
+                return
 
     def close(self):
         with self._lock:
@@ -130,8 +149,20 @@ class InvestSync:
         detail = latest.get("details", {}).get(account_id)
         return detail | {"version": latest["version"]} if detail is not None else None
 
+    def stream_targets(self):
+        result = self.store.read().get("latest") or empty_result()
+        if result.get("error") in {"write_access", "no_read_access", "wrong_token"}:
+            return (), ()
+        ready = [detail for detail in result["details"].values() if detail["state"] == "ready"]
+        accounts = tuple(sorted(detail["id"] for detail in ready))
+        assets = tuple(sorted({row["instrumentUid"] for detail in ready for row in detail["positions"]
+                               if row.get("instrumentUid") and row.get("instrumentType") != "currency"}))
+        return accounts, assets
+
     def refresh_snapshot(self):
         with self._refresh_lock:
+            if self.broker_paused():
+                return "broker_pause_active"
             previous = self.store.read()
             latest = previous.get("latest") or empty_result()
             complete = previous.get("complete")
@@ -194,8 +225,18 @@ class InvestSync:
                 raise InvestError("invalid_response")
         historical = previous["details"]
         details = {}
+        pause_reason = None
         for account_id, account in accounts.items():
-            details[account_id] = self._account_detail(client, account, started, historical.get(account_id))
+            try:
+                details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=pause_reason)
+            except InvestError as error:
+                if error.code not in PAUSE_REASONS:
+                    raise
+                pause_reason = error.code
+                details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=pause_reason)
+            balance_error = details[account_id].get("balancesReason")
+            if details[account_id]["state"] == "ready" and balance_error in PAUSE_REASONS:
+                pause_reason = balance_error
         for account_id, detail in historical.items():
             if account_id in accounts:
                 continue
@@ -206,7 +247,7 @@ class InvestSync:
                      for detail in details.values()]
         assessed = [detail for detail in details.values() if detail["state"] == "ready"]
         excluded = [{"id": account["id"], "reason": account["reason"]} for account in summaries if account["reason"]]
-        incomplete = any(account["state"] in {"error", "unavailable"} for account in summaries)
+        incomplete = pause_reason or any(account["state"] in {"error", "unavailable"} for account in summaries)
         if incomplete:
             state = "partial" if assessed else "error"
         elif assessed:
@@ -215,13 +256,14 @@ class InvestSync:
             pending = any(account["state"] in {"pending", "unsupported"} for account in summaries)
             state = "partial" if pending else "empty"
         return empty_result() | {"accounts": summaries, "details": details, "state": state,
+                                 "error": pause_reason,
                                  "total": money_total([detail["total"] for detail in assessed]) if assessed else None,
                                  "asOf": max((detail["asOf"] for detail in assessed), default=None),
                                  "daily": daily_result(assessed),
                                  "coverage": {"known": len(summaries), "assessed": len(assessed),
                                               "excluded": excluded, "scope": "accounts_visible_to_token"}}
 
-    def _account_detail(self, client, account, started, previous):
+    def _account_detail(self, client, account, started, previous, *, paused=None):
         detail = account_summary(account) | {"positions": [], "balances": None}
         if account.status == "ACCOUNT_STATUS_CLOSED":
             return detail | {"state": "closed", "reason": "closed_account"}
@@ -234,7 +276,11 @@ class InvestSync:
             return self._unavailable(detail, previous, reason)
         if account.status != "ACCOUNT_STATUS_OPEN" or account.type not in SUPPORTED_TYPES:
             return self._unavailable(detail, previous, "unsupported_account")
+        if paused:
+            return self._unavailable(detail, previous, paused)
         try:
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             if self.clock() - started > WINDOW:
                 raise InvestError("window_elapsed")
             portfolio = client.get_portfolio(account.id, currency="RUB")
@@ -242,10 +288,14 @@ class InvestSync:
             if observation - started > WINDOW:
                 raise InvestError("window_elapsed")
         except InvestError as error:
+            if error.code in PAUSE_REASONS:
+                raise
             return self._unavailable(detail, previous, error.code)
         balances = None
         balances_reason = None
         try:
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             if self.clock() - started > WINDOW:
                 raise InvestError("window_elapsed")
             received_balances = client.get_positions(account.id)

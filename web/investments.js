@@ -208,6 +208,7 @@ globalThis.financeInvestments = (() => {
       <dl class="invest-facts"><div><dt>Количество</dt><dd>${numberText(position.quantity)}</dd></div>
       <div><dt>Цена</dt><dd>${amount(position.currentPrice)}</dd></div>
       <div><dt>Оценка позиции</dt><dd>${amount(position.marketValue)}</dd></div></dl>
+      ${position.instrumentUid ? '<p id="invest-live-quote" class="note" hidden></p>' : ""}
       ${position.instrumentUid ? '<button type="button" class="light space" id="invest-market-request">Загрузить котировки и события</button><section id="invest-asset-market" class="space"></section>' : ""}`;
   }
 

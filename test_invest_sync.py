@@ -110,6 +110,58 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.sync.overview()["total"]["value"], "100")
         self.assertEqual(self.sync.overview()["coverage"]["excluded"], [{"id": "beta", "reason": "window_elapsed"}])
 
+    def test_positions_rate_limit_pauses_before_requesting_another_account(self):
+        self.client.get_positions.side_effect = InvestError("rate_limit")
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.assertEqual(self.sync.overview()["error"], "rate_limit")
+        self.assertEqual(self.sync.overview()["total"]["value"], "100")
+        self.assertIsNone(self.sync.portfolio("alpha")["balances"])
+        self.client.get_portfolio.assert_called_once_with("alpha", currency="RUB")
+
+    def test_global_pause_blocks_the_rest_calls_after_in_flight_portfolio(self):
+        pause = threading.Event()
+        self.sync.broker_paused = pause.is_set
+
+        def first_portfolio(account_id, currency):
+            pause.set()
+            return self.data[account_id]
+
+        self.client.get_portfolio.side_effect = first_portfolio
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.assertEqual(self.sync.overview()["error"], "broker_pause_active")
+        self.assertEqual(self.sync.portfolio("alpha")["total"]["value"], "100")
+        self.client.get_portfolio.assert_called_once_with("alpha", currency="RUB")
+        self.client.get_positions.assert_not_called()
+
+    def test_previous_balance_limit_does_not_hide_another_account_on_next_read(self):
+        self.client.get_positions.side_effect = InvestError("rate_limit")
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.client.get_portfolio.side_effect = [InvestError("unavailable"), self.data["beta"]]
+        self.client.get_positions.side_effect = None
+        self.clock += timedelta(minutes=2)
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.assertIsNone(self.sync.overview()["error"])
+        self.assertEqual(self.sync.portfolio("beta")["total"]["value"], "200")
+
+    def test_position_event_during_refresh_schedules_one_more_read(self):
+        entered, released = threading.Event(), threading.Event()
+
+        def positions(account_id):
+            if account_id == "beta" and not entered.is_set():
+                entered.set()
+                released.wait(2)
+            return {"money":[], "blocked":[]}
+
+        self.client.get_positions.side_effect = positions
+        self.sync.request_refresh()
+        self.addCleanup(self.sync.close)
+        self.assertTrue(entered.wait(2))
+        self.sync.request_refresh(again=True)
+        self.sync.request_refresh(again=True)
+        released.set()
+        self.sync._worker.join(3)
+        self.assertEqual([item.args[0] for item in self.client.get_positions.call_args_list], ["alpha", "beta", "alpha", "beta"])
+
     def test_unsupported_invest_box_is_not_a_confirmed_empty_portfolio(self):
         self.client.get_accounts.return_value = [account("box", kind="ACCOUNT_TYPE_INVEST_BOX")]
         self.assertEqual(self.sync.refresh_snapshot(), "partial")

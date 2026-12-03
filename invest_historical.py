@@ -142,6 +142,8 @@ class InvestHistorical:
                 if instrument and instrument["kind"] == "bond":
                     self._refresh_bonds(client, asset, first, last, since, until)
             except InvestError as error:
+                if error.code == "rate_limit":
+                    raise
                 failures.add(error.code)
         fx_start = min((calendar_date(row["date"]) for row in rows), default=first)
         for currency in sorted(currencies - {"RUB"}):
