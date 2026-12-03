@@ -104,9 +104,7 @@ class InvestMarket:
         if first.year != last.year or not timedelta(0) <= interval < timedelta(days=31):
             raise InvestError("invalid_report_window")
         report = self.report(account, start, end)
-        if report["state"] == "ready":
-            return report
-        task = report["taskId"]
+        task = None if report["state"] == "ready" else report["taskId"]
         try:
             if task is None:
                 task = client.generate_report(account, start, end)

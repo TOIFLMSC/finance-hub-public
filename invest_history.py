@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -17,43 +18,50 @@ class InvestHistory:
         self.clock = clock
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="finance-hub-history")
         self._lock = threading.Lock()
-        self._work = {}
+        self._work = OrderedDict()
         self._stop = threading.Event()
 
     def close(self):
         self._stop.set()
         self._executor.shutdown(wait=True, cancel_futures=True)
 
-    def status(self, kind):
+    def status(self, kind, scope=None, start=None, end=None):
         with self._lock:
-            return self._work.get(kind, {"state": "idle"}).copy()
+            return self._work.get((kind, scope, start, end), {"state": "idle"}).copy()
 
     def request_operations(self, account):
-        return self._submit("operations", account, self._load_operations, account)
+        return self._submit(("operations", account, None, None), self._load_operations, account)
 
     def request_market(self, instrument, start, end):
-        return self._submit("market", instrument, self.market.refresh, instrument, start, end)
+        return self._submit(("market", instrument, start, end), self.market.refresh, instrument, start, end)
 
     def request_report(self, account, start, end):
-        return self._submit("report", account, self._load_report, account, start, end)
+        return self._submit(("report", account, start, end), self._load_report, account, start, end)
 
-    def _submit(self, kind, scope, action, *args):
+    def _submit(self, key, action, *args):
         with self._lock:
-            current = self._work.get(kind)
+            current = self._work.get(key)
             if current and current["state"] == "loading":
                 return current.copy()
             if self._stop.is_set():
                 return {"state": "error", "reason": "service_stopping"}
-            current = {"state": "loading", "scope": scope}
-            self._work[kind] = current
+            if sum(item["state"] == "loading" for item in self._work.values()) >= 8:
+                return {"state": "busy", "reason": "history_queue_full"}
+            if len(self._work) >= 64:
+                expired = next(k for k, item in self._work.items() if item["state"] != "loading")
+                self._work.pop(expired)
+            current = {"state": "loading", "scope": key[1]}
+            self._work[key] = current
+            self._work.move_to_end(key)
             try:
-                self._executor.submit(self._run, kind, scope, action, args)
+                self._executor.submit(self._run, key, action, args)
             except RuntimeError:
-                current = {"state": "error", "reason": "service_stopping", "scope": scope}
-                self._work[kind] = current
+                current = {"state": "error", "reason": "service_stopping", "scope": key[1]}
+                self._work[key] = current
             return current.copy()
 
-    def _run(self, kind, scope, action, args):
+    def _run(self, key, action, args):
+        kind, scope, _, _ = key
         status = {"state": "error", "reason": "unexpected_error"}
         try:
             client = self.client_factory()
@@ -70,7 +78,7 @@ class InvestHistory:
             status = {"state": "error", "reason": "storage_unavailable"}
         finally:
             with self._lock:
-                self._work[kind] = status | {"scope": scope}
+                self._work[key] = status | {"scope": scope}
 
     @staticmethod
     def _accounts(client, selected):

@@ -166,10 +166,13 @@ class InvestLedger:
             raise InvestError("invalid_window")
         conditions = ["occurred BETWEEN ? AND ?"]
         values = [start, end]
-        for column, value in (("account", account), ("instrument", instrument), ("kind", kind), ("state", state)):
+        for column, value in (("account", account), ("kind", kind), ("state", state)):
             if value:
                 conditions.append(column + "=?")
                 values.append(value)
+        if instrument:
+            conditions.append("(instrument=? OR json_extract(payload,'$.figi')=?)")
+            values.extend((instrument, instrument))
         return " AND ".join(conditions), values
 
     @staticmethod

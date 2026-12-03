@@ -262,19 +262,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/invest/report":
             if not account:
                 return self.reply(400, {"error": "Укажите брокерский счёт"})
-            return self.reply(200, history.market.report(account, start, end) | {"refresh": history.status("report")})
+            return self.reply(200, history.market.report(account, start, end) |
+                              {"refresh": history.status("report", account, start, end)})
         if path == "/api/invest/market":
             if not instrument:
                 return self.reply(400, {"error": "Укажите инструмент"})
             result = history.market.get_market_data(instrument, start, end)
-            return self.reply(200, result | {"refresh": history.status("market")})
+            return self.reply(200, result | {"refresh": history.status("market", instrument, start, end)})
         filters = {"instrument": instrument, "kind": query.get("kind"), "state": query.get("state")}
         if path.endswith(".csv"):
             return self.reply(200, history.ledger.operations_csv(account, start, end, **filters),
                               "text/csv; charset=utf-8", download="finance-hub-operations.csv")
         page = int(query.get("page") or 1)
         result = history.ledger.get_operations(account, start, end, page=page, **filters)
-        return self.reply(200, result | {"refresh": history.status("operations")})
+        return self.reply(200, result | {"refresh": history.status("operations", account)})
 
     def do_POST(self):
         if not self.valid_host():
@@ -325,13 +326,16 @@ class Handler(BaseHTTPRequestHandler):
             history = self.server.invest_history
             account = data.get("account") or None
             if self.path == "/api/invest/operations/refresh":
-                return self.reply(202, history.request_operations(account))
+                job = history.request_operations(account)
+                return self.reply(202 if job["state"] == "loading" else 409, job)
             start, end = invest_period(data, UTC if self.path == "/api/invest/report" else MOSCOW)
             window = datetime.fromisoformat(end) - datetime.fromisoformat(start)
             if self.path == "/api/invest/report" and account and window < timedelta(days=31):
-                return self.reply(202, history.request_report(account, start, end))
+                job = history.request_report(account, start, end)
+                return self.reply(202 if job["state"] == "loading" else 409, job)
             if self.path == "/api/invest/market" and data.get("instrument") and window < timedelta(days=366):
-                return self.reply(202, history.request_market(data["instrument"], start, end))
+                job = history.request_market(data["instrument"], start, end)
+                return self.reply(202 if job["state"] == "loading" else 409, job)
         except (ValueError, OverflowError, InvestError):
             pass
         return self.reply(400, {"error": "Проверьте счёт, инструмент и выбранный период"})

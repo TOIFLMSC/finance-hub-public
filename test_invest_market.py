@@ -70,3 +70,16 @@ class InvestmentMarketTests(unittest.TestCase):
         self.assertEqual(result["state"], "error")
         self.assertEqual(result["reason"], "report_page_mismatch")
         self.assertEqual(result["rows"], [])
+
+    def test_explicit_second_report_can_observe_new_rows(self):
+        def response(task, trade):
+            return [{"generateBrokerReportResponse":{"taskId":task}},
+                    {"getBrokerReportResponse":{"taskId":task,"page":1,"pagesCount":1,"itemsCount":1,
+                                                "brokerReport":[{"tradeId":trade}]}}]
+
+        self.client._post = Mock(side_effect=response("older", "first") + response("newer", "second"))
+        first = self.market.refresh_report(self.client, "demo", START, END)
+        second = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual(first["rows"], [{"tradeId":"first"}])
+        self.assertEqual(second["rows"], [{"tradeId":"second"}])
+        self.assertEqual(self.client._post.call_count, 4)

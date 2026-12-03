@@ -95,3 +95,22 @@ class InvestmentJournalTests(unittest.TestCase):
         self.assertEqual(sent["to"], "2026-06-30T23:59:59.000000+00:00")
         self.assertEqual(sent["from"], "2026-06-01T00:00:00.000000+00:00")
         self.assertEqual(self.ledger.get_operations("demo", START, END)["total"], 1)
+
+    def test_figi_filters_alongside_uid(self):
+        row = operation("dual-identifier") | {"figi":"SYNTHETIC-FIGI"}
+        self.ledger.merge("demo", self.read_window([{"items":[row]}]))
+        for identifier in ("asset", "SYNTHETIC-FIGI"):
+            self.assertEqual(self.ledger.get_operations("demo", START, END, instrument=identifier)["total"], 1)
+            self.assertIn(b"dual-identifier", self.ledger.operations_csv("demo", START, END, instrument=identifier))
+
+    def test_history_queue_distinguishes_scope_and_period(self):
+        service = InvestHistory(self.ledger, Mock(), lambda: self.client)
+        self.addCleanup(service.close)
+        service._executor.submit = Mock()
+        first = service.request_report("demo", START, END)
+        self.assertEqual(service.request_report("demo", START, END), first)
+        service.request_report("demo", START, "2026-06-24T23:59:59Z")
+        service.request_report("another", START, END)
+        self.assertEqual(service._executor.submit.call_count, 3)
+        self.assertEqual(service.status("report", "another", START, END)["scope"], "another")
+        self.assertEqual(service.status("report", "missing", START, END)["state"], "idle")
