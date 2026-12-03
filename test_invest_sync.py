@@ -110,42 +110,32 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.sync.overview()["total"]["value"], "100")
         self.assertEqual(self.sync.overview()["coverage"]["excluded"], [{"id": "beta", "reason": "window_elapsed"}])
 
-    def test_stream_cannot_overwrite_last_complete_outside_observation_window(self):
-        self.sync.refresh_snapshot()
-        self.sync.request_refresh = Mock()
-        self.clock += timedelta(seconds=61)
-        event = {"accountId":"alpha", "totalAmountPortfolio":{"units":"150", "currency":"rub"}, "positions":[]}
-        self.assertIsNone(self.sync.publish_stream_portfolio(event))
-        self.assertEqual(self.sync.store.read()["complete"]["total"]["value"], "300")
-        self.sync.request_refresh.assert_called_once_with(again=True)
-
-    def test_older_stream_event_cannot_overwrite_snapshot_published_while_waiting(self):
-        self.sync.refresh_snapshot()
-        self.clock += timedelta(seconds=1)
-        observed = threading.Event()
-        original_clock = self.sync.clock
-        self.sync.clock = lambda: (observed.set(), self.clock)[1]
-        event = {"accountId":"alpha", "totalAmountPortfolio":{"units":"155", "currency":"rub"}, "positions":[]}
-        thread = threading.Thread(target=self.sync.publish_stream_portfolio, args=(event,))
-        with self.sync._refresh_lock:
-            thread.start()
-            self.assertTrue(observed.wait(2))
-            self.sync.clock = original_clock
-            self.clock += timedelta(seconds=3)
-            current = self.sync.store.read()["latest"]
-            current["details"]["alpha"]["asOf"] = self.clock.isoformat()
-            current["details"]["alpha"]["total"]["value"] = "190"
-            self.sync.store.publish(current, complete=True)
-        thread.join(2)
-        self.assertEqual(self.sync.portfolio("alpha")["total"]["value"], "190")
-
     def test_positions_rate_limit_pauses_before_requesting_another_account(self):
         self.sync.on_rate_limit = Mock()
         self.client.get_positions.side_effect = InvestError("rate_limit")
-        self.assertEqual(self.sync.refresh_snapshot(), "error")
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
         self.sync.on_rate_limit.assert_called_once()
         self.assertEqual(self.sync.overview()["error"], "rate_limit")
+        self.assertEqual(self.sync.overview()["total"]["value"], "100")
+        self.assertIsNone(self.sync.portfolio("alpha")["balances"])
         self.client.get_portfolio.assert_called_once_with("alpha", currency="RUB")
+
+    def test_global_pause_blocks_the_rest_calls_after_in_flight_portfolio(self):
+        pause = threading.Event()
+        self.sync.broker_paused = pause.is_set
+        self.sync.on_rate_limit = Mock()
+
+        def first_portfolio(account_id, currency):
+            pause.set()
+            return self.data[account_id]
+
+        self.client.get_portfolio.side_effect = first_portfolio
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.assertEqual(self.sync.overview()["error"], "broker_pause_active")
+        self.assertEqual(self.sync.portfolio("alpha")["total"]["value"], "100")
+        self.client.get_portfolio.assert_called_once_with("alpha", currency="RUB")
+        self.client.get_positions.assert_not_called()
+        self.sync.on_rate_limit.assert_not_called()
 
     def test_position_event_during_refresh_schedules_one_more_read(self):
         entered, released = threading.Event(), threading.Event()

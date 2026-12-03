@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import Mock
 
 from finance_hub import Handler
-from invest_client import READ_ONLY, Account, InvestError
+from invest_client import READ_ONLY, Account, InvestClient, InvestError
 from invest_history import InvestHistory
 from invest_streams import InvestStreams, requests, subscribe_reply
 from invest_updates import InvestUpdater
@@ -158,3 +158,21 @@ class UpdateStatusTests(unittest.TestCase):
         self.assertTrue(reader._message("market", "lastPrice", quote, {"asset"}, set(), {"market"}))
         self.assertEqual(reader.quote("asset")["value"], "120")
         self.assertIsNone(reader.quote("other"))
+
+    def test_delayed_portfolio_frames_invalidate_without_publishing_their_values(self):
+        sync = Mock()
+        reader = InvestStreams(lambda: None, sync, self.updater)
+        for price in (155, 150):
+            message = {"accountId":"demo", "totalAmountPortfolio":{"units":str(price), "currency":"rub"}}
+            self.assertTrue(reader._message("portfolio", "portfolio", message, {"demo"}, set(), {"portfolio"}))
+        self.assertEqual(sync.request_refresh.call_count, 2)
+        sync.publish_stream_portfolio.assert_not_called()
+
+    def test_active_pause_is_checked_at_the_http_boundary(self):
+        opener = Mock()
+        client = InvestClient("synthetic", opener=opener, paused=self.updater.broker_paused)
+        self.updater.rate_limited()
+        with self.assertRaises(InvestError) as result:
+            client.get_accounts()
+        self.assertEqual(result.exception.code, "broker_pause_active")
+        opener.open.assert_not_called()

@@ -235,17 +235,20 @@ def verified_opener(ca_file=None):
 
 
 class InvestClient:
-    def __init__(self, token, *, timeout=10, opener=None, ca_file=None):
+    def __init__(self, token, *, timeout=10, opener=None, ca_file=None, paused=lambda: False):
         if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise InvestError("invalid_token")
         self._token = token
         self.timeout = timeout
         self.ca_file = ca_file
+        self.paused = paused
         self.opener = verified_opener(ca_file) if opener is None else opener
 
     def _post(self, method, payload):
         if method not in METHODS:
             raise InvestError("unsupported_method")
+        if self.paused():
+            raise InvestError("broker_pause_active")
         request = Request(BASE_URL + method, data=json.dumps(payload).encode(), method="POST",
                           headers={"Authorization": "Bearer " + self._token, "Content-Type": "application/json",
                                    "Accept": "application/json"})
@@ -291,10 +294,6 @@ class InvestClient:
 
     def get_portfolio(self, account_id, currency="RUB"):
         result = self._post("OperationsService/GetPortfolio", {"accountId": account_id, "currency": currency})
-        return self.parse_portfolio(result, account_id, currency)
-
-    @staticmethod
-    def parse_portfolio(result, account_id, currency="RUB"):
         if result.get("accountId") != account_id:
             raise InvestError("invalid_response")
         total = money(result.get("totalAmountPortfolio"))

@@ -224,12 +224,9 @@ class InvestStreams:
             return True
         if following:
             return False
-        if kind == "portfolio" and name == "portfolio" and payload.get("accountId") in allowed:
-            version = self.sync.publish_stream_portfolio(payload)
-            if version is not None:
-                self.updater.data_published(version)
-            return True
-        if kind == "positions" and name == "position" and payload.get("accountId") in allowed:
+        is_portfolio = kind == "portfolio" and name == "portfolio" and isinstance(payload.get("totalAmountPortfolio"), dict)
+        is_position = kind == "positions" and name == "position"
+        if (is_portfolio or is_position) and payload.get("accountId") in allowed:
             if not self.updater.broker_paused():
                 self.sync.request_refresh(again=True)
             return True

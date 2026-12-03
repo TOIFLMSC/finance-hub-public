@@ -11,7 +11,6 @@ from invest_client import (
     FULL_ACCESS,
     NO_ACCESS,
     READ_ONLY,
-    InvestClient,
     InvestError,
     decimal_text,
 )
@@ -19,6 +18,7 @@ from invest_client import (
 SUPPORTED_TYPES = {"ACCOUNT_TYPE_TINKOFF", "ACCOUNT_TYPE_TINKOFF_IIS"}
 INACTIVE_STATES = {"closed", "pending", "unsupported"}
 WINDOW = timedelta(seconds=60)
+PAUSE_REASONS = {"rate_limit", "broker_pause_active"}
 
 
 def now():
@@ -160,41 +160,10 @@ class InvestSync:
                                if row.get("instrumentUid") and row.get("instrumentType") != "currency"}))
         return accounts, assets
 
-    def publish_stream_portfolio(self, document):
-        observed = self.clock()
-        account = document.get("accountId")
-        portfolio = InvestClient.parse_portfolio(document, account)
-        with self._refresh_lock:
-            result = self.store.read().get("latest")
-            if not result or result["state"] != "ready":
-                return None
-            details = result["details"]
-            before = details.get(account)
-            if not before or before["state"] != "ready":
-                return None
-            if observed <= datetime.fromisoformat(before["asOf"]):
-                return None
-            known = [entry for key, entry in details.items() if key != account and entry["state"] == "ready"]
-            times = [observed, *(datetime.fromisoformat(entry["asOf"]) for entry in known)]
-            if max(times) - min(times) > WINDOW:
-                self.request_refresh(again=True)
-                return None
-            details[account] = self._apply_portfolio(before, portfolio, observed, before["balances"], before.get("balancesReason"))
-            if stable_details(before) == stable_details(details[account]):
-                return None
-            ready = [entry for entry in details.values() if entry["state"] == "ready"]
-            summaries = [{key:value for key, value in entry.items() if key not in {"positions", "balances"}}
-                         for entry in details.values()]
-            result.update({"accounts": summaries, "total": money_total([entry["total"] for entry in ready]),
-                           "daily": daily_result(ready), "lastOutcome": "updated",
-                           "asOf": min(times).isoformat(), "source": "t-invest-stream"})
-            result.pop("version", None)
-            return self.store.publish(result, complete=True)
-
     def refresh_snapshot(self):
         with self._refresh_lock:
             if self.broker_paused():
-                return "rate_limit"
+                return "broker_pause_active"
             previous = self.store.read()
             latest = previous.get("latest") or empty_result()
             complete = previous.get("complete")
@@ -259,16 +228,22 @@ class InvestSync:
                 raise InvestError("invalid_response")
         historical = previous["details"]
         details = {}
-        limited = False
+        pause_reason = None
         for account_id, account in accounts.items():
             try:
-                details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=limited)
+                details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=pause_reason)
             except InvestError as error:
-                if error.code != "rate_limit":
+                if error.code not in PAUSE_REASONS:
                     raise
-                limited = True
-                self.on_rate_limit()
-                details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=True)
+                pause_reason = error.code
+                if pause_reason == "rate_limit":
+                    self.on_rate_limit()
+                details[account_id] = self._account_detail(client, account, started, historical.get(account_id), paused=pause_reason)
+            balance_error = details[account_id].get("balancesReason")
+            if balance_error in PAUSE_REASONS:
+                pause_reason = balance_error
+                if pause_reason == "rate_limit":
+                    self.on_rate_limit()
         for account_id, detail in historical.items():
             if account_id in accounts:
                 continue
@@ -279,7 +254,7 @@ class InvestSync:
                      for detail in details.values()]
         assessed = [detail for detail in details.values() if detail["state"] == "ready"]
         excluded = [{"id": account["id"], "reason": account["reason"]} for account in summaries if account["reason"]]
-        incomplete = any(account["state"] in {"error", "unavailable"} for account in summaries)
+        incomplete = pause_reason or any(account["state"] in {"error", "unavailable"} for account in summaries)
         if incomplete:
             state = "partial" if assessed else "error"
         elif assessed:
@@ -288,14 +263,14 @@ class InvestSync:
             pending = any(account["state"] in {"pending", "unsupported"} for account in summaries)
             state = "partial" if pending else "empty"
         return empty_result() | {"accounts": summaries, "details": details, "state": state,
-                                 "error": "rate_limit" if limited else None,
+                                 "error": pause_reason,
                                  "total": money_total([detail["total"] for detail in assessed]) if assessed else None,
                                  "asOf": max((detail["asOf"] for detail in assessed), default=None),
                                  "daily": daily_result(assessed),
                                  "coverage": {"known": len(summaries), "assessed": len(assessed),
                                               "excluded": excluded, "scope": "accounts_visible_to_token"}}
 
-    def _account_detail(self, client, account, started, previous, *, paused=False):
+    def _account_detail(self, client, account, started, previous, *, paused=None):
         detail = account_summary(account) | {"positions": [], "balances": None}
         if account.status == "ACCOUNT_STATUS_CLOSED":
             return detail | {"state": "closed", "reason": "closed_account"}
@@ -309,8 +284,10 @@ class InvestSync:
         if account.status != "ACCOUNT_STATUS_OPEN" or account.type not in SUPPORTED_TYPES:
             return self._unavailable(detail, previous, "unsupported_account")
         if paused:
-            return self._unavailable(detail, previous, "rate_limit")
+            return self._unavailable(detail, previous, paused)
         try:
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             if self.clock() - started > WINDOW:
                 raise InvestError("window_elapsed")
             portfolio = client.get_portfolio(account.id, currency="RUB")
@@ -318,12 +295,14 @@ class InvestSync:
             if observation - started > WINDOW:
                 raise InvestError("window_elapsed")
         except InvestError as error:
-            if error.code == "rate_limit":
+            if error.code in PAUSE_REASONS:
                 raise
             return self._unavailable(detail, previous, error.code)
         balances = None
         balances_reason = None
         try:
+            if self.broker_paused():
+                raise InvestError("broker_pause_active")
             if self.clock() - started > WINDOW:
                 raise InvestError("window_elapsed")
             received_balances = client.get_positions(account.id)
@@ -331,13 +310,7 @@ class InvestSync:
                 raise InvestError("window_elapsed")
             balances = received_balances
         except InvestError as error:
-            if error.code == "rate_limit":
-                raise
             balances_reason = error.code
-        return self._apply_portfolio(detail, portfolio, observation, balances, balances_reason)
-
-    @staticmethod
-    def _apply_portfolio(detail, portfolio, observation, balances, balances_reason):
         return detail | {"state": "ready", "total": portfolio.total, "asOf": observation.isoformat(),
                          "positions": portfolio.positions, "balances": balances, "balancesReason": balances_reason,
                          "expectedYield": (decimal_text(portfolio.expected_yield)

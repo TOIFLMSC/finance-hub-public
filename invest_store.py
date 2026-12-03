@@ -32,4 +32,3 @@ class InvestStore:
             db.execute(statement, ("latest", version, payload))
             if complete:
                 db.execute(statement, ("complete", version, payload))
-            return version

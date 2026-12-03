@@ -493,7 +493,7 @@ def main():
 
         def client_factory():
             token = load_token(token_path)
-            return make_invest_client(token) if token else None
+            return InvestClient(token, ca_file=args.invest_ca_file, paused=updates.broker_paused) if token else None
 
         server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
         ledger, market = InvestLedger(args.database), InvestMarket(args.database)
@@ -504,7 +504,7 @@ def main():
         def reconcile_snapshot():
             outcome = server.invest.refresh_snapshot()
             overview = server.invest.store.read().get("latest", {})
-            if outcome == "rate_limit":
+            if outcome in {"rate_limit", "broker_pause_active"}:
                 raise InvestError(outcome)
             if outcome not in {"updated", "unchanged", "empty"}:
                 problem = overview.get("error") or next((entry["reason"] for entry in overview.get("accounts", [])
