@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
@@ -112,3 +113,24 @@ class InvestmentMarketTests(unittest.TestCase):
         self.assertEqual(july_result["events"][0]["amount"]["value"], "15")
         self.assertEqual(july_result["events"][0]["status"], "canceled")
         self.assertLess(self.client._post.call_args.args[1]["from"], july[0])
+
+    def test_refreshed_event_replaces_legacy_payment_dated_cache(self):
+        database = self.market.database.with_name("legacy.sqlite3")
+        with sqlite3.connect(database) as db:
+            db.execute("""CREATE TABLE invest_issuer_event (uid TEXT, occurred TEXT, payload TEXT,
+                PRIMARY KEY(uid,occurred,payload))""")
+            db.execute("INSERT INTO invest_issuer_event VALUES (?,?,?)", (
+                "asset","2026-07-10T00:00:00.000000+00:00",
+                '{"time":"2026-07-10T00:00:00+00:00","kind":"dividend","amount":{"value":"12","currency":"RUB"}}',
+            ))
+        db.close()
+        market = InvestMarket(database)
+        self.client.get_instrument = Mock(return_value={"id":"asset","kind":"share"})
+        self.client.get_daily_candles = Mock(return_value=[])
+        self.client._post = Mock(return_value={"dividends":[
+            {"recordDate":"2026-06-30T00:00:00Z","paymentDate":"2026-07-10T00:00:00Z","dividendType":"Cancelled"},
+            {"paymentDate":"2026-07-10T00:00:00Z","dividendNet":{"units":"12","currency":"rub"}},
+        ]})
+        market.refresh(self.client, "asset", START, END)
+        events = market.get_market_data("asset","2026-07-01T00:00:00Z","2026-07-31T23:59:59Z")["events"]
+        self.assertEqual([event["status"] for event in events], ["canceled"])

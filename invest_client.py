@@ -387,11 +387,11 @@ class InvestClient:
         events = []
         for row in rows(result, field):
             occurred = row.get(day)
-            if occurred:
-                reference = row.get("recordDate") if kind == "dividend" else occurred
+            reference = row.get("recordDate") if kind == "dividend" else occurred
+            if occurred and reference:
                 status = "canceled" if str(row.get("dividendType")).strip().lower() in {"cancelled","canceled"} else "announced"
                 events.append({"time": utc_text(occurred), "amount": optional(row, payment, money),
-                               "sourceTime": utc_text(reference) if reference else None,
+                               "sourceTime": utc_text(reference),
                                "kind": kind, "status": status, "source": "t-invest-rest"})
         return events
 

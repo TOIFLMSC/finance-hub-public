@@ -48,6 +48,7 @@ class InvestMarket:
             """)
             if "source_time" not in {row[1] for row in db.execute("PRAGMA table_info(invest_issuer_event)")}:
                 db.execute("ALTER TABLE invest_issuer_event ADD COLUMN source_time TEXT")
+            db.execute("UPDATE invest_issuer_event SET source_time=occurred WHERE source_time IS NULL")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=10)
@@ -78,8 +79,11 @@ class InvestMarket:
                            ((uid, at, to_payload(item)) for at, item in candles.items()))
             db.execute("DELETE FROM invest_issuer_event WHERE uid=? AND source_time BETWEEN ? AND ?",
                        (uid, events_start, end))
+            db.executemany("""DELETE FROM invest_issuer_event WHERE uid=? AND occurred=?
+                AND json_extract(payload,'$.kind')=? AND json_extract(payload,'$.sourceTime') IS NULL""",
+                           ((uid, item["time"], item["kind"]) for item in events))
             db.executemany("""INSERT OR IGNORE INTO invest_issuer_event (uid,occurred,source_time,payload)
-                VALUES (?,?,?,?)""", ((uid, item["time"], item.get("sourceTime"), to_payload(item)) for item in events))
+                VALUES (?,?,?,?)""", ((uid, item["time"], item["sourceTime"], to_payload(item)) for item in events))
         return self.get_market_data(uid, start, end)
 
     def get_market_data(self, uid, start, end):
