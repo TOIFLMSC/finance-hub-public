@@ -31,6 +31,17 @@ from spending import (
     summarize_spending,
     update_operation_details,
 )
+from subscription_forecast import (
+    ReviewConflict,
+    forecast_subscriptions,
+    initialize_subscription_review,
+    linked_candidates,
+    mark_manual_decision,
+    save_subscription_review,
+    subscription_review,
+    sync_evidence_versions,
+    validate_date,
+)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "private-data"
@@ -52,6 +63,7 @@ STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
           "/invest-analytics.js": ("web/invest-analytics.js", "text/javascript; charset=utf-8"),
           "/spending.js": ("web/spending.js", "text/javascript; charset=utf-8"),
+          "/subscription-review.js": ("web/subscription-review.js", "text/javascript; charset=utf-8"),
           "/styles.css": ("web/styles.css", "text/css; charset=utf-8")}
 
 
@@ -73,6 +85,7 @@ def connect(path):
             CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, status TEXT NOT NULL);
         """)
         initialize_spending(db)
+        initialize_subscription_review(db)
         yield db
     finally:
         db.close()
@@ -168,6 +181,7 @@ def import_snapshot(db, bank_path, series_path, *, require_empty=False):
                        (key, last[3], row["Основание проверки"], row["Периодичность"], row["Критерий выбора"]))
             db.executemany("INSERT INTO link VALUES (?,?)", [(key, i) for i in refs])
         db.execute("INSERT INTO batch VALUES (?)", (signature,))
+        sync_evidence_versions(db)
 
 
 def snapshot(db):
@@ -189,8 +203,8 @@ def set_decision(db, key, status):
         db.execute("BEGIN IMMEDIATE")
         if not db.execute("SELECT 1 FROM series WHERE id=?", (key,)).fetchone():
             raise ValueError("Серия отсутствует")
-        db.execute("INSERT INTO decision VALUES (?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status",
-                   (key, status))
+        mark_manual_decision(db, key, status)
+        sync_evidence_versions(db)
 
 
 def invest_dates(parameters):
@@ -259,6 +273,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.invest_update_events()
         if self.path.startswith("/api/invest/"):
             return self.read_investment()
+        if urlsplit(self.path).path in {"/api/spend/subscriptions", "/api/spend/subscription"}:
+            return self.read_subscriptions()
         if self.path.startswith("/api/spend/"):
             return self.read_spending()
         if self.path == "/api/health":
@@ -272,6 +288,28 @@ class Handler(BaseHTTPRequestHandler):
             with connect(self.server.database) as db:
                 return self.reply(200, snapshot(db))
         return self.reply(404, {})
+
+    def read_subscriptions(self):
+        target = urlsplit(self.path)
+        try:
+            fields = invest_query(target.query)
+            with connect(self.server.database) as db:
+                db.execute("BEGIN")
+                if target.path.endswith("/subscriptions") and not fields.keys() - {"start", "months"}:
+                    start = validate_date(fields["start"]) if fields.get("start") else datetime.now(MOSCOW).date().isoformat()
+                    result = forecast_subscriptions(db, date.fromisoformat(start), int(fields.get("months") or 12))
+                elif target.path.endswith("/subscription") and fields.get("id") and not fields.keys() - {"id", "q"}:
+                    result = subscription_review(db, fields["id"])
+                    result["linkCandidates"] = linked_candidates(db, fields["id"], fields.get("q", ""))
+                else:
+                    raise ValueError("Проверьте параметры подписок")
+            return self.reply(200, result)
+        except (ValueError, OverflowError) as error:
+            return self.reply(400, {"error":str(error)})
+        except LookupError:
+            return self.reply(404, {"error":"Серия не найдена"})
+        except sqlite3.Error:
+            return self.reply(503, {"error":"Подписки временно недоступны"})
 
     def read_spending(self):
         request = urlsplit(self.path)
@@ -411,6 +449,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {})
         if self.path == "/api/spend/operation":
             return self.write_spending()
+        if self.path == "/api/spend/subscription":
+            return self.write_subscription()
         if self.path == "/api/sync":
             return self.reply(200, self.server.sync.request_now())
         if self.path == "/api/invest/refresh":
@@ -438,6 +478,21 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             return self.reply(503, {"error": "Не удалось сохранить решение. Повторите попытку."})
         self.reply(200, {"saved": True})
+
+    def write_subscription(self):
+        try:
+            request = self.read_json(4096)
+            with connect(self.server.database) as db:
+                result = save_subscription_review(db, request)
+            return self.reply(201 if request["action"] == "create" else 200, result)
+        except ReviewConflict as error:
+            return self.reply(409, {"error":str(error)})
+        except (ValueError, OverflowError) as error:
+            return self.reply(400, {"error":str(error)})
+        except LookupError:
+            return self.reply(404, {"error":"Серия не найдена"})
+        except sqlite3.Error:
+            return self.reply(503, {"error":"Изменения подписки не сохранены"})
 
     def write_spending(self):
         try:
@@ -561,8 +616,8 @@ def main():
                     return
         raise
     with server:
-        with connect(args.database):
-            pass
+        with connect(args.database) as db, db:
+            sync_evidence_versions(db)
         server.database = args.database
         server.sync = SyncService(args.database, downloads=args.downloads)
 

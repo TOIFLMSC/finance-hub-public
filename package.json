@@ -5,7 +5,7 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "lint": "eslint web chrome-sync eslint.config.js --max-warnings 0",
-    "test": "node --test chrome-sync/test.mjs web/test.mjs web/investments.test.mjs web/spending.test.mjs docs/finance-hub-design/design.test.mjs"
+    "test": "node --test chrome-sync/test.mjs web/test.mjs web/investments.test.mjs web/spending.test.mjs web/subscription-review.test.mjs docs/finance-hub-design/design.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

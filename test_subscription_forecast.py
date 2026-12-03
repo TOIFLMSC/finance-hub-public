@@ -1,0 +1,92 @@
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+from finance_hub import connect, set_decision
+from subscription_forecast import (
+    ReviewConflict,
+    forecast_subscriptions,
+    save_subscription_review,
+    subscription_review,
+)
+from subscriptions import refresh_subscriptions
+
+
+class SubscriptionReviewTests(unittest.TestCase):
+    def setUp(self):
+        setup = tempfile.TemporaryDirectory()
+        self.addCleanup(setup.cleanup)
+        self.database = Path(setup.name) / "subscriptions.sqlite3"
+        self.db = self.enterContext(connect(self.database))
+
+    def record(self, value, day, label="Local subscription"):
+        with self.db:
+            return self.db.execute("INSERT INTO operation(occurred,account,merchant,category,currency,cents,status,in_analytics) "
+                "VALUES (?,'demo',?,'Цифровые товары','RUB',?,'Ок',1)", (day + "T10:00:00", label, -value)).lastrowid
+
+    def create(self, **values):
+        return save_subscription_review(self.db, {"action":"create", "label":"Local subscription", "kind":"subscription",
+            "amount":360000, "currency":"RUB", "cadence":"год", "nextDate":"2027-01-10", **values})
+
+    def test_annual_payment_has_one_charge_and_monthly_equivalent(self):
+        result = self.create()
+        forecast = forecast_subscriptions(self.db, date(2027, 1, 1))
+        self.assertEqual([(row["id"],row["date"],row["cents"]) for row in forecast["calendar"]],
+                         [(result["id"],"2027-01-10",360000)])
+        self.assertEqual(forecast["totals"]["RUB"]["monthly"], 30000)
+
+    def test_post_cancel_charge_reopens_review_without_restoring_forecast(self):
+        first = self.record(30000, "2026-08-07")
+        for day in ("2026-09-07", "2026-10-07"):
+            self.record(30000, day)
+        with self.db:
+            refresh_subscriptions(self.db)
+        key = self.db.execute("SELECT seq FROM link WHERE op=?", (first,)).fetchone()[0]
+        set_decision(self.db, key, "confirmed")
+        item = subscription_review(self.db, key)
+        save_subscription_review(self.db, {"action":"cancel", "id":key, "version":item["version"], "date":"2026-10-31"})
+        self.record(30000, "2026-11-07")
+        with self.db:
+            refresh_subscriptions(self.db)
+        updated = subscription_review(self.db, key)
+        self.assertEqual(updated["warning"], "charge_after_cancel")
+        self.assertEqual(updated["cancelDate"], "2026-10-31")
+        self.assertEqual(forecast_subscriptions(self.db, date(2026, 12, 1))["calendar"], [])
+
+    def test_legacy_review_survives_migration_and_repeated_csv(self):
+        first = self.record(30000, "2026-08-07")
+        with self.db:
+            self.db.execute("INSERT INTO series VALUES ('legacy','Демо','На проверку','месяц','Старое решение')")
+            self.db.execute("INSERT INTO link VALUES ('legacy',?)", (first,))
+            self.db.execute("INSERT INTO decision VALUES ('legacy','review')")
+        before = subscription_review(self.db, "legacy")
+        with self.db:
+            refresh_subscriptions(self.db)
+            refresh_subscriptions(self.db)
+        self.assertEqual(subscription_review(self.db,"legacy")["status"], "review")
+        self.assertEqual(subscription_review(self.db,"legacy")["version"], before["version"])
+        self.assertEqual(self.db.execute("SELECT op FROM link WHERE seq='legacy'").fetchone()[0], first)
+
+    def test_stale_editor_cannot_override_legacy_manual_decision(self):
+        item = self.create()
+        set_decision(self.db, item["id"], "rejected")
+        with self.assertRaises(ReviewConflict):
+            save_subscription_review(self.db, {"action":"update", "id":item["id"], "version":item["version"], "category":"Прочее"})
+
+    def test_manual_unlink_is_preserved_when_detector_sees_payment_again(self):
+        payment = self.record(30000, "2026-12-01")
+        item = self.create()
+        action = {"action":"link", "id":item["id"], "version":item["version"], "operation":payment}
+        item = save_subscription_review(self.db, action)
+        self.assertEqual([row["id"] for row in item["payments"]], [payment])
+        save_subscription_review(self.db, action | {"action":"unlink", "version":item["version"]})
+        with self.db:
+            refresh_subscriptions(self.db)
+        self.assertEqual(subscription_review(self.db,item["id"])["payments"], [])
+        self.assertIsNone(self.db.execute("SELECT seq FROM link WHERE op=?", (payment,)).fetchone())
+
+    def test_monthly_schedule_recovers_anchor_after_short_month(self):
+        self.create(nextDate="2027-01-31", cadence="месяц")
+        results = forecast_subscriptions(self.db, date(2027,1,1), months=3)
+        self.assertEqual([row["date"] for row in results["calendar"]], ["2027-01-31","2027-02-28","2027-03-31"])
