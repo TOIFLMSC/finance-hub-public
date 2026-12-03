@@ -10,7 +10,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
 from spending import coverage_for, is_charge, is_estimate
-from subscription_ai import candidate_inputs, candidate_jobs, decorate_candidate, enqueue_pending, payment_details_enabled
+from subscription_ai import (
+    candidate_inputs,
+    candidate_jobs,
+    decorate_candidate,
+    enqueue_pending,
+    payment_details_enabled,
+)
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
