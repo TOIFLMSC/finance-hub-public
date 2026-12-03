@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
-from spending import coverage_for
+from spending import EXPENSE_KINDS, coverage_for
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
@@ -34,30 +34,29 @@ def initialize_subscription_review(db):
 
 
 def linked_payments(db, key=None):
-    query = """SELECT link.seq,operation.id,operation.occurred,operation.account,operation.merchant,operation.category,
-                      operation.cents,operation.currency,operation.status
-               FROM link JOIN operation ON operation.id=link.op"""
+    query = """SELECT link.seq,o.id,o.occurred,o.account,o.merchant,o.category,o.cents,o.currency,o.status,e.posted,e.kind
+               FROM link JOIN operation o ON o.id=link.op LEFT JOIN spending_bank_evidence e ON e.operation=o.id"""
     params = (key,) if key is not None else ()
     if params:
         query += " WHERE link.seq=?"
-    query += " ORDER BY operation.occurred,operation.id"
+    query += " ORDER BY o.occurred,o.id"
     payments = defaultdict(list)
-    for series, identifier, when, account, merchant, category, value, currency, status in db.execute(query, params):
+    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind in db.execute(query, params):
         payments[series].append({"id":identifier, "date":when[:10], "account":account, "label":merchant, "category":category,
-                                 "cents":value, "currency":currency, "status":status})
+                                 "cents":value, "currency":currency, "status":status, "posted":posted, "bankKind":kind})
     return payments
 
 
-def evidence_fingerprint(payments):
-    fields = ("id", "date", "cents", "currency", "status", "label")
+def evidence_fingerprint(payments, descriptor=()):
+    fields = ("id", "date", "posted", "bankKind", "cents", "currency", "status", "label", "account", "category")
     values = [[row[field] for field in fields] for row in payments]
-    return hashlib.sha256(json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([list(descriptor), values], separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
 def sync_evidence_versions(db):
     payments = linked_payments(db)
-    for key, in db.execute("SELECT id FROM series"):
-        fingerprint = evidence_fingerprint(payments[key])
+    for key, *descriptor in db.execute("SELECT id,label,cadence,confidence,reason FROM series"):
+        fingerprint = evidence_fingerprint(payments[key], descriptor)
         db.execute("""INSERT INTO subscription_review (series,fingerprint) VALUES (?,?)
             ON CONFLICT(series) DO UPDATE SET fingerprint=excluded.fingerprint,version=subscription_review.version+1
             WHERE subscription_review.fingerprint<>excluded.fingerprint AND subscription_review.fingerprint<>''""", (key, fingerprint))
@@ -189,7 +188,8 @@ def save_subscription_review(db, data):
             db.execute("INSERT OR IGNORE INTO subscription_review(series) VALUES (?)", (key,))
         db.execute("INSERT INTO decision VALUES (?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status", (key, status))
         changes = ",".join(f"{field}=?" for field in fields)
-        fingerprint = evidence_fingerprint(linked_payments(db, key)[key])
+        descriptor = db.execute("SELECT label,cadence,confidence,reason FROM series WHERE id=?", (key,)).fetchone()
+        fingerprint = evidence_fingerprint(linked_payments(db, key)[key], descriptor)
         db.execute(f"""UPDATE subscription_review SET protected=1,version=version+1,fingerprint=?,edited_at=?
             {',' + changes if changes else ''} WHERE series=?""", (fingerprint, timestamp(), *fields.values(), key))
         response = subscription_review(db, key)
@@ -260,13 +260,33 @@ def month_equivalent(amount, cadence):
     return int((Decimal(amount) * payments[cadence] / 12).to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def first_forecast_day(anchor, cadence, first, last, *, stated):
+    earliest = max(first, last + timedelta(days=1)) if last is not None else first
+    if stated and last is not None:
+        near_due = {"день":0, "неделя":1, "месяц":4, "квартал":7, "год":14}[cadence]
+        through = last + timedelta(days=near_due + 1)
+        covered = next(scheduled_dates(anchor, cadence, last, through, include_anchor=True), None)
+        if covered is not None:
+            earliest = max(earliest, covered + timedelta(days=1))
+    return earliest
+
+
+def observed_anchor(dates, cadence):
+    latest = max(dates, default=None)
+    step = {"месяц":1, "квартал":3, "год":12}.get(cadence)
+    if latest is None or step is None or latest.day < 28:
+        return latest
+    previous = [point for point in dates if point.day > latest.day and shift_months(point, step) == latest]
+    return max(previous, default=latest)
+
+
 def forecast_subscriptions(db, start_date, months=12):
     if not isinstance(start_date, date) or not 1900 <= start_date.year <= 2199 or type(months) is not int or not 1 <= months <= 24:
         raise ValueError("Выберите корректный период прогноза")
     finish = shift_months(start_date, months)
     first = start_date.replace(day=1).isoformat()
     fact_to = start_date.isoformat()
-    totals = defaultdict(lambda: {"actual":0, "forecast":0, "monthly":0, "savings":0})
+    totals = defaultdict(lambda: {"actual":None, "observed":0, "forecast":0, "monthly":0, "savings":0})
     payments = linked_payments(db)
     calendar, items = [], []
     for row in _series_rows(db):
@@ -276,28 +296,42 @@ def forecast_subscriptions(db, start_date, months=12):
         if item["kind"] != "subscription" or item["status"] not in {"confirmed", "review"}:
             continue
         for payment in posted:
-            if first <= payment["date"] <= fact_to:
-                totals[payment["currency"]]["actual"] -= payment["cents"]
+            if payment["posted"] and payment["bankKind"] in EXPENSE_KINDS:
+                if first <= payment["posted"] <= fact_to:
+                    bucket = totals[payment["currency"]]
+                    bucket["actual"] = (bucket["actual"] or 0) - payment["cents"]
+            elif first <= payment["date"] <= fact_to:
+                totals[payment["currency"]]["observed"] -= payment["cents"]
         amount, currency, cadence = (item[name] for name in ("amount", "currency", "cadence"))
         if amount is None or not currency or cadence not in CADENCES:
             continue
-        last = date.fromisoformat(posted[-1]["date"]) if posted else None
+        observed = [date.fromisoformat(payment["date"]) for payment in posted]
+        last = max((date.fromisoformat(payment["posted"] or payment["date"]) for payment in posted), default=None)
         stated = item["nextDate"]
-        anchor = date.fromisoformat(stated) if stated else last
+        anchor = date.fromisoformat(stated) if stated else observed_anchor(observed, cadence)
         if anchor is None:
             continue
-        earliest = max(start_date, last + timedelta(days=1)) if last and (not item["nextDate"] or last >= anchor) else start_date
+        earliest = first_forecast_day(anchor, cadence, start_date, last, stated=bool(stated))
         expected = [point for point in scheduled_dates(anchor, cadence, earliest, finish, include_anchor=bool(stated))
                     if not item["cancelDate"] or point.isoformat() <= item["cancelDate"]]
+        cancellation = item["cancelDate"]
+        active = not cancellation or next(scheduled_dates(anchor, cadence, earliest, date.fromisoformat(cancellation) + timedelta(days=1),
+                                                           include_anchor=bool(stated)), None) is not None
+        if active:
+            totals[currency]["monthly"] += month_equivalent(amount, cadence)
         if not expected:
             continue
         total = amount * len(expected)
         totals[currency]["forecast"] += total
-        totals[currency]["monthly"] += month_equivalent(amount, cadence)
         if item["status"] == "review":
             totals[currency]["savings"] += total
         calendar.extend({"id":item["id"], "label":item["label"], "date":point.isoformat(), "cents":amount,
                          "currency":currency, "review":item["status"] == "review"} for point in expected)
+    coverage = coverage_for(db, first, fact_to, [])
+    if coverage["state"] == "complete":
+        for total in totals.values():
+            if total["actual"] is None and not total["observed"]:
+                total["actual"] = 0
     return {"items":items, "calendar":sorted(calendar, key=lambda item: (item["date"], item["id"])), "totals":dict(totals),
             "start":start_date.isoformat(), "end":(finish - timedelta(days=1)).isoformat(), "factFrom":first,"factTo":fact_to,
-            "coverage":coverage_for(db, first, fact_to, [])}
+            "coverage":coverage}

@@ -4,6 +4,8 @@ from datetime import date
 from pathlib import Path
 
 from finance_hub import connect, set_decision
+from ledger_sync import import_csv
+from spending import BankEvidence, save_bank_evidence
 from subscription_forecast import (
     ReviewConflict,
     forecast_subscriptions,
@@ -11,6 +13,7 @@ from subscription_forecast import (
     subscription_review,
 )
 from subscriptions import refresh_subscriptions
+from test_spending import bank_csv, bank_row
 
 
 class SubscriptionReviewTests(unittest.TestCase):
@@ -90,3 +93,46 @@ class SubscriptionReviewTests(unittest.TestCase):
         self.create(nextDate="2027-01-31", cadence="месяц")
         results = forecast_subscriptions(self.db, date(2027,1,1), months=3)
         self.assertEqual([row["date"] for row in results["calendar"]], ["2027-01-31","2027-02-28","2027-03-31"])
+
+    def test_detected_history_recovers_anchor_after_short_month(self):
+        for day in ("2026-12-31", "2027-01-31", "2027-02-28"):
+            payment = self.record(30000, day)
+        with self.db:
+            refresh_subscriptions(self.db)
+        key = self.db.execute("SELECT seq FROM link WHERE op=?", (payment,)).fetchone()[0]
+        set_decision(self.db, key, "confirmed")
+        result = forecast_subscriptions(self.db, date(2027,3,1), months=1)
+        self.assertEqual([row["date"] for row in result["calendar"]], ["2027-03-31"])
+
+    def test_annual_equivalent_remains_when_short_forecast_does_not_include_due_date(self):
+        self.create(nextDate="2027-06-10")
+        result = forecast_subscriptions(self.db, date(2027,1,1), months=1)
+        self.assertIsNone(result["totals"]["RUB"]["actual"])
+        self.assertEqual(result["totals"]["RUB"]["monthly"], 30000)
+        self.assertEqual(result["calendar"], [])
+
+    def test_fact_uses_posted_date_and_the_same_payment_replaces_nearby_expectation(self):
+        item = self.create()
+        op = self.record(360000, "2027-01-08")
+        with self.db:
+            save_bank_evidence(self.db, op, BankEvidence("2027-01-09", "purchase", "Демо", None))
+        save_subscription_review(self.db, {"action":"link", "id":item["id"], "version":item["version"], "operation":op})
+        before = forecast_subscriptions(self.db, date(2027,1,8), months=1)
+        self.assertIsNone(before["totals"]["RUB"]["actual"])
+        after = forecast_subscriptions(self.db, date(2027,1,9), months=1)
+        self.assertEqual(after["totals"]["RUB"]["actual"], 360000)
+        self.assertEqual(after["calendar"], [])
+
+    def test_bank_category_correction_makes_open_editor_stale(self):
+        item = self.create()
+        row = list(bank_row("02.12.2026", "Local subscription", "-399"))
+        window = ("2026-12-01", "2026-12-03")
+        import_csv(self.db, bank_csv(row), *window)
+        item = save_subscription_review(self.db, {"action":"link", "id":item["id"], "version":item["version"], "operation":1})
+        row[3] = "Категория исправлена"
+        import_csv(self.db, bank_csv(row), *window)
+        with self.db:
+            refresh_subscriptions(self.db)
+        self.assertGreater(subscription_review(self.db,item["id"])["version"], item["version"])
+        with self.assertRaises(ReviewConflict):
+            save_subscription_review(self.db, {"action":"update", "id":item["id"], "version":item["version"], "category":"Устарело"})

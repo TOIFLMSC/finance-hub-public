@@ -65,7 +65,7 @@ function subscriptions() {
     `<div class="list space">${rows.map(s=>{
       const latest=s.paid[0];
       return `<button class="series" data-series="${s.id}"><span><strong>${escapeHtml(s.label)}</strong>
-      <small>${escapeHtml((latest || s.history[0]).account)} · ${s.paid.length} списаний · ${escapeHtml(s.cadence)}</small></span>
+      <small>${escapeHtml((latest || s.history[0])?.account || "Вручную")} · ${s.paid.length} списаний · ${escapeHtml(s.cadence)}</small></span>
       <span class="end">${latest ? `<b>${amountHtml(-latest.cents,latest.currency)}</b><small>последнее ${day(latest.occurred)}</small>`
         : "<small>Нет успешных списаний</small>"}</span></button>`;
     }).join("")||'<p class="empty">Серий с таким статусом и основанием пока нет.</p>'}</div></article>`;
@@ -542,7 +542,8 @@ function showSeries(id) {
   openedSeries=s;
   const choices=Object.entries({confirmed:"Подтвердить подписку",review:"К пересмотру",rejected:"Исключить",candidate:"Вернуть на проверку"}).filter(([key])=>key!==s.status && (key!=="review"||s.status==="confirmed"));
   byId("details").innerHTML=`<span class="badge">${escapeHtml(s.confidence)}</span><h2 id="dialog-title">${escapeHtml(s.label)}</h2>
-    <p>${escapeHtml(s.reason)}</p><p class="note space">Статус: ${statusNames[s.status]} · Списано по серии: ${amountHtml(Math.abs(sum(s.paid)),s.history[0].currency)}</p>
+    <p>${escapeHtml(s.reason)}</p><p class="note space">Статус: ${statusNames[s.status]} · Списано по серии: ${s.history.length
+      ? amountHtml(Math.abs(sum(s.paid)),s.history[0].currency) : "—"}</p>
     <div class="actions">${choices.map(([key,label])=>`<button class="${key==="confirmed"?"decision":"light"}" data-status="${key}">${label}</button>`).join("")}</div>
     <p id="save-error" role="alert"></p><h3 class="space">Исходные списания</h3>${operationTable(s.history)}`;
   dialog.showModal();
@@ -621,8 +622,12 @@ document.addEventListener("keydown", event => {
 document.addEventListener("submit", event => {
   if (event.target.id === "review-edit") {
     event.preventDefault();
+    const submit = event.target.querySelector('[type="submit"]');
+    if (submit.disabled) return;
     try {
-      writeSubscription(reviewUI.formPayload(new FormData(event.target), openedReview));
+      const payload = reviewUI.formPayload(new FormData(event.target), openedReview);
+      submit.disabled = true;
+      writeSubscription(payload).finally(() => { submit.disabled = false; });
     } catch (error) {
       byId("review-edit-status").textContent = error.message;
     }
@@ -716,7 +721,8 @@ async function start() {
       const history=s.operations.map(id=>lookup.get(id)).sort((a,b)=>b.occurred.localeCompare(a.occurred)||b.id-a.id);
       return {...s,history,paid:history.filter(op=>op.status==="Ок" && op.cents<0)};
     });
-    series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")||b.history.length-a.history.length||b.history[0].occurred.localeCompare(a.history[0].occurred));
+    series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")
+      ||b.history.length-a.history.length||(b.history[0]?.occurred || "").localeCompare(a.history[0]?.occurred || ""));
     if (investments.readRoute(location.hash).section !== "invest") render();
     updateSpending();
     updateSubscriptionReview();

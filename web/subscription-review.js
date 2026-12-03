@@ -24,11 +24,14 @@ globalThis.financeSubscriptionReview = (() => {
   function summary(model) {
     const entries = Object.entries(model.totals);
     const display = key => entries.map(([currency, values]) => amount(values[key], currency)).join(" · ") || "—";
+    const estimated = entries.filter(([,values]) => values.observed > 0)
+      .map(([currency,values]) => amount(values.observed,currency));
     return `<article class="panel subscription-summary"><div><span>Факт · ${day(model.factFrom)} – ${day(model.factTo)}</span>
       <strong>${display("actual")}</strong></div><div><span>Месячный эквивалент</span><strong>${display("monthly")}</strong></div>
       <div><span>Прогноз · до ${day(model.end)}</span><strong>${display("forecast")}</strong></div>
       <div><span>Возможная экономия за период</span><strong>${display("savings")}</strong></div></article>
-      ${model.coverage.state !== "complete" ? '<p class="note space">Охват фактических списаний за период неполный или ещё не подтверждён.</p>' : ""}`;
+      ${model.coverage.state !== "complete" ? '<p class="note space">Охват фактических списаний за период неполный или ещё не подтверждён.</p>' : ""}
+      ${estimated.length ? `<p class="note space">Списания по дате операции без подтверждённой проводки · ${estimated.join(" · ")}</p>` : ""}`;
   }
 
   function calendarView(model, filter) {
@@ -57,7 +60,8 @@ globalThis.financeSubscriptionReview = (() => {
   }
 
   function candidates(items, selected = "") {
-    return options([["","Выберите списание"], ...items.map(item => [String(item.id), `${day(item.date)} · ${item.label} · ${amount(-item.cents,item.currency)}`])], selected);
+    return options([["","Выберите списание"], ...items.map(item => [String(item.id),
+      [day(item.date), item.label, amount(-item.cents,item.currency), item.account].filter(Boolean).join(" · ")])], selected);
   }
 
   function editor(item = null) {
@@ -77,7 +81,8 @@ globalThis.financeSubscriptionReview = (() => {
         ${item.cancelDate ? `<span class="note">Отменена с ${day(item.cancelDate)}</span><button type="button" class="light" data-review-action="restore">Снять отметку</button>`
         : '<label>Отмена с даты<input type="date" id="review-cancel-date"></label><button type="button" class="light" data-review-action="cancel">Сохранить дату отмены</button>'}</div>
         <h3 class="space">Связанные платежи</h3>${item.payments.length ? `<ul class="analytics-list">${item.payments.map(payment =>
-          `<li><span>${day(payment.date)} · ${escape(payment.label)} · ${escape(payment.status)}</span><b>${amount(payment.cents,payment.currency)}</b>
+          `<li><span>${day(payment.date)} · ${escape(payment.label)} · ${escape(payment.account)} · ${escape(payment.status)}
+          ${payment.posted && payment.posted !== payment.date ? `<small class="stack">Проведён ${day(payment.posted)}</small>` : ""}</span><b>${amount(payment.cents,payment.currency)}</b>
           <button class="light" type="button" data-review-action="unlink" data-review-payment="${payment.id}">Отвязать</button></li>`).join("")}</ul>` : '<p class="note">Связанных платежей пока нет.</p>'}
         <div class="actions"><label>Поиск платежа<input type="search" id="review-link-query" maxlength="120"></label>
           <button class="light" type="button" data-review-action="search">Найти</button>
