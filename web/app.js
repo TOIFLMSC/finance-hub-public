@@ -147,8 +147,8 @@ async function updateInvestments() {
     if (portfolio?.version !== undefined && portfolio.version !== overview.version) return;
     const known = overview.accounts?.some(account => account.id === route.account);
     const waiting = ["loading", "disconnected"].includes(overview.state);
-    const missing = Boolean(route.account && !portfolio && !portfolioError && !known && !waiting);
-    if (route.account && !waiting && known && !portfolio) portfolioError = true;
+    if (route.account && !waiting && (known || overview.error) && !portfolio) portfolioError = true;
+    const missing = Boolean(route.account && !portfolio && !portfolioError && !waiting);
     const updated = {overview, routeKey, portfolio, missing, portfolioError};
     const changed = JSON.stringify(updated) !== JSON.stringify(investState);
     investState = updated;

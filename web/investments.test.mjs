@@ -166,6 +166,14 @@ test("cold start waits for publication before showing an account as missing", as
   assert.match(view.innerHTML, /Портфель не найден/);
 });
 
+test("an account-list failure does not confirm that the linked portfolio is absent", async () => {
+  const responses = {"/api/invest/overview":{data:{state:"error", error:"timeout", version:1, accounts:[]}},
+    "/api/invest/portfolio?account=second":{status:404}};
+  const {view} = await openInvestmentApp("#invest/second", responses);
+  assert.match(view.innerHTML, /Данные портфеля недоступны/);
+  assert.doesNotMatch(view.innerHTML, /Портфель не найден/);
+});
+
 test("successful polling does not erase a failed manual refresh", async () => {
   const responses = {"/api/invest/overview":{data:{...overview, version:1}},
     "POST /api/invest/refresh":{status:503}};
