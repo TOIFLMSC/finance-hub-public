@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 from finance_hub import Handler
 from invest_client import InvestClient
-from invest_historical import InvestHistorical
+from invest_historical import InvestHistorical, benchmark
 from invest_history import InvestHistory
 from invest_ledger import InvestLedger
 from invest_market import InvestMarket
@@ -41,9 +41,9 @@ class HistoricalEndpointsTests(unittest.TestCase):
              "openedAt":START},
         ]})
 
-    def add_operations(self, account, end, rows):
+    def add_operations(self, account, end, rows, *, start=START):
         self.client._post = Mock(return_value={"items":[row | {"brokerAccountId":account} for row in rows]})
-        outcome = self.ledger.merge(account, self.client.fetch_operations(account, START, end))
+        outcome = self.ledger.merge(account, self.client.fetch_operations(account, start, end))
         self.assertEqual(outcome.state, "complete")
 
     def quote(self, day, close):
@@ -51,33 +51,92 @@ class HistoricalEndpointsTests(unittest.TestCase):
             db.execute("INSERT INTO invest_candle VALUES (?,?,?)", ("asset", day + "T09:00:00.000000Z",
                        json.dumps({"close":close, "currency":"RUB", "unit":"money"})))
 
-    def seed_transfer(self):
-        self.add_operations("archive", ARCHIVE_END, [
+    def seed_transfer(self, *, same_time=False):
+        existing = [
             operation("cash", kind="OPERATION_TYPE_INPUT", payment="102", timestamp="2026-06-01T10:00:00Z"),
             operation("buy", commission="-2", timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
             operation("fee", kind="OPERATION_TYPE_BROKER_FEE", payment="-2", parent="buy", timestamp="2026-06-01T10:01:01Z"),
             operation("transfer-out", kind="OPERATION_TYPE_OUTPUT_SECURITIES", payment="0",
                       parent="transfer-pair", timestamp=ARCHIVE_END) | {"quantityDone":"1"},
-        ])
-        self.add_operations("active", END, [
+        ]
+        receiving = [
             operation("transfer-in", kind="OPERATION_TYPE_INPUT_SECURITIES", payment="0",
-                      parent="transfer-pair", timestamp="2026-06-04T16:01:00Z") | {"quantityDone":"1"},
+                      parent="transfer-pair", timestamp=ARCHIVE_END if same_time else "2026-06-04T16:01:00Z") | {"quantityDone":"1"},
             operation("sell", kind="OPERATION_TYPE_SELL", payment="150", commission="-3",
                       timestamp="2026-06-05T10:00:00Z") | {"quantityDone":"1"},
             operation("coupon", kind="OPERATION_TYPE_COUPON", payment="5", timestamp="2026-06-05T10:01:00Z"),
-        ])
-        for day in ("2026-06-02", "2026-06-03", "2026-06-04"):
+        ]
+        if same_time:
+            self.add_operations("active", END, receiving)
+            self.add_operations("archive", ARCHIVE_END, existing)
+        else:
+            self.add_operations("archive", ARCHIVE_END, existing)
+            self.add_operations("active", END, receiving)
+        for day in ("2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"):
             self.quote(day, "110")
 
-    def test_transfer_keeps_cost_of_archived_lot_and_only_view_has_unknown_flow(self):
+    def test_transfer_keeps_cost_of_archived_lot_and_values_single_account_flow(self):
         self.seed_transfer()
         result = self.analytics.read(None, "2026-06-02", "2026-06-05")
         self.assertEqual([row["value"] for row in result["series"]["points"]], ["110", "110", "110", "152"])
         self.assertEqual(result["returns"]["profit"], "42")
         self.assertEqual(result["realized"], [{"account":"active", "instrument":"asset", "date":"2026-06-05", "value":"45"}])
         detail = self.analytics.read("active", "2026-06-02", "2026-06-05")
-        self.assertEqual(detail["returns"]["profitReason"], "unverified_flow")
+        self.assertEqual(detail["returns"]["profit"], "42")
+        self.assertEqual(detail["flows"], [{"date":"2026-06-04", "amount":"110"}])
         self.assertEqual(detail["payouts"]["regularTotals"], {"RUB":"5"})
+
+    def test_simultaneous_transfer_processes_sender_before_earlier_imported_recipient(self):
+        self.seed_transfer(same_time=True)
+        result = self.analytics.read(None, "2026-06-02", "2026-06-05")
+        self.assertEqual(result["returns"]["profit"], "42")
+        self.assertEqual([row["value"] for row in result["realized"]], ["45"])
+        self.assertEqual(result["incompleteBasis"], [])
+
+    def test_first_selected_day_includes_activity_since_previous_close(self):
+        self.add_operations("active", END, [
+            operation("cash", kind="OPERATION_TYPE_INPUT", payment="1200", timestamp="2026-06-02T09:00:00Z"),
+            operation("buy", payment="-900", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"10"},
+        ])
+        self.quote("2026-06-02", "100")
+        self.quote("2026-06-03", "100")
+        result = self.analytics.read("active", "2026-06-02", "2026-06-03")
+        self.assertEqual(result["returns"]["profit"], "100")
+        self.assertEqual(result["flows"], [{"date":"2026-06-02", "amount":"1200"}])
+
+    def test_fifo_includes_separate_linked_fee(self):
+        self.add_operations("active", END, [
+            operation("buy", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"1"},
+            operation("sell", kind="OPERATION_TYPE_SELL", payment="150", timestamp="2026-06-03T10:00:00Z") | {"quantityDone":"1"},
+            operation("fee", kind="OPERATION_TYPE_BROKER_FEE", payment="-2", parent="sell", timestamp="2026-06-03T10:01:00Z"),
+        ])
+        result = self.analytics.read("active", "2026-06-02", "2026-06-05")
+        self.assertEqual([row["value"] for row in result["realized"]], ["48"])
+
+    def test_partial_redemption_reduces_fifo_cost(self):
+        self.add_operations("active", END, [
+            operation("buy", payment="-1000", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"1"},
+            operation("repay", kind="OPERATION_TYPE_BOND_REPAYMENT", payment="250", timestamp="2026-06-03T10:00:00Z"),
+            operation("sell", kind="OPERATION_TYPE_SELL", payment="750", timestamp="2026-06-04T10:00:00Z") | {"quantityDone":"1"},
+        ])
+        result = self.analytics.read("active", "2026-06-02", "2026-06-05")
+        self.assertEqual([row["value"] for row in result["realized"]], ["0"])
+
+    def test_incomplete_history_blocks_confirmation_of_fifo(self):
+        self.add_operations("active", END, [
+            operation("buy", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"1"},
+            operation("sell", kind="OPERATION_TYPE_SELL", payment="150", timestamp="2026-06-03T10:00:00Z") | {"quantityDone":"1"},
+        ], start="2026-06-02T00:00:00Z")
+        result = self.analytics.read("active", "2026-06-02", "2026-06-05")
+        self.assertEqual(result["realized"], [])
+        self.assertEqual(result["incompleteBasis"], [("active", "asset")])
+
+    def test_benchmark_keeps_points_before_unconfirmed_flow(self):
+        days = ["2026-06-02", "2026-06-03", "2026-06-04", "2026-06-05"]
+        series = {"points":[{"date":day, "value":"100"} for day in days]}
+        indices = {day:{"value":"1000"} for day in days}
+        result = benchmark(series, [{"date":days[2], "amount":None}], indices)
+        self.assertEqual([row["value"] for row in result["points"]], ["100", "100", None, None])
 
     def test_http_reads_cached_analytics_and_limits_period(self):
         self.seed_transfer()

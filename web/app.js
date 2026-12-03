@@ -25,6 +25,7 @@ let investRequest = 0, investPendingRoute = null, investManual = false, investMa
 let journalFilters = journalUI?.defaultFilters(), journalError = "";
 let analyticsFilters = analyticsUI?.defaultFilters(), analyticsError = "", analyticsPane = "value";
 let analyticsStructure = "instrument";
+let payoutKind = "";
 let analyticsCache = null, analyticsNextRead = 0;
 let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
 let marketInstrument = null, marketPending = false;
@@ -121,11 +122,11 @@ function render() {
     const renderKey = route.analytic ? location.hash + "|" + analyticsUI.query(analyticsFilters) : null;
     const focused = document.activeElement;
     const restoreFocus = renderKey && renderKey === renderedAnalyticsKey && view.contains(focused)
-      && (["analytics-day","analytics-structure"].includes(focused.id) || focused.dataset.analyticsPane);
+      && (["analytics-day","analytics-structure","analytics-payout-kind"].includes(focused.id) || focused.dataset.analyticsPane);
     if (renderKey !== renderedAnalyticsKey) selectedAnalyticsDate = null;
     renderedAnalyticsKey = renderKey;
     investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError, analyticsFilters,
-      analyticsError, analyticsPane, analyticsStructure});
+      analyticsError, analyticsPane, analyticsStructure, payoutKind});
     if (route.analytic && saved.analytics) analyticsUI.draw(view, saved.analytics, selectedAnalyticsDate,
       day => { selectedAnalyticsDate = day; });
     if (restoreFocus) {
@@ -436,6 +437,10 @@ document.addEventListener("submit", event => {
 document.addEventListener("change", event => {
   if (event.target.id === "analytics-structure") {
     analyticsStructure = event.target.value;
+    render();
+  }
+  if (event.target.id === "analytics-payout-kind") {
+    payoutKind = event.target.value;
     render();
   }
 });

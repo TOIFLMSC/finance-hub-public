@@ -24,22 +24,28 @@ class InvestHistorical:
 
     def read(self, scope, first, last):
         data, observations, events = self._read(scope, first, last)
-        state = reconstruct(scope, (first, last), data, observations)
+        prior = previous_day(first)
+        state = reconstruct(scope, (prior, last), data, observations, extra_days=rights_days(events, last))
         series = build_valuation_series(scope, (first, last), observations | state)
-        flows = [row for row in state["flows"] if row["date"] > first]
+        opening = build_valuation_series(scope, (prior, prior), observations | state)["points"][0]
+        if opening["reason"] == "no_account_in_period" and first_account_day(data["accounts"], scope) == first:
+            opening = {"date": prior, "value": "0"}
+        return_series = series | {"points": [opening, *series["points"]]}
+        flows = [row for row in state["flows"] if row["date"] >= first]
         latest = series["points"][-1] if series["points"] else {}
         composition = position_breakdown(latest, observations["metadata"])
-        return {"series": series, "returns": calculate_returns(series, flows),
-                "composition": composition, "realized": state["realized"],
+        return {"series": series, "returns": calculate_returns(return_series, flows),
+                "composition": composition, "realized": [row for row in state["realized"] if row["date"] >= first],
                 "incompleteBasis": state["incompleteBasis"],
                 "instruments": observations["labels"],
                 "flows": flows,
                 "benchmark": benchmark(series, flows, observations["benchmark"]),
-                "payouts": payout_result(data, events, scope, first, last)}
+                "payouts": payout_result(data, events, scope, first, last, state["days"])}
 
     def payouts(self, scope, first, last):
-        data, _, events = self._read(scope, first, last)
-        return payout_result(data, events, scope, first, last)
+        data, observations, events = self._read(scope, first, last)
+        state = reconstruct(scope, (first, last), data, observations, extra_days=rights_days(events, last))
+        return payout_result(data, events, scope, first, last, state["days"])
 
     def _read(self, scope, first, last):
         validate_period(first, last)
@@ -94,7 +100,7 @@ class InvestHistorical:
         for subject, start, end in db.execute("""SELECT subject,start,end FROM invest_reference_coverage
             WHERE kind='fx' AND start <= ? ORDER BY subject,start""", (last,)):
             fx_coverage[subject].append((start, end))
-        fx = align_fx(fx_history, fx_coverage, first, last)
+        fx = align_fx(fx_history, fx_coverage, previous_day(first), last)
         labels = {asset: info.get("ticker") or info.get("name") or asset for asset, info in instruments.items()}
         return {"quotes": quotes, "bonds": bonds, "fx": fx, "calendar": calendar, "benchmark": index, "labels": labels,
                 "metadata": instruments, "moexAssets": moex_assets}, events
@@ -112,7 +118,7 @@ class InvestHistorical:
         failures = set()
         for asset in assets:
             try:
-                market = self.market.refresh(client, asset, since, until)
+                market = self.market.refresh(client, asset, since, until, redemptions=True)
                 instrument = market["instrument"]
                 currencies.update(candle["currency"] for candle in market["candles"] if candle.get("currency"))
                 if instrument and instrument["kind"] == "bond":
@@ -122,10 +128,10 @@ class InvestHistorical:
         fx_start = min((calendar_date(row["date"]) for row in rows), default=first)
         for currency in sorted(currencies - {"RUB"}):
             try:
-                self.references.refresh_fx(currency, min(first, fx_start), last)
+                self.references.refresh_fx(currency, min(previous_day(first), fx_start), last)
             except InvestError:
                 try:
-                    self.references.refresh_fx(currency, first, last)
+                    self.references.refresh_fx(currency, previous_day(first), last)
                 except InvestError as error:
                     failures.add(error.code)
         for update, start in ((self.references.refresh_calendar, quote_start), (self.references.refresh_index, first)):
@@ -148,6 +154,15 @@ def dates(first, last):
     return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
 
 
+def previous_day(day):
+    return (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+
+
+def first_account_day(accounts, scope):
+    selected = [entry.get("openedAt") for entry in accounts if scope in (entry["id"], None, "all")]
+    return min((calendar_date(opened) for opened in selected), default=None) if all(selected) else None
+
+
 def position_breakdown(latest, instruments):
     result = []
     for instrument, amount in latest.get("positions", {}).items():
@@ -159,7 +174,12 @@ def position_breakdown(latest, instruments):
     return result
 
 
-def payout_result(data, events, scope, first, last):
+def rights_days(events, last):
+    dates = {calendar_date(event["rightsTime"]) for event in events if event.get("rightsTime")}
+    return {day for day in dates if day <= last}
+
+
+def payout_result(data, events, scope, first, last, holdings):
     accounts = [account for account in data["accounts"] if scope in (None, "all", account["id"])]
     days = dates(first, last)
     windows = [(account, day) for account in accounts for day in days if active_on(account, day)]
@@ -169,7 +189,7 @@ def payout_result(data, events, scope, first, last):
     coverage = "partial" if confirmed else "unconfirmed"
     if windows and confirmed == len(windows) and not unknown_dates:
         coverage = "complete"
-    result = build_payout_calendar(scope, (first, last), data["operations"], events)
+    result = build_payout_calendar(scope, (first, last), data["operations"], events, holdings=holdings)
     return result | {"postedCoverage": coverage}
 
 
@@ -207,18 +227,20 @@ def benchmark(series, flows, index):
         return {"label": "MCFTR", "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
     shares = Decimal(common["value"]) / reference
     cashflows = defaultdict(Decimal)
-    gap = False
+    missing_flow_dates = set()
     for flow in flows:
         if flow["date"] > first:
             if flow["amount"] is None:
-                gap = True
+                missing_flow_dates.add(flow["date"])
             else:
                 cashflows[flow["date"]] += Decimal(flow["amount"])
-    result, unknown = [], gap
+    result, unknown = [], False
     for point in points:
         day = point["date"]
         if day < first:
             continue
+        if day in missing_flow_dates:
+            unknown = True
         close = Decimal(index[day]["value"]) if day in index else None
         if cashflows[day]:
             if close is None or close <= ZERO:

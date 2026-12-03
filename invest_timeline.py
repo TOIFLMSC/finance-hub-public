@@ -4,7 +4,13 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
-from invest_analytics import ZERO, FifoBook, IncompleteValuation, rates_at
+from invest_analytics import (
+    ZERO,
+    FifoBook,
+    IncompleteValuation,
+    rates_at,
+    value_position,
+)
 from invest_client import decimal_text, utc_text
 from invest_payouts import MOSCOW, calendar_date
 
@@ -18,6 +24,7 @@ SECURITY_OUT = {"OPERATION_TYPE_OUTPUT_SECURITIES"}
 SECURITY_UNKNOWN = {"OPERATION_TYPE_TRANS_IIS_BS", "OPERATION_TYPE_TRANS_BS_BS", "OPERATION_TYPE_CONVERSION"}
 FEES = {"OPERATION_TYPE_BROKER_FEE", "OPERATION_TYPE_SERVICE_FEE", "OPERATION_TYPE_MARGIN_FEE",
         "OPERATION_TYPE_SUCCESS_FEE", "OPERATION_TYPE_TRACK_MFEE", "OPERATION_TYPE_TRACK_PFEE"}
+REPAYMENTS = {"OPERATION_TYPE_BOND_REPAYMENT", "OPERATION_TYPE_BOND_REPAYMENT_FULL"}
 OTHER_CASH = {"OPERATION_TYPE_COUPON", "OPERATION_TYPE_DIVIDEND", "OPERATION_TYPE_BOND_REPAYMENT",
               "OPERATION_TYPE_BOND_REPAYMENT_FULL", "OPERATION_TYPE_TAX", "OPERATION_TYPE_DIVIDEND_TAX",
               "OPERATION_TYPE_COUPON_TAX", "OPERATION_TYPE_TAX_CORRECTION", "OPERATION_TYPE_BENEFIT_TAX",
@@ -69,11 +76,25 @@ def linked(origin, target):
                 or parent_in and parent_in == origin["id"])
 
 
+def ordered_transfers(rows, pairs):
+    yielded = set()
+    for row in rows:
+        if row["key"] in yielded:
+            continue
+        partner = pairs.get(row["key"])
+        if row["type"] in SECURITY_IN and partner and partner["date"] == row["date"] and partner["key"] not in yielded:
+            yield partner
+            yielded.add(partner["key"])
+        yield row
+        yielded.add(row["key"])
+
+
 class Reconstruction:
-    def __init__(self, accounts, scope, rows, observations):
+    def __init__(self, accounts, scope, rows, observations, coverage):
         self.accounts = {entry["id"]: entry for entry in accounts}
         self.selected = set(self.accounts) if scope in {"all", None} else {scope}
         self.observations = observations
+        self.coverage = coverage
         self.pairs = resolve_pairs(rows)
         self.fifo = FifoBook()
         self.cash = defaultdict(lambda: defaultdict(Decimal))
@@ -83,11 +104,15 @@ class Reconstruction:
         self.in_transit = set()
         self.flows = []
         self.realized = []
-        self.embedded_fees_with_cash_entry = self._fees(rows)
+        self.linked_fees = self._fees(rows)
 
     @staticmethod
     def _fees(rows):
-        return {row["commissionParentKey"] for row in rows if row.get("commissionParentKey") is not None}
+        result = defaultdict(list)
+        for row in rows:
+            if row.get("feeParentKey") is not None:
+                result[row["feeParentKey"]].append(row)
+        return result
 
     def apply(self, row):
         if row["state"] != EXECUTED or row["account"] not in self.accounts:
@@ -108,12 +133,8 @@ class Reconstruction:
                 self._cash_flow(payment, day)
         elif kind in SECURITY_UNKNOWN or kind not in OTHER_CASH | FEES:
             self.valuation_gaps[account].add("unclassified_operation")
-        if kind in {"OPERATION_TYPE_BOND_REPAYMENT_FULL"}:
-            instrument = uid(row)
-            if instrument:
-                self.holdings[account][instrument] = ZERO
-            else:
-                self.valuation_gaps[account].add("missing_instrument")
+        if kind in REPAYMENTS:
+            self._repayment(row, account, kind, day)
 
     def _convert(self, payment, day):
         if not payment:
@@ -138,18 +159,45 @@ class Reconstruction:
         buy = kind in BUYS
         self.holdings[account][instrument] += total if buy else -total
         commission = row.get("commission")
-        if commission and row["key"] not in self.embedded_fees_with_cash_entry:
+        fees = self.linked_fees[row["key"]]
+        embedded = commission and not any(item["commissionDuplicate"] for item in fees)
+        if embedded:
             self.cash[account][commission["currency"]] -= abs(Decimal(commission["value"]))
-        if (account, instrument) in self.fifo_gaps:
+        if not self._confirmed_basis(account, instrument, row["date"]):
             return
         try:
             payments = abs(self._convert(row.get("payment"), day))
-            fee = abs(self._convert(commission, day)) if commission else ZERO
+            fee = -sum((self._convert(item["payment"], calendar_date(item["date"])) for item in fees), ZERO)
+            if embedded:
+                fee += abs(self._convert(commission, day))
             if buy:
                 self.fifo.buy(account, instrument, total, payments + fee, day)
             else:
                 result = self.fifo.sell(account, instrument, total, payments, fee)
                 self.realized.append({"account": account, "instrument": instrument, "date": day, "value": decimal_text(result)})
+        except IncompleteValuation:
+            self.fifo_gaps.add((account, instrument))
+
+    def _repayment(self, row, account, kind, day):
+        instrument = uid(row)
+        if not instrument:
+            self.valuation_gaps[account].add("missing_instrument")
+            return
+        full = kind == "OPERATION_TYPE_BOND_REPAYMENT_FULL"
+        units = self.holdings[account][instrument]
+        if full:
+            self.holdings[account][instrument] = ZERO
+        if not self._confirmed_basis(account, instrument, row["date"]):
+            return
+        try:
+            payment = self._convert(row.get("payment"), day)
+            if full:
+                result = self.fifo.sell(account, instrument, units, payment)
+            else:
+                result = self.fifo.return_principal(account, instrument, payment)
+            if full or result:
+                self.realized.append({"account": account, "instrument": instrument, "date": day,
+                                      "value": decimal_text(result)})
         except IncompleteValuation:
             self.fifo_gaps.add((account, instrument))
 
@@ -169,7 +217,9 @@ class Reconstruction:
         origin, destination = (row, partner) if outgoing else (partner, row)
         transit = f"transfer:{origin['key']}"
         try:
-            if (origin["account"], instrument) in self.fifo_gaps:
+            if not self._confirmed_basis(origin["account"], instrument, origin["date"]) or (
+                not outgoing and not self._confirmed_basis(destination["account"], instrument, destination["date"])
+            ):
                 raise IncompleteValuation("incomplete_cost_basis")
             if outgoing:
                 self.fifo.transfer(origin["account"], transit, instrument, total)
@@ -183,7 +233,26 @@ class Reconstruction:
             else:
                 self.in_transit.discard(origin["key"])
         elif account in self.selected:
-            self.flows.append({"date": day, "amount": None, "reason": "transfer_market_value_unconfirmed"})
+            self._security_flow(instrument, -total if outgoing else total, day)
+
+    def _security_flow(self, instrument, units, day):
+        current = date.fromisoformat(day)
+        for offset in range(1, 11):
+            prior = (current - timedelta(days=offset)).isoformat()
+            quote = self.observations["quotes"].get((instrument, prior))
+            if quote:
+                try:
+                    amount = value_position(self.observations, instrument, units, day, quote=quote)
+                except IncompleteValuation:
+                    break
+                self.flows.append({"date": day, "amount": decimal_text(amount)})
+                return
+        self.flows.append({"date": day, "amount": None, "reason": "transfer_market_value_unconfirmed"})
+
+    def _confirmed_basis(self, account, instrument, timestamp):
+        if not confirmed_to(self.accounts[account], timestamp, self.coverage.get(account, ())):
+            self.fifo_gaps.add((account, instrument))
+        return (account, instrument) not in self.fifo_gaps
 
     def capture(self, day, coverage, calendar):
         if any(not self.accounts[key].get("openedAt") for key in self.selected if key in self.accounts):
@@ -218,10 +287,14 @@ def active_on(account, day):
 
 
 def confirmed_through(account, day, ranges):
+    return confirmed_to(account, day_end(day), ranges)
+
+
+def confirmed_to(account, target, ranges):
     opened = account.get("openedAt")
     if not opened:
         return False
-    start, target = utc_text(opened), day_end(day)
+    start = utc_text(opened)
     if account.get("status") == "ACCOUNT_STATUS_CLOSED" and account.get("closedAt"):
         target = min(target, utc_text(account["closedAt"]))
     covered = start
@@ -233,15 +306,15 @@ def confirmed_through(account, day, ranges):
     return False
 
 
-def reconstruct(scope, period, data, observations):
+def reconstruct(scope, period, data, observations, *, extra_days=()):
     rows = data["operations"]
-    state = Reconstruction(data["accounts"], scope, rows, observations)
+    state = Reconstruction(data["accounts"], scope, rows, observations, data["coverage"])
     first, last = map(date.fromisoformat, period)
-    pending = iter(rows)
+    requested_days = {(first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1)}
+    pending = iter(ordered_transfers(rows, state.pairs))
     next_row = next(pending, None)
     days = {}
-    for offset in range((last - first).days + 1):
-        day = (first + timedelta(days=offset)).isoformat()
+    for day in sorted(requested_days.union(extra_days)):
         until = day_end(day)
         while next_row and next_row["date"] <= until:
             state.apply(next_row)
@@ -250,4 +323,4 @@ def reconstruct(scope, period, data, observations):
     return {"days": days, "flows": [flow for flow in state.flows if period[0] <= flow["date"] <= period[1]],
             "realized": [row for row in state.realized if row["account"] in state.selected
                          and period[0] <= row["date"] <= period[1]],
-            "incompleteBasis": sorted(state.fifo_gaps)}
+            "incompleteBasis": sorted(pair for pair in state.fifo_gaps if pair[0] in state.selected)}

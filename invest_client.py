@@ -24,7 +24,7 @@ METHODS = {
     "OperationsService/GetOperationsByCursor", "OperationsService/GetBrokerReport",
     "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
-    "InstrumentsService/BondBy", "InstrumentsService/GetAccruedInterests",
+    "InstrumentsService/BondBy", "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
 }
 
 
@@ -388,12 +388,29 @@ class InvestClient:
         events = []
         for row in rows(result, field):
             occurred = row.get(day)
-            reference = row.get("recordDate") if kind == "dividend" else occurred
+            rights = row.get("recordDate") if kind == "dividend" else row.get("fixDate")
+            reference = rights if kind == "dividend" else occurred
             if occurred and reference:
                 status = "canceled" if str(row.get("dividendType")).strip().lower() in {"cancelled","canceled"} else "announced"
                 events.append({"time": utc_text(occurred), "amount": optional(row, payment, money),
-                               "sourceTime": utc_text(reference),
+                               "sourceTime": utc_text(reference), "rightsTime": utc_text(rights) if rights else None,
                                "kind": kind, "status": status, "source": "t-invest-rest"})
+        return events
+
+    def get_bond_redemptions(self, uid, start, end):
+        result = self._post("InstrumentsService/GetBondEvents", {"instrumentId": uid, "from": start, "to": end,
+                                                                 "type": "EVENT_TYPE_MTY"})
+        events = []
+        for row in rows(result, "events"):
+            if row.get("eventType") != "EVENT_TYPE_MTY" or not row.get("eventDate"):
+                continue
+            rights = row.get("fixDate")
+            kind = "amortization" if row.get("operationType") in {"CA", "OA"} else "redemption"
+            events.append({"time": utc_text(row.get("payDate") or row["eventDate"]),
+                           "amount": optional(row, "payOneBond", money), "sourceTime": utc_text(row["eventDate"]),
+                           "rightsTime": utc_text(rights) if rights else None, "kind": kind,
+                           "status": "default" if row.get("execution") in {"D", "TD", "T"} else "announced",
+                           "source": "t-invest-rest"})
         return events
 
     def get_bond_terms(self, uid, start, end):

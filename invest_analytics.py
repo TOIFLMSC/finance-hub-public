@@ -253,7 +253,21 @@ class FifoBook:
 
     def sell(self, account, uid, quantity, proceeds, fee=ZERO):
         sold = self._remove(account, uid, quantity)
-        return Decimal(proceeds) - abs(Decimal(fee)) - sum((lot.cost for lot in sold), ZERO)
+        return Decimal(proceeds) - Decimal(fee) - sum((lot.cost for lot in sold), ZERO)
 
     def basis(self, account, uid):
         return sum((lot.cost for lot in self.lots[account, uid]), ZERO)
+
+    def return_principal(self, account, uid, amount):
+        queue = self.lots[account, uid]
+        quantity = sum((lot.quantity for lot in queue), ZERO)
+        if quantity <= ZERO or amount <= ZERO:
+            raise IncompleteValuation("incomplete_cost_basis")
+        remaining, excess = amount, ZERO
+        for index, lot in enumerate(queue):
+            allocation = remaining if index == len(queue) - 1 else amount * lot.quantity / quantity
+            remaining -= allocation
+            recovered = min(lot.cost, allocation)
+            lot.cost -= recovered
+            excess += allocation - recovered
+        return excess

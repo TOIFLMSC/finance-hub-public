@@ -10,7 +10,7 @@ MOSCOW = timezone(timedelta(hours=3))
 POSTED = {
     "OPERATION_TYPE_DIVIDEND": "dividend",
     "OPERATION_TYPE_COUPON": "coupon",
-    "OPERATION_TYPE_BOND_REPAYMENT": "redemption",
+    "OPERATION_TYPE_BOND_REPAYMENT": "amortization",
     "OPERATION_TYPE_BOND_REPAYMENT_FULL": "redemption",
     "OPERATION_TYPE_DIVIDEND_TAX": "tax",
     "OPERATION_TYPE_COUPON_TAX": "tax",
@@ -25,7 +25,7 @@ def calendar_date(timestamp):
     return point.astimezone(MOSCOW).date().isoformat() if point.tzinfo else point.date().isoformat()
 
 
-def build_payout_calendar(scope, period, operations, issuer_events):
+def build_payout_calendar(scope, period, operations, issuer_events, *, holdings=None):
     start, end = period
     posted = []
     accounted = set()
@@ -59,9 +59,17 @@ def build_payout_calendar(scope, period, operations, issuer_events):
         day = calendar_date(event["time"])
         if not start <= day <= end:
             continue
-        announced.append(event | {"date": day,
-                                  "matchedPostedDate": (event.get("instrument"), event.get("kind"), day)
-                                  in confirmed_occurrences})
+        rights = calendar_date(event["rightsTime"]) if event.get("rightsTime") else None
+        snapshot = (holdings or {}).get(rights, {}).get("holdings")
+        units = Decimal(snapshot.get(event.get("instrument"), "0")) if snapshot is not None else None
+        if units == 0:
+            continue
+        amount = event.get("amount")
+        expected = {"value": decimal_text(Decimal(amount["value"]) * units), "currency": amount["currency"]} if (
+            units is not None and units > 0 and amount and event.get("status") == "announced"
+        ) else None
+        announced.append(event | {"date": day, "rightsDate": rights, "estimate": expected,
+                                  "matchedPostedDate": (event.get("instrument"), event.get("kind"), day) in confirmed_occurrences})
     return {"scope": scope, "posted": sorted(posted, key=lambda row: row["date"]),
             "announced": sorted(announced, key=lambda row: row["date"]),
             "regularTotals": {key: decimal_text(value) for key, value in regular_totals.items()},

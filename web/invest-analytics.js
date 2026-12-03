@@ -21,7 +21,7 @@ globalThis.financeAnalytics = (() => {
     opening_date_unknown:"Банк не указал дату открытия счёта", disconnected:"Подключите ключ Т‑Инвестиций",
     account_not_available:"Счёт недоступен для чтения", rate_limit:"Источник ограничил число запросов",
   })[code] || "Недостаточно подтверждённых данных";
-  const kinds = {dividend:"Дивиденды", coupon:"Купоны", redemption:"Погашение", tax:"Налог"};
+  const kinds = {dividend:"Дивиденды", coupon:"Купоны", amortization:"Амортизация", redemption:"Погашение", tax:"Налог"};
   const jobLabels = {loading:"Подготавливаем историю…", ready:"Данные источников обновлены", partial:"Получена часть данных",
     error:"Обновление данных не завершилось", busy:"Очередь загрузки занята"};
   const query = filters => globalThis.financeJournal.query(filters, ["from","to","account"]);
@@ -38,30 +38,36 @@ globalThis.financeAnalytics = (() => {
   function paymentRows(rows, accounts, announced = false) {
     return rows.map(row => `<tr><td>${dayText(row.date)}</td><td>${escape(kinds[row.kind] || "Выплата")}</td>
       <td>${escape(row.label || row.ticker || row.instrument || "—")}</td><td>${announced
-        ? `${row.status === "canceled" ? "Отменено" : "Объявлено"}${row.sourceTime && dayText(row.sourceTime) !== dayText(row.date)
-          ? `<br><small>Дата реестра ${dayText(row.sourceTime)}</small>` : ""}`
+        ? `${row.status === "canceled" ? "Отменено" : row.status === "default" ? "Дефолт" : "Объявлено"}${
+          row.rightsDate || (row.kind === "dividend" && row.sourceTime)
+            ? `<br><small>Дата реестра ${dayText(row.rightsDate || row.sourceTime)}</small>` : ""}`
         : `<a href="#invest/operations/${escape(encodeURIComponent(row.account))}">${escape(accounts.find(account =>
           account.id === row.account)?.name || "Журнал")}</a>`}</td>
-      <td>${number(row.amount?.value, row.amount?.currency)}</td></tr>`).join("");
+      <td>${number(row.amount?.value, row.amount?.currency)}</td>${announced ? `<td>${row.estimate
+        ? number(row.estimate.value, row.estimate.currency) : "—"}</td>` : ""}</tr>`).join("");
   }
 
-  function payouts(data, accounts) {
-    return `<article class="panel space"><h3>Фактически зачислено</h3>
+  function payouts(data, accounts, kind) {
+    const posted = kind ? data.posted.filter(row => row.kind === kind) : data.posted;
+    const announced = kind ? data.announced.filter(row => row.kind === kind) : data.announced;
+    return `<label>Вид выплаты <select id="analytics-payout-kind"><option value="">Все виды</option>${Object.entries(kinds).map(([key, label]) =>
+      `<option value="${key}"${key === kind ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+      <article class="panel space"><h3>Фактически зачислено</h3>
       ${data.postedCoverage !== "complete" ? `<p class="note">${data.postedCoverage === "partial"
         ? "Журнал покрывает часть периода. Показаны найденные зачисления." : "Покрытие журнала за период не подтверждено."}</p>` : ""}
       <div class="analytics-totals">${Object.entries(data.regularTotals).map(([currency, value]) =>
         `<span>Дивиденды и купоны <strong>${number(value, currency)}</strong></span>`).join("")}
       ${Object.entries(data.taxTotals).map(([currency, value]) =>
         `<span>Удержанные налоги <strong>${number(value, currency)}</strong></span>`).join("")}</div>
-      ${data.posted.length || data.postedCoverage === "complete" ? paymentTable(data.posted, accounts, false) : ""}</article>
-      <article class="panel space"><h3>Объявления эмитентов</h3><p class="note">Номинал выплаты на бумагу и дата события по данным эмитента.</p>
-      ${paymentTable(data.announced, accounts, true)}</article>`;
+      ${posted.length || data.postedCoverage === "complete" ? paymentTable(posted, accounts, false) : ""}</article>
+      <article class="panel space"><h3>Объявления эмитентов</h3><p class="note">Оценка по счёту учитывает количество бумаг по журналу на дату реестра. Налог по объявлению не рассчитан.</p>
+      ${paymentTable(announced, accounts, true)}</article>`;
   }
 
   function paymentTable(rows, accounts, announced) {
     if (!rows.length) return '<p class="empty">За выбранный период записей нет.</p>';
     return `<div class="analytics-scroll"><table><thead><tr><th>Дата</th><th>Вид</th><th>Инструмент</th>
-      <th>${announced ? "Событие" : "Портфель"}</th><th>Сумма</th></tr></thead><tbody>
+      <th>${announced ? "Событие" : "Портфель"}</th><th>${announced ? "На бумагу" : "Сумма"}</th>${announced ? "<th>Оценка по счёту</th>" : ""}</tr></thead><tbody>
       ${paymentRows(rows, accounts, announced)}</tbody></table></div>`;
   }
 
@@ -141,7 +147,7 @@ globalThis.financeAnalytics = (() => {
 
   function render(state) {
     const {overview, route, analyticsFilters:filters, analytics, analyticsError,
-      analyticsPane = "value", analyticsStructure = "instrument"} = state;
+      analyticsPane = "value", analyticsStructure = "instrument", payoutKind = ""} = state;
     const accounts = overview?.accounts || [];
     const payoutPage = route.analytic === "payouts";
     const scope = route.account ? "/" + escape(encodeURIComponent(route.account)) : "";
@@ -162,7 +168,7 @@ globalThis.financeAnalytics = (() => {
         <button class="light" type="button" data-analytics-period="year">С начала года</button></div>
       ${analyticsError || jobLabels[refresh?.state] ? `<p class="note" role="status">${escape(analyticsError || jobLabels[refresh.state])}
         ${refresh?.reason ? ` · ${escape(reason(refresh.reason))}` : ""}</p>` : ""}
-      ${analytics ? payoutPage ? payouts(analytics, accounts) : performance(analytics, accounts, analyticsPane, analyticsStructure)
+      ${analytics ? payoutPage ? payouts(analytics, accounts, payoutKind) : performance(analytics, accounts, analyticsPane, analyticsStructure)
         : analyticsError ? "" : '<p class="note">Читаем историю…</p>'}`;
   }
 
