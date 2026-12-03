@@ -1,5 +1,6 @@
 """Collect current investment observations and retain the last complete total."""
 
+import json
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,18 @@ def empty_result():
     return {"accounts": [], "details": {}, "coverage": {"known": 0, "assessed": 0, "excluded": [],
              "scope": "accounts_visible_to_token"}, "total": None, "asOf": None, "attemptedAt": None,
             "daily": daily_result([]), "state": "disconnected", "lastOutcome": None, "error": None}
+
+
+def stable_details(detail):
+    result = {key: value for key, value in detail.items() if key != "asOf"}
+    result["positions"] = sorted(detail["positions"], key=lambda row: json.dumps(row, sort_keys=True))
+    balances = detail["balances"]
+    if balances is not None:
+        result["balances"] = balances | {
+            key: sorted(balances[key], key=lambda row: (row["currency"], row["value"]))
+            for key in ("money", "blocked") if key in balances
+        }
+    return result
 
 
 class InvestSync:
@@ -150,7 +163,7 @@ class InvestSync:
             return False
 
         def values(snapshot):
-            return {account_id: {key: value for key, value in details.items() if key != "asOf"}
+            return {account_id: stable_details(details)
                     for account_id, details in snapshot["details"].items()}
 
         return result["total"] == previous["total"] and values(result) == values(previous)
@@ -158,6 +171,7 @@ class InvestSync:
     @staticmethod
     def _failed(previous, error):
         result = empty_result() | {"state": "error", "error": error}
+
         def unavailable(account):
             if account["state"] in INACTIVE_STATES:
                 return account
@@ -192,7 +206,13 @@ class InvestSync:
         assessed = [detail for detail in details.values() if detail["state"] == "ready"]
         excluded = [{"id": account["id"], "reason": account["reason"]} for account in summaries if account["reason"]]
         incomplete = any(account["state"] in {"error", "unavailable"} for account in summaries)
-        state = ("partial" if assessed else "error") if incomplete else ("ready" if assessed else "empty")
+        if incomplete:
+            state = "partial" if assessed else "error"
+        elif assessed:
+            state = "ready"
+        else:
+            pending = any(account["state"] in {"pending", "unsupported"} for account in summaries)
+            state = "partial" if pending else "empty"
         return empty_result() | {"accounts": summaries, "details": details, "state": state,
                                  "total": money_total([detail["total"] for detail in assessed]) if assessed else None,
                                  "asOf": max((detail["asOf"] for detail in assessed), default=None),
@@ -227,7 +247,10 @@ class InvestSync:
         try:
             if self.clock() - started > WINDOW:
                 raise InvestError("window_elapsed")
-            balances = client.get_positions(account.id)
+            received_balances = client.get_positions(account.id)
+            if self.clock() - started > WINDOW:
+                raise InvestError("window_elapsed")
+            balances = received_balances
         except InvestError as error:
             balances_reason = error.code
         return detail | {"state": "ready", "total": portfolio.total, "asOf": observation.isoformat(),

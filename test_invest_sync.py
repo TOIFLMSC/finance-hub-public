@@ -110,6 +110,37 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.sync.overview()["total"]["value"], "100")
         self.assertEqual(self.sync.overview()["coverage"]["excluded"], [{"id": "beta", "reason": "window_elapsed"}])
 
+    def test_unsupported_invest_box_is_not_a_confirmed_empty_portfolio(self):
+        self.client.get_accounts.return_value = [account("box", kind="ACCOUNT_TYPE_INVEST_BOX")]
+        self.assertEqual(self.sync.refresh_snapshot(), "partial")
+        self.assertEqual(self.sync.overview()["coverage"]["known"], 1)
+        self.assertIsNone(self.sync.overview()["total"])
+        self.assertNotIn("complete", self.sync.store.read())
+
+    def test_late_balances_are_not_published_with_earlier_valuation(self):
+        self.client.get_accounts.return_value = [account("alpha")]
+
+        def slow_balances(account_id):
+            self.clock += timedelta(seconds=61)
+            return {"money": [{"value": "99", "currency": "RUB"}]}
+
+        self.client.get_positions.side_effect = slow_balances
+        self.sync.refresh_snapshot()
+        self.assertEqual(self.sync.overview()["total"]["value"], "100")
+        self.assertIsNone(self.sync.portfolio("alpha")["balances"])
+        self.assertEqual(self.sync.portfolio("alpha")["balancesReason"], "window_elapsed")
+
+    def test_unchanged_when_broker_reorders_positions_or_balances(self):
+        self.client.get_accounts.return_value = [account("alpha")]
+        positions = [{"instrumentUid": "one"}, {"instrumentUid": "two"}]
+        cash = [{"value": "5", "currency": "USD"}, {"value": "6", "currency": "RUB"}]
+        self.data["alpha"] = Portfolio(self.data["alpha"].total, None, None, None, positions)
+        self.client.get_positions.return_value = {"money": cash, "blocked": []}
+        self.assertEqual(self.sync.refresh_snapshot(), "updated")
+        self.data["alpha"] = Portfolio(self.data["alpha"].total, None, None, None, positions[::-1])
+        self.client.get_positions.return_value = {"money": cash[::-1], "blocked": []}
+        self.assertEqual(self.sync.refresh_snapshot(), "unchanged")
+
     def test_visible_scope_does_not_silently_drop_a_previously_assessed_account(self):
         self.sync.refresh_snapshot()
         self.client.get_accounts.return_value = [account("alpha")]

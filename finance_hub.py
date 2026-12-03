@@ -289,8 +289,14 @@ def main():
     parser.add_argument("--import-bank", type=Path, help="Начальная выписка для пустой базы")
     parser.add_argument("--import-candidates", type=Path, help="Список кандидатов для начальной выписки")
     parser.add_argument("--configure-invest", action="store_true", help="Сохранить ключ Т-Инвестиций для чтения")
+    parser.add_argument("--invest-token-file", type=Path, help="Путь к существующему DPAPI-файлу ключа")
+    parser.add_argument("--invest-ca-file", type=Path, help="Дополнительный доверенный PEM для Т-Инвестиций")
     args = parser.parse_args()
-    token_path = args.database.parent / TOKEN_FILENAME
+    token_path = args.invest_token_file or args.database.parent / TOKEN_FILENAME
+
+    def make_invest_client(token):
+        return InvestClient(token, ca_file=args.invest_ca_file)
+
     if args.configure_invest:
         if args.import_bank is not None or args.import_candidates is not None:
             parser.error("Настройку инвестиций и импорт CSV запускайте отдельными командами")
@@ -300,7 +306,7 @@ def main():
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
                 token = getpass.getpass("Ключ Т-Инвестиций только для чтения: ").strip()
-            configure_token(token_path, token)
+            configure_token(token_path, token, client_factory=make_invest_client)
         except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
             parser.exit(1, "Откройте терминал с поддержкой скрытого ввода. Ключ не изменён.\n")
         except InvestError as error:
@@ -335,7 +341,7 @@ def main():
 
         def client_factory():
             token = load_token(token_path)
-            return InvestClient(token) if token else None
+            return make_invest_client(token) if token else None
 
         server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
         try:

@@ -1,11 +1,12 @@
 import io
 import json
+import ssl
 import sys
 import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from invest_client import InvestClient, InvestError, money
@@ -18,6 +19,16 @@ def account(account_id="alpha", access="ACCOUNT_ACCESS_LEVEL_READ_ONLY", **extra
 
 
 class ClientTests(unittest.TestCase):
+    def test_extra_ca_keeps_certificate_and_host_verification(self):
+        context = ssl.create_default_context()
+        with (patch("invest_client.ssl.create_default_context", return_value=context),
+              patch.object(context, "load_verify_locations") as load_ca):
+            client = InvestClient("synthetic", ca_file=Path("synthetic-ca.pem"))
+        load_ca.assert_called_once_with(cafile="synthetic-ca.pem")
+        context = next(handler._context for handler in client.opener.handlers if hasattr(handler, "_context"))
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
     def test_negative_money_and_closed_account(self):
         self.assertEqual(money({"units": "-3", "nano": -250_000_000, "currency": "rub"}),
                          {"value": "-3.25", "currency": "RUB"})
@@ -26,7 +37,7 @@ class ClientTests(unittest.TestCase):
         client = InvestClient("synthetic", opener=Mock())
         client.opener.open.return_value = io.BytesIO(json.dumps({"accounts": [
             account("archive", status="ACCOUNT_STATUS_CLOSED"),
-            account("jar", type="ACCOUNT_TYPE_INVEST_BOX"),
+            account("jar", type="ACCOUNT_TYPE_INVEST_BOX", closedDate=None),
         ]}).encode())
         self.assertEqual([item.status for item in client.get_accounts()],
                          ["ACCOUNT_STATUS_CLOSED", "ACCOUNT_STATUS_OPEN"])

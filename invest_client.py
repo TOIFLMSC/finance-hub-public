@@ -2,11 +2,12 @@
 
 import json
 import re
+import ssl
 from dataclasses import dataclass, field
 from decimal import Decimal
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 BASE_URL = "https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1."
 READ_ONLY = "ACCOUNT_ACCESS_LEVEL_READ_ONLY"
@@ -86,7 +87,9 @@ def money(value):
 
 
 def rows(data, name):
-    values = data.get(name, [])
+    values = data.get(name)
+    if values is None:
+        return []
     if not isinstance(values, list) or any(not isinstance(value, dict) for value in values):
         raise InvestError("invalid_response")
     return values
@@ -102,7 +105,7 @@ def optional(data, name, parse):
 
 
 def text_fields(data, *names):
-    result = {name: data[name] for name in names if name in data}
+    result = {name: data[name] for name in names if data.get(name) is not None}
     if any(not isinstance(value, str) for value in result.values()):
         raise InvestError("invalid_response")
     return result
@@ -122,12 +125,22 @@ def position(data):
 
 
 class InvestClient:
-    def __init__(self, token, *, timeout=10, opener=None):
+    def __init__(self, token, *, timeout=10, opener=None, ca_file=None):
         if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise InvestError("invalid_token")
         self._token = token
         self.timeout = timeout
-        self.opener = build_opener(NoRedirect()) if opener is None else opener
+        self.opener = self._opener(ca_file) if opener is None else opener
+
+    @staticmethod
+    def _opener(ca_file):
+        context = ssl.create_default_context()
+        if ca_file is not None:
+            try:
+                context.load_verify_locations(cafile=str(ca_file))
+            except OSError:
+                raise InvestError("invalid_ca_file") from None
+        return build_opener(HTTPSHandler(context=context), NoRedirect())
 
     def _post(self, method, payload):
         request = Request(BASE_URL + method, data=json.dumps(payload).encode(), method="POST",
@@ -144,7 +157,13 @@ class InvestClient:
             raise InvestError(HTTP_FAILURES.get(error.code, "unavailable")) from None
         except TimeoutError:
             raise InvestError("timeout") from None
-        except (OSError, URLError, HTTPException):
+        except URLError as error:
+            if isinstance(error.reason, ssl.SSLCertVerificationError):
+                raise InvestError("tls_verification_failed") from None
+            if isinstance(error.reason, TimeoutError):
+                raise InvestError("timeout") from None
+            raise InvestError("unavailable") from None
+        except (OSError, HTTPException):
             raise InvestError("unavailable") from None
         except (ValueError, RecursionError):
             raise InvestError("invalid_response") from None
