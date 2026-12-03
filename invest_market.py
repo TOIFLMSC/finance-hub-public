@@ -48,7 +48,8 @@ class InvestMarket:
             """)
             if "source_time" not in {row[1] for row in db.execute("PRAGMA table_info(invest_issuer_event)")}:
                 db.execute("ALTER TABLE invest_issuer_event ADD COLUMN source_time TEXT")
-            db.execute("UPDATE invest_issuer_event SET source_time=occurred WHERE source_time IS NULL")
+            db.execute("""UPDATE invest_issuer_event SET source_time=occurred
+                WHERE source_time IS NULL AND json_extract(payload,'$.kind')='coupon'""")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=10)
@@ -77,7 +78,8 @@ class InvestMarket:
             db.executemany("""INSERT INTO invest_candle VALUES (?,?,?)
                 ON CONFLICT(uid,occurred) DO UPDATE SET payload=excluded.payload""",
                            ((uid, at, to_payload(item)) for at, item in candles.items()))
-            db.execute("DELETE FROM invest_issuer_event WHERE uid=? AND source_time BETWEEN ? AND ?",
+            db.execute("""DELETE FROM invest_issuer_event WHERE uid=? AND source_time BETWEEN ? AND ?
+                AND (json_extract(payload,'$.kind')='coupon' OR json_extract(payload,'$.sourceTime') IS NOT NULL)""",
                        (uid, events_start, end))
             db.executemany("""DELETE FROM invest_issuer_event WHERE uid=? AND occurred=?
                 AND json_extract(payload,'$.kind')=? AND json_extract(payload,'$.sourceTime') IS NULL""",

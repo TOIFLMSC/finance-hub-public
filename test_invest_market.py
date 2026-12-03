@@ -127,6 +127,10 @@ class InvestmentMarketTests(unittest.TestCase):
         market = InvestMarket(database)
         self.client.get_instrument = Mock(return_value={"id":"asset","kind":"share"})
         self.client.get_daily_candles = Mock(return_value=[])
+        self.client._post = Mock(return_value={"dividends":[]})
+        market.refresh(self.client, "asset","2026-09-01T00:00:00Z","2026-09-30T23:59:59Z")
+        old = market.get_market_data("asset","2026-07-01T00:00:00Z","2026-07-31T23:59:59Z")["events"]
+        self.assertEqual(len(old), 1)
         self.client._post = Mock(return_value={"dividends":[
             {"recordDate":"2026-06-30T00:00:00Z","paymentDate":"2026-07-10T00:00:00Z","dividendType":"Cancelled"},
             {"paymentDate":"2026-07-10T00:00:00Z","dividendNet":{"units":"12","currency":"rub"}},
