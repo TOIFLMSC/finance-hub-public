@@ -67,17 +67,21 @@ class InvestmentJournalTests(unittest.TestCase):
     def test_closed_account_has_journal_and_commission_is_not_counted_twice(self):
         rows = [
             operation("buy", commission="-3"),
+            operation("canceled-fee", kind="OPERATION_TYPE_BROKER_FEE", state="OPERATION_STATE_CANCELED",
+                      payment="-3", parent="buy"),
             operation("fee", kind="OPERATION_TYPE_BROKER_FEE", payment="-3", parent="buy"),
             operation("canceled", state="OPERATION_STATE_CANCELED", payment="0"),
         ]
         self.ledger.merge("demo", self.read_window([{"items":rows}]))
         result = self.ledger.get_operations("demo", START, END)
-        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["total"], 4)
         fee = next(row for row in result["rows"] if row["id"] == "fee")
         self.assertTrue(fee["commissionDuplicate"])
-        canceled = self.ledger.get_operations("demo", START, END, state="OPERATION_STATE_CANCELED")
+        canceled = self.ledger.get_operations("demo", START, END, state="OPERATION_STATE_CANCELED",
+                                             kind="OPERATION_TYPE_BUY")
         self.assertEqual([row["id"] for row in canceled["rows"]], ["canceled"])
-        csv = self.ledger.operations_csv("demo", START, END, state="OPERATION_STATE_CANCELED").decode("utf-8-sig")
+        csv = self.ledger.operations_csv("demo", START, END, state="OPERATION_STATE_CANCELED",
+                                        kind="OPERATION_TYPE_BUY").decode("utf-8-sig")
         self.assertIn("canceled", csv)
         self.assertNotIn("OPERATION_TYPE_BROKER_FEE", csv)
 
@@ -114,3 +118,17 @@ class InvestmentJournalTests(unittest.TestCase):
         self.assertEqual(service._executor.submit.call_count, 3)
         self.assertEqual(service.status("report", "another", START, END)["scope"], "another")
         self.assertEqual(service.status("report", "missing", START, END)["state"], "idle")
+
+    def test_reissued_equal_fees_keep_their_local_parent(self):
+        first = [operation("parent-a", payment="-100"), operation("parent-b", payment="-200"),
+                 operation("fee-a", kind="OPERATION_TYPE_BROKER_FEE", payment="-1", parent="parent-a"),
+                 operation("fee-b", kind="OPERATION_TYPE_BROKER_FEE", payment="-1", parent="parent-b")]
+        self.ledger.merge("demo", self.read_window([{"items":first}]))
+        def keys():
+            return {row["parentOperationId"]:row["key"] for row in self.ledger.get_operations(
+                "demo", START, END, kind="OPERATION_TYPE_BROKER_FEE")["rows"]}
+        previous = keys()
+        replay = first[:2] + [first[3] | {"id":"fee-b-new"}, first[2] | {"id":"fee-a-new"}]
+        outcome = self.ledger.merge("demo", self.read_window([{"items":replay}]))
+        self.assertEqual(outcome.state, "complete")
+        self.assertEqual(keys(), previous)

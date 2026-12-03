@@ -175,7 +175,7 @@ async function updateInvestments() {
     const waiting = ["loading", "disconnected"].includes(overview.state);
     if (route.account && !waiting && (known || overview.error) && !portfolio) portfolioError = true;
     const missing = Boolean(route.account && !portfolio && !portfolioError && !waiting);
-    const updated = {overview, routeKey, portfolio, missing, portfolioError, journal, report};
+    const updated = {overview, routeKey, portfolio, missing, portfolioError, journal, report, filters};
     const changed = JSON.stringify(updated) !== JSON.stringify(investState);
     investState = updated;
     byId("invest-refresh").disabled = investManual || ["loading", "disconnected"].includes(overview.state);

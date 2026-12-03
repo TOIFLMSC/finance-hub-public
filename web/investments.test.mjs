@@ -74,6 +74,31 @@ test("journal links retain account scope and CSV uses the same filters as the ta
   assert.match(body, /Брокерский отчёт/);
 });
 
+test("applying a filter updates CSV URL even when the table stays empty", async () => {
+  const elements = new Map(), handlers = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {addEventListener(){}});
+    return elements.get(id);
+  };
+  const document = {querySelector:element, getElementById:element, querySelectorAll:() => [],
+    addEventListener:(name, handler) => handlers.set(name, handler)};
+  const browser = vm.createContext({document, window:{addEventListener(){}}, location:{hash:"#invest/operations"},
+    FormData:class {constructor(element) { return new Map(Object.entries(element.fields)); }},
+    fetch:async url=>({ok:true,json:async()=>url==="/api/invest/overview" ? overview
+      : {rows:[],coverage:[],total:0,limit:50,refresh:{state:"idle"},operations:[],series:[]}}),
+    setInterval(){}});
+  vm.runInContext(source, browser);
+  vm.runInContext(journalSource, browser);
+  vm.runInContext(app, browser);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(element("#view").innerHTML, /kind=OPERATION_TYPE_BUY/);
+  handlers.get("submit")({preventDefault(){}, target:{id:"invest-journal-filters", fields:{
+    from:"2026-04-01",to:"2026-04-30",account:"",kind:"OPERATION_TYPE_BUY",
+  }}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(element("#view").innerHTML, /operations\.csv\?[^"]*from=2026-04-01[^"]*kind=OPERATION_TYPE_BUY/);
+});
+
 test("partial and stale states distinguish unavailable amounts and preserved totals", () => {
   const partial = render("#invest", {overview:{state:"partial", total:null, accounts:[],
     coverage:{known:2, assessed:1, excluded:[{id:"first", reason:"rate_limit"}]}}});

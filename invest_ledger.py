@@ -14,6 +14,7 @@ from invest_client import InvestError, utc_text
 ECONOMIC_FIELDS = ("date", "type", "state", "instrumentUid", "figi", "payment", "price", "quantity",
                    "quantityDone", "quantityRest", "commission", "accruedInt")
 FEE_TYPES = {"OPERATION_TYPE_BROKER_FEE", "OPERATION_TYPE_SERVICE_FEE"}
+EXECUTED = "OPERATION_STATE_EXECUTED"
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,10 @@ def economic_key(item):
     trades = [{k: v for k, v in trade.items() if k != "num"} for trade in item.get("trades", [])]
     key["trades"] = sorted(encode(trade) for trade in trades)
     return encode(key)
+
+
+def trade_numbers(item):
+    return tuple(sorted(trade["num"] for trade in item.get("trades", []) if trade.get("num")))
 
 
 def safe_csv_text(value):
@@ -96,6 +101,7 @@ class InvestLedger:
             matched = {}
             used = set()
             pending = []
+            incoming_keys = {}
             for item in window.items:
                 alias = db.execute("SELECT row_id FROM invest_operation_alias WHERE account=? AND source_id=?",
                                    (account_id, item["id"])).fetchone()
@@ -107,19 +113,45 @@ class InvestLedger:
                     return MergeResult("incomplete", reason="overlapping_operation_aliases")
                 used.add(local_id)
                 matched[local_id] = item
-            pools = defaultdict(deque)
-            for local_id, row in existing.items():
-                if local_id not in used:
-                    pools[row["fingerprint"]].append(local_id)
+                incoming_keys[item["id"]] = local_id
+
+            def parent_key(source_id, *, incoming=False):
+                if not source_id:
+                    return None
+                if incoming and source_id in incoming_keys:
+                    return incoming_keys[source_id]
+                alias = db.execute("SELECT row_id FROM invest_operation_alias WHERE account=? AND source_id=?",
+                                   (account_id, source_id)).fetchone()
+                return alias["row_id"] if alias else source_id
+
             new = []
-            for item in pending:
-                equivalent = pools[economic_key(item)]
-                if equivalent:
-                    local_id = equivalent.popleft()
+            for dependent in (False, True):
+                pools = defaultdict(deque)
+                for local_id, row in existing.items():
+                    if local_id not in used and bool(row["parent_source_id"]) == dependent:
+                        pools[(row["fingerprint"], parent_key(row["parent_source_id"]))].append(local_id)
+                for item in pending:
+                    if bool(item.get("parentOperationId")) != dependent:
+                        continue
+                    key = (economic_key(item), parent_key(item.get("parentOperationId"), incoming=True))
+                    equivalent = pools[key]
+                    if not equivalent:
+                        new.append(item)
+                        continue
+                    number = trade_numbers(item)
+                    exact = [candidate for candidate in equivalent
+                             if trade_numbers(json.loads(existing[candidate]["payload"])) == number] if number else []
+                    if exact:
+                        local_id = exact[0]
+                        equivalent.remove(local_id)
+                    elif len(equivalent) > 1 and any(trade_numbers(json.loads(existing[candidate]["payload"]))
+                                                     for candidate in equivalent):
+                        return MergeResult("incomplete", reason="ambiguous_execution_match")
+                    else:
+                        local_id = equivalent.popleft()
                     used.add(local_id)
                     matched[local_id] = item
-                else:
-                    new.append(item)
+                    incoming_keys[item["id"]] = local_id
             if existing.keys() - used:
                 return MergeResult("incomplete", reason="unreconciled_operations")
             updated = 0
@@ -179,7 +211,7 @@ class InvestLedger:
     def _items(db, rows):
         for row in rows:
             item = json.loads(row["payload"]) | {"key": row["id"], "account": row["account"]}
-            if item["type"] in FEE_TYPES and row["parent_source_id"] and item.get("payment"):
+            if item["type"] in FEE_TYPES and item["state"] == EXECUTED and row["parent_source_id"] and item.get("payment"):
                 item["commissionDuplicate"] = InvestLedger._duplicate_fee(db, row, item["payment"])
             yield item
 
@@ -187,7 +219,8 @@ class InvestLedger:
     def _duplicate_fee(db, row, payment):
         parent = db.execute("""SELECT operation.payload, operation.id
             FROM invest_operation_alias AS alias JOIN invest_operation AS operation ON operation.id=alias.row_id
-            WHERE alias.account=? AND alias.source_id=?""", (row["account"], row["parent_source_id"])).fetchone()
+            WHERE alias.account=? AND alias.source_id=? AND operation.state=?""",
+                            (row["account"], row["parent_source_id"], EXECUTED)).fetchone()
         if parent is None:
             return False
         value = json.loads(parent["payload"]).get("commission")
@@ -199,8 +232,8 @@ class InvestLedger:
         earlier = db.execute("""SELECT fee.payload FROM invest_operation AS fee
             JOIN invest_operation_alias AS alias
               ON fee.account=alias.account AND fee.parent_source_id=alias.source_id
-            WHERE alias.account=? AND alias.row_id=? AND fee.id < ? AND fee.kind IN (?, ?)""",
-                             (row["account"], parent["id"], row["id"], *sorted(FEE_TYPES)))
+            WHERE alias.account=? AND alias.row_id=? AND fee.id < ? AND fee.state=? AND fee.kind IN (?, ?)""",
+                             (row["account"], parent["id"], row["id"], EXECUTED, *sorted(FEE_TYPES)))
         return all(json.loads(entry["payload"]).get("payment") != payment for entry in earlier)
 
     def get_operations(self, account, start, end, *, instrument=None, kind=None, state=None, page=1, limit=50):

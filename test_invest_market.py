@@ -83,3 +83,17 @@ class InvestmentMarketTests(unittest.TestCase):
         self.assertEqual(first["rows"], [{"tradeId":"first"}])
         self.assertEqual(second["rows"], [{"tradeId":"second"}])
         self.assertEqual(self.client._post.call_count, 4)
+
+    def test_dividend_is_indexed_by_payment_date_but_refreshed_by_record_date(self):
+        self.client.get_instrument = Mock(return_value={"id":"asset","kind":"share"})
+        self.client.get_daily_candles = Mock(return_value=[])
+        self.client._post = Mock(return_value={"dividends":[{"recordDate":"2026-06-30T00:00:00Z",
+            "paymentDate":"2026-07-10T00:00:00Z", "dividendNet":{"units":"15","currency":"rub"}}]})
+        july = "2026-07-01T00:00:00Z", "2026-07-31T23:59:59Z"
+        june_result = self.market.refresh(self.client, "asset", START, END)
+        self.assertEqual(june_result["events"], [])
+        self.assertEqual(len(self.market.get_market_data("asset", *july)["events"]), 1)
+        july_result = self.market.refresh(self.client, "asset", *july)
+        self.assertEqual(len(july_result["events"]), 1)
+        self.assertEqual(july_result["events"][0]["amount"]["value"], "15")
+        self.assertLess(self.client._post.call_args.args[1]["from"], july[0])

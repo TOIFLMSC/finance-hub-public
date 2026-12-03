@@ -37,7 +37,7 @@ class InvestMarket:
                     PRIMARY KEY(uid, occurred)
                 );
                 CREATE TABLE IF NOT EXISTS invest_issuer_event (
-                    uid TEXT NOT NULL, occurred TEXT NOT NULL, payload TEXT NOT NULL,
+                    uid TEXT NOT NULL, occurred TEXT NOT NULL, source_time TEXT, payload TEXT NOT NULL,
                     PRIMARY KEY(uid, occurred, payload)
                 );
                 CREATE TABLE IF NOT EXISTS invest_report (
@@ -46,6 +46,8 @@ class InvestMarket:
                     PRIMARY KEY(account, start, end)
                 );
             """)
+            if "source_time" not in {row[1] for row in db.execute("PRAGMA table_info(invest_issuer_event)")}:
+                db.execute("ALTER TABLE invest_issuer_event ADD COLUMN source_time TEXT")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=10)
@@ -62,6 +64,10 @@ class InvestMarket:
             for candle in client.get_daily_candles(instrument, first, last):
                 if first <= candle["time"] <= last:
                     candles[candle["time"]] = candle
+        events_start = start
+        if instrument["kind"] == "share":
+            events_start = (datetime.fromisoformat(start) - timedelta(days=60)).isoformat(timespec="microseconds")
+        for first, last in time_windows(events_start, end):
             events.extend(client.get_issuer_events(instrument, first, last))
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -70,9 +76,10 @@ class InvestMarket:
             db.executemany("""INSERT INTO invest_candle VALUES (?,?,?)
                 ON CONFLICT(uid,occurred) DO UPDATE SET payload=excluded.payload""",
                            ((uid, at, to_payload(item)) for at, item in candles.items()))
-            db.execute("DELETE FROM invest_issuer_event WHERE uid=? AND occurred BETWEEN ? AND ?", (uid, start, end))
-            db.executemany("INSERT OR IGNORE INTO invest_issuer_event VALUES (?,?,?)",
-                           ((uid, item["time"], to_payload(item)) for item in events if start <= item["time"] <= end))
+            db.execute("DELETE FROM invest_issuer_event WHERE uid=? AND source_time BETWEEN ? AND ?",
+                       (uid, events_start, end))
+            db.executemany("""INSERT OR IGNORE INTO invest_issuer_event (uid,occurred,source_time,payload)
+                VALUES (?,?,?,?)""", ((uid, item["time"], item.get("sourceTime"), to_payload(item)) for item in events))
         return self.get_market_data(uid, start, end)
 
     def get_market_data(self, uid, start, end):
