@@ -14,11 +14,13 @@ from openai_subscription_research import (
     ResearchError,
     clean_merchant,
     parse_response,
+    public_merchant,
 )
 from subscription_ai import (
     SubscriptionAI,
     apply_candidate_result,
     claim_candidate,
+    current_candidate,
     enqueue_pending,
     model_result,
 )
@@ -31,6 +33,13 @@ OFFER = {"service":"Spotify Premium", "amount":"10.99", "currency":"USD", "caden
          "unrestricted":True}
 EVIDENCE = {"kind":"subscription", "service":"Spotify Premium", "category":"Музыка", "reason":"Опубликован ежемесячный тариф.",
             "ambiguous":False, "identified":True, "plans":[OFFER], "sources":[PUBLIC_URL]}
+
+
+def model_input(amount, currency):
+    return {"amount":amount, "currency":currency, "cadence":"месяц", "series":{
+        "category":None, "mcc":None, "debit_count":2, "distinct_days":2, "interval_days":[31],
+        "amount_change":{"pattern":"fixed", "min_minor":amount, "max_minor":amount},
+    }}
 
 
 class CandidateAITests(unittest.TestCase):
@@ -59,13 +68,32 @@ class CandidateAITests(unittest.TestCase):
             self.db.execute("BEGIN IMMEDIATE")
             return enqueue_pending(self.db)
 
+    def test_recognizes_public_platform_and_strips_only_supported_carrier_suffix(self):
+        self.assertEqual(public_merchant("Oto*Tribute.Sg"), "Tribute")
+        self.assertEqual(public_merchant("Boosty.to"), "Boosty")
+        self.assertEqual(public_merchant("Билайн +7 (900) 000-00-00"), "Билайн")
+        self.assertIsNone(public_merchant("Билайн клиент Иван Иванов"))
+        self.assertIsNone(public_merchant("Мобайл"))
+
+    def test_candidate_context_whitelists_category_and_summarizes_eligible_history(self):
+        row={"status":None,"manual":False,"label":"Boosty.to","detected":"месяц"}
+        common={"status":"Ок","bankKind":"purchase","posted":"2026-11-01","inAnalytics":True,
+                "bankCategory":"Цифровые товары","category":"ПЕРСОНАЛЬНАЯ ПОМЕТКА","currency":"RUB","mcc":"5817"}
+        payments=[common | {"date":"2026-09-01","cents":-89900}, common | {"date":"2026-09-01","cents":-89900},
+                  common | {"date":"2026-10-01","cents":-99900},common | {"date":"2026-11-01","cents":-99900},
+                  common | {"date":"2026-12-01","cents":-99900,"status":"Отказ"}]
+        result=current_candidate(row,payments)["observed"]
+        self.assertEqual(result["series"],{"category":"Цифровые товары","mcc":"5817","debit_count":4,
+            "distinct_days":3,"interval_days":[30,31],"amount_change":{"pattern":"varied","min_minor":89900,"max_minor":99900}})
+        self.assertNotIn("ПЕРСОНАЛЬНАЯ", json.dumps(result,ensure_ascii=False))
+
     def test_all_eligible_candidates_get_a_model_verdict(self):
         self.add_series("unknown", "DEMO PRIVATE LABEL 00123", cents=-37900,currency="RUB")
         self.provider.return_value = {"kind":"recurring", "reason":"Повторяющийся платёж за услугу.",
                                       "service":"", "category":"Услуги", "sources":[]}
         self.assertEqual(self.enqueue(), 1)
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with(None, {"amount":37900, "currency":"RUB", "cadence":"месяц"})
+        self.provider.assert_called_once_with(None, model_input(37900, "RUB"))
         reviewed=subscription_review(self.db, "unknown")
         self.assertEqual((reviewed["kind"], reviewed["status"], reviewed["decisionSource"]), ("recurring", "rejected", "ai"))
 
@@ -74,12 +102,16 @@ class CandidateAITests(unittest.TestCase):
             "text":json.dumps({"kind":"unknown", "reason":"Недостаточно признаков.", "service":"", "category":""})}]}]}
         opener=MagicMock()
         opener.open.return_value.__enter__.return_value.read.return_value=json.dumps(root).encode()
-        verdict=OpenAIResearch("sk-synthetic",opener=opener).review_candidate(None,{"amount":37900,"currency":"RUB","cadence":"месяц"})
+        context=model_input(37900,"RUB")
+        context["series"].update(category="ЛИЧНАЯ ЗАМЕТКА",mcc="5817")
+        verdict=OpenAIResearch("sk-synthetic",opener=opener).review_candidate(None,context)
         self.assertEqual(verdict["kind"],"unknown")
         payload=json.loads(opener.open.call_args.args[0].data)
         self.assertEqual((payload["model"],payload["reasoning"],payload["store"]),("gpt-6.2-sol",{"effort":"medium"},False))
         self.assertNotIn("tools",payload)
         self.assertEqual(json.loads(payload["input"])["payment"],{"amount":"379.00","currency":"RUB","cadence":"месяц"})
+        self.assertEqual(json.loads(payload["input"])["series"],{"category":None,"mcc":"5817","debit_count":2,
+            "distinct_days":2,"interval_days":[31],"amount_change":{"pattern":"fixed","min":"379.00","max":"379.00"}})
 
     def test_plain_purchase_does_not_create_outbound_request(self):
         self.add_payment("An ordinary grocery shop")
@@ -91,7 +123,7 @@ class CandidateAITests(unittest.TestCase):
         self.add_series("private-id", "SPOTIFY AB")
         self.assertEqual(self.enqueue(), 1)
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with("Spotify", {"amount":1099,"currency":"USD","cadence":"месяц"})
+        self.provider.assert_called_once_with("Spotify", model_input(1099, "USD"))
         row = subscription_review(self.db, "private-id")
         self.assertEqual((row["kind"], row["decisionSource"], row["status"]), ("subscription", "ai", "confirmed"))
 
@@ -100,7 +132,7 @@ class CandidateAITests(unittest.TestCase):
         self.provider.return_value = EVIDENCE | {"kind":"unknown", "reason":"Нужен продавец.", "sources":[]}
         self.enqueue()
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with(None, {"amount":1099,"currency":"USD","cadence":"месяц"})
+        self.provider.assert_called_once_with(None, model_input(1099, "USD"))
         review = subscription_review(self.db, "unknown")["ai"]
         self.assertEqual(review["reason"], "model_uncertain")
 

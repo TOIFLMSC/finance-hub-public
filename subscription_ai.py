@@ -6,7 +6,8 @@ import logging
 import sqlite3
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from itertools import pairwise
 from uuid import uuid4
 
 from openai_subscription_research import (
@@ -14,6 +15,8 @@ from openai_subscription_research import (
     ResearchError,
     clean_merchant,
     public_merchant,
+    safe_bank_category,
+    safe_mcc,
     source_url,
 )
 
@@ -40,6 +43,24 @@ def merchant_labels_enabled(db):
     return bool(row and row[0])
 
 
+def series_context(paid):
+    latest = paid[-1]
+    days = sorted({date.fromisoformat(payment["date"]) for payment in paid})
+    amounts = {-payment["cents"] for payment in paid}
+    same_currency = all(payment["currency"] == latest["currency"] for payment in paid)
+    codes = {code for payment in paid if (code := safe_mcc(payment.get("mcc"))) is not None}
+    return {"category":safe_bank_category(latest.get("bankCategory") or latest["category"]),
+            "mcc":next(iter(codes)) if len(codes) == 1 else None,
+            "debit_count":len(paid), "distinct_days":len(days),
+            "interval_days":[(current - previous).days for previous, current in pairwise(days[-13:])],
+            "amount_change":{"pattern":("fixed" if len(amounts) == 1 else "varied") if same_currency else "mixed_currency",
+                             "min_minor":min(amounts) if same_currency else None, "max_minor":max(amounts) if same_currency else None}}
+
+
+def feature_hash(fields):
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
 def current_candidate(row, payments, *, allow_clean_labels=False):
     from subscription_forecast import paid_rows
 
@@ -52,9 +73,9 @@ def current_candidate(row, payments, *, allow_clean_labels=False):
     if merchant is None and allow_clean_labels:
         merchant = clean_merchant(row["label"])
     latest = paid[-1]
-    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"]}
-    feature_fields = [2, merchant, observed]
-    feature = hashlib.sha256(json.dumps(feature_fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
+                "series":series_context(paid)}
+    feature = feature_hash([3, merchant, observed])
     return {"merchant":merchant, "feature":feature, "observed":observed}
 
 
@@ -169,20 +190,22 @@ def apply_candidate_result(db, job, evidence):
     return save_candidate_result(db, job, result=result)
 
 
-def legacy_decision(item, row, jobs):
+def legacy_decision(item, row, jobs, *, allow_clean_labels):
     from subscription_forecast import paid_rows
 
     paid = paid_rows(item["payments"])
     latest = paid[-1]
-    merchant = public_merchant(row["label"])
-    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
-                "count":min(2, len({payment["date"] for payment in paid})),
-                "uniform":all((public_merchant(payment["label"]), payment["currency"], payment["cents"])
-                              == (merchant, latest["currency"], latest["cents"]) for payment in paid)}
-    fields = [1, merchant, row["confidence"], observed]
-    feature = hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    prior = jobs.get((item["id"], feature))
-    return prior if prior is not None and prior["state"] == "determined" else None
+    merchant = public_merchant(row["label"], legacy=True)
+    v2_merchant = merchant or (clean_merchant(row["label"]) if allow_clean_labels else None)
+    observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"]}
+    v2 = jobs.get((item["id"], feature_hash([2, v2_merchant, observed])))
+    if v2 is not None and v2["state"] == "determined":
+        return v2
+    v1_observed = observed | {"count":min(2, len({payment["date"] for payment in paid})),
+        "uniform":all((public_merchant(payment["label"], legacy=True), payment["currency"], payment["cents"])
+                      == (merchant, latest["currency"], latest["cents"]) for payment in paid)}
+    v1 = jobs.get((item["id"], feature_hash([1, merchant, row["confidence"], v1_observed])))
+    return v1 if v1 is not None and v1["state"] == "determined" else None
 
 
 def decorate_candidate(item, row, jobs, *, allow_clean_labels=False):
@@ -192,7 +215,7 @@ def decorate_candidate(item, row, jobs, *, allow_clean_labels=False):
     job = jobs.get((item["id"], candidate["feature"]))
     refresh_state = job["state"] if job is not None else None
     if refresh_state in {None, "queued", "running", "unavailable", "obsolete"}:
-        prior = legacy_decision(item, row, jobs)
+        prior = legacy_decision(item, row, jobs, allow_clean_labels=allow_clean_labels)
         if prior is not None:
             job = prior
         else:

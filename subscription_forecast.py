@@ -36,17 +36,17 @@ def initialize_subscription_review(db):
 
 def linked_payments(db, key=None):
     query = """SELECT link.seq,o.id,o.occurred,o.account,o.merchant,o.category,o.cents,o.currency,o.status,
-                       e.posted,e.kind,e.original,o.in_analytics
+                       e.posted,e.kind,e.original,o.in_analytics,e.mcc
                FROM link JOIN operation o ON o.id=link.op LEFT JOIN spending_bank_evidence e ON e.operation=o.id"""
     params = (key,) if key is not None else ()
     if params:
         query += " WHERE link.seq=?"
     query += " ORDER BY o.occurred,o.id"
     payments = defaultdict(list)
-    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind, original, included in db.execute(query, params):
+    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind, original, included, mcc in db.execute(query, params):
         payments[series].append({"id":identifier, "date":when[:10], "account":account, "label":merchant, "category":category,
                                  "cents":value, "currency":currency, "status":status, "posted":posted, "bankKind":kind,
-                                 "bankCategory":original, "inAnalytics":bool(included)})
+                                 "bankCategory":original, "inAnalytics":bool(included), "mcc":mcc})
     return payments
 
 
