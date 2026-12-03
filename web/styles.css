@@ -51,6 +51,8 @@ aside .local{color:#c0cfc7}
 .invest-facts dd{margin:0;overflow-wrap:anywhere}
 .invest-table{max-width:100%;overflow:auto}
 .invest-table table{min-width:530px}
+.invest-journal-filters{margin-top:14px}
+.invest-journal-filters input{width:151px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--ink);font:inherit;font-size:14px}
 @media(max-width:1000px){.invest-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:650px){
   .topbar{position:static;min-height:0;justify-content:space-between;gap:5px;padding:9px 10px}

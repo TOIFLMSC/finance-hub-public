@@ -12,16 +12,19 @@ import warnings
 import webbrowser
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
+from invest_client import InvestError, utc_text
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "private-data"
 DB = DATA / "finance-hub.sqlite3"
+MOSCOW = timezone(timedelta(hours=3))
 STATUSES = {"candidate", "confirmed", "review", "rejected"}
 BANK_HEADERS = {"Дата операции", "Имя счёта", "Описание", "Категория по-умолчанию",
                 "Ваша категория", "Валюта операции", "Сумма операции", "Статус", "Учёт в аналитике"}
@@ -35,6 +38,7 @@ BRIDGE_ORIGIN = "chrome-extension://okhhdacjcbflagpdpgdplaolnnafbopo"
 STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
+          "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
           "/styles.css": ("web/styles.css", "text/css; charset=utf-8")}
 
 
@@ -171,11 +175,28 @@ def set_decision(db, key, status):
                    (key, status))
 
 
+def invest_period(parameters, zone=MOSCOW):
+    today = datetime.now(MOSCOW).date()
+    first = date.fromisoformat(parameters.get("from") or today.replace(day=1).isoformat())
+    last = date.fromisoformat(parameters.get("to") or today.isoformat())
+    if first > last:
+        raise ValueError("Неверный период")
+    return (utc_text(datetime.combine(first, time.min, zone).isoformat()),
+            utc_text(datetime.combine(last, time.max, zone).isoformat()))
+
+
+def invest_query(query):
+    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+    if any(len(value) != 1 or len(value[0]) > 160 for value in fields.values()):
+        raise ValueError("Неверные параметры")
+    return {key: value[0] for key, value in fields.items()}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, code, payload, mime="application/json; charset=utf-8"):
+    def reply(self, code, payload, mime="application/json; charset=utf-8", *, download=None):
         body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", mime)
@@ -183,6 +204,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if download:
+            self.send_header("Content-Disposition", 'attachment; filename="' + download + '"')
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
@@ -213,6 +236,9 @@ class Handler(BaseHTTPRequestHandler):
             target = urlsplit(self.path)
             if target.path == "/api/invest/overview" and not target.query:
                 return self.reply(200, self.server.invest.overview())
+            if target.path in {"/api/invest/operations", "/api/invest/operations.csv",
+                               "/api/invest/market", "/api/invest/report"}:
+                return self.read_investment_history(target.path, invest_query(target.query))
             if target.path != "/api/invest/portfolio":
                 return self.reply(404, {})
             query = parse_qs(target.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
@@ -221,10 +247,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "Укажите один брокерский счёт"})
             detail = self.server.invest.portfolio(account[0])
             return self.reply(200, detail) if detail is not None else self.reply(404, {})
-        except ValueError:
+        except (ValueError, OverflowError):
             return self.reply(400, {"error": "Проверьте параметры запроса"})
+        except InvestError as error:
+            return self.reply(400, {"error": error.code})
         except sqlite3.Error:
             return self.reply(503, {"error": "Инвестиционный снимок временно недоступен"})
+
+    def read_investment_history(self, path, query):
+        history = self.server.invest_history
+        start, end = invest_period(query, UTC if path == "/api/invest/report" else MOSCOW)
+        account = query.get("account") or None
+        instrument = query.get("instrument") or None
+        if path == "/api/invest/report":
+            if not account:
+                return self.reply(400, {"error": "Укажите брокерский счёт"})
+            return self.reply(200, history.market.report(account, start, end) | {"refresh": history.status("report")})
+        if path == "/api/invest/market":
+            if not instrument:
+                return self.reply(400, {"error": "Укажите инструмент"})
+            result = history.market.get_market_data(instrument, start, end)
+            return self.reply(200, result | {"refresh": history.status("market")})
+        filters = {"instrument": instrument, "kind": query.get("kind"), "state": query.get("state")}
+        if path.endswith(".csv"):
+            return self.reply(200, history.ledger.operations_csv(account, start, end, **filters),
+                              "text/csv; charset=utf-8", download="finance-hub-operations.csv")
+        page = int(query.get("page") or 1)
+        result = history.ledger.get_operations(account, start, end, page=page, **filters)
+        return self.reply(200, result | {"refresh": history.status("operations")})
 
     def do_POST(self):
         if not self.valid_host():
@@ -251,6 +301,8 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError:
                 return self.reply(503, {"error": "Обновление временно недоступно"})
             return self.reply(202 if job["jobId"] else 409, job)
+        if self.path in {"/api/invest/operations/refresh", "/api/invest/market", "/api/invest/report"}:
+            return self.request_investment_history()
         if self.path != "/api/decision":
             return self.reply(404, {})
         try:
@@ -265,6 +317,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503, {"error": "Не удалось сохранить решение. Повторите попытку."})
         self.reply(200, {"saved": True})
 
+    def request_investment_history(self):
+        try:
+            data = self.read_json(2048)
+            if any(not isinstance(value, str) or len(value) > 160 for value in data.values()):
+                raise ValueError("Проверьте параметры истории")
+            history = self.server.invest_history
+            account = data.get("account") or None
+            if self.path == "/api/invest/operations/refresh":
+                return self.reply(202, history.request_operations(account))
+            start, end = invest_period(data, UTC if self.path == "/api/invest/report" else MOSCOW)
+            window = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            if self.path == "/api/invest/report" and account and window < timedelta(days=31):
+                return self.reply(202, history.request_report(account, start, end))
+            if self.path == "/api/invest/market" and data.get("instrument") and window < timedelta(days=366):
+                return self.reply(202, history.request_market(data["instrument"], start, end))
+        except (ValueError, OverflowError, InvestError):
+            pass
+        return self.reply(400, {"error": "Проверьте счёт, инструмент и выбранный период"})
+
     def read_json(self, limit):
         size = int(self.headers.get("Content-Length", "0"))
         if not 0 < size <= limit or self.headers.get_content_type() != "application/json":
@@ -276,8 +347,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    from invest_client import InvestClient, InvestError
+    from invest_client import InvestClient
     from invest_credentials import TOKEN_FILENAME, configure_token, load_token
+    from invest_history import InvestHistory
+    from invest_ledger import InvestLedger
+    from invest_market import InvestMarket
     from invest_store import InvestStore
     from invest_sync import InvestSync
     from sync_service import SyncService
@@ -347,6 +421,7 @@ def main():
             return make_invest_client(token) if token else None
 
         server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
+        server.invest_history = InvestHistory(InvestLedger(args.database), InvestMarket(args.database), client_factory)
         try:
             if token_path.is_file():
                 server.invest.request_refresh()
@@ -355,6 +430,7 @@ def main():
                 webbrowser.open(url)
             server.serve_forever()
         finally:
+            server.invest_history.close()
             server.invest.close()
 
 

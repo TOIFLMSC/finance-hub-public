@@ -1,0 +1,72 @@
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import Mock
+from urllib.error import HTTPError
+
+from invest_client import InvestClient, InvestError
+from invest_market import InvestMarket
+
+START = "2026-06-01T00:00:00Z"
+END = "2026-06-30T23:59:59Z"
+
+
+class InvestmentMarketTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.market = InvestMarket(Path(directory.name) / "market.sqlite3")
+        self.client = InvestClient("synthetic", opener=Mock())
+
+    def test_generic_grpc_code_with_documented_pending_message_is_retryable(self):
+        body = b'{"code":3,"message":"Task not completed yet, please try again later"}'
+        self.client.opener.open.side_effect = HTTPError("https://example.invalid", 400, "", {}, BytesIO(body))
+        with self.assertRaises(InvestError) as result:
+            self.client.read_report("synthetic")
+        self.assertEqual(result.exception.code, "report_pending")
+
+    def test_closed_candles_and_dated_events_are_saved_with_units(self):
+        self.client._post = Mock(side_effect=[
+            {"instrument":{"uid":"asset", "ticker":"DEMO", "name":"Synthetic", "instrumentType":"bond",
+                           "currency":"rub", "nominal":{"units":"1000", "currency":"rub"}}},
+            {"priceCurrency":"rub","candles":[
+                {"time":"2026-06-10T00:00:00Z","close":{"units":"102","nano":100000000},"isComplete":True},
+                {"time":"2026-06-11T00:00:00Z","close":{"units":"103"},"isComplete":False},
+            ]},
+            {"events":[{"couponDate":"2026-06-16T00:00:00Z","payOneBond":{"units":"50","currency":"rub"}}]},
+        ])
+        result = self.market.refresh(self.client, "asset", START, END)
+        self.assertEqual(result["instrument"]["id"], "asset")
+        self.assertEqual(result["candles"][0]["close"], "102.1")
+        self.assertEqual(result["candles"][0]["unit"], "points")
+        self.assertEqual(len(result["candles"]), 1)
+        self.assertEqual(result["events"][0]["amount"]["value"], "50")
+        self.assertEqual(self.market.get_market_data("asset", START, END), result)
+
+    def test_report_keeps_task_when_bank_is_pending_and_verifies_pages(self):
+        self.client._post = Mock(side_effect=[
+            {"generateBrokerReportResponse":{"taskId":"synthetic-task"}},
+            InvestError("report_pending"),
+            {"getBrokerReportResponse":{"taskId":"synthetic-task","page":0,"pagesCount":2,"itemsCount":2,
+                                        "brokerReport":[{"tradeId":"first"}]}},
+            {"getBrokerReportResponse":{"taskId":"synthetic-task","page":1,"pagesCount":2,"itemsCount":2,
+                                        "brokerReport":[{"tradeId":"second"}]}},
+        ])
+        first = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual(first["state"], "pending")
+        second = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual(second["state"], "ready")
+        self.assertEqual([request.args[1].keys() for request in self.client._post.call_args_list],
+                         [{"generateBrokerReportRequest"}, {"getBrokerReportRequest"},
+                          {"getBrokerReportRequest"}, {"getBrokerReportRequest"}])
+        self.assertEqual([row["tradeId"] for row in second["rows"]], ["first", "second"])
+
+    def test_report_rejects_repeated_response_page(self):
+        page = {"getBrokerReportResponse":{"page":1,"pagesCount":2,"itemsCount":2,
+                                           "brokerReport":[{"tradeId":"first"}]}}
+        self.client._post = Mock(side_effect=[{"generateBrokerReportResponse":{"taskId":"task"}}, page, page])
+        result = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(result["reason"], "report_page_mismatch")
+        self.assertEqual(result["rows"], [])

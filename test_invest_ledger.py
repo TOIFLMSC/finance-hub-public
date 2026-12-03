@@ -1,0 +1,97 @@
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import Mock
+
+from invest_client import READ_ONLY, Account, InvestClient, OperationWindow
+from invest_history import InvestHistory
+from invest_ledger import InvestLedger
+
+START = "2026-06-01T00:00:00Z"
+END = "2026-06-30T23:59:59Z"
+WHEN = "2026-06-12T09:30:12Z"
+
+
+def operation(remote_id, *, kind="OPERATION_TYPE_BUY", state="OPERATION_STATE_EXECUTED",
+              parent=None, payment="-100", commission=None, timestamp=WHEN):
+    result = {"id":remote_id, "brokerAccountId":"demo", "type":kind, "state":state,
+              "date":timestamp, "instrumentUid":"asset", "payment":{"units":payment, "currency":"rub"}}
+    if parent is not None:
+        result["parentOperationId"] = parent
+    if commission is not None:
+        result["commission"] = {"units":commission, "currency":"rub"}
+    return result
+
+
+class InvestmentJournalTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.ledger = InvestLedger(Path(directory.name) / "journal.sqlite3")
+        self.client = InvestClient("synthetic", opener=Mock())
+
+    def read_window(self, pages, *, limit=3):
+        self.client._post = Mock(side_effect=pages)
+        return self.client.fetch_operations("demo", START, END, limit=limit)
+
+    def test_cursor_replay_preserves_economic_multiplicity(self):
+        initial = self.read_window([
+            {"items":[operation("first")], "hasNext":True, "nextCursor":"opaque-2"},
+            {"items":[operation("second")], "hasNext":False, "nextCursor":"unused"},
+        ])
+        self.assertEqual(self.client._post.call_args_list[-1].args[1]["cursor"], "opaque-2")
+        self.assertEqual(self.ledger.merge("demo", initial).inserted, 2)
+        before = self.ledger.get_operations("demo", START, END)["rows"]
+        replay = self.read_window([{"items":[operation("second"), operation("reissued")]}], limit=71)
+        self.assertEqual(self.ledger.merge("demo", replay).inserted, 0)
+        after = self.ledger.get_operations("demo", START, END)["rows"]
+        self.assertEqual(sorted(row["key"] for row in after), sorted(row["key"] for row in before))
+        self.assertEqual(sorted(row["id"] for row in after), ["reissued", "second"])
+
+    def test_incomplete_window_keeps_history(self):
+        initial = self.read_window([{"items":[operation("first")]}])
+        self.ledger.merge("demo", initial)
+        incomplete = self.read_window([
+            {"items":[operation("new")], "hasNext":True, "nextCursor":"same"},
+            {"items":[], "hasNext":True, "nextCursor":"same"},
+        ])
+        self.assertEqual(incomplete.error, "repeated_cursor")
+        self.assertEqual(self.ledger.merge("demo", incomplete).state, "incomplete")
+        self.assertEqual([row["id"] for row in self.ledger.get_operations("demo", START, END)["rows"]], ["first"])
+        self.assertEqual(len(self.ledger.get_operations("demo", START, END)["coverage"]), 1)
+        missing_old = OperationWindow(START, END, ())
+        self.assertEqual(self.ledger.merge("demo", missing_old).state, "incomplete")
+        self.assertEqual(len(self.ledger.get_operations("demo", START, END)["rows"]), 1)
+
+    def test_closed_account_has_journal_and_commission_is_not_counted_twice(self):
+        rows = [
+            operation("buy", commission="-3"),
+            operation("fee", kind="OPERATION_TYPE_BROKER_FEE", payment="-3", parent="buy"),
+            operation("canceled", state="OPERATION_STATE_CANCELED", payment="0"),
+        ]
+        self.ledger.merge("demo", self.read_window([{"items":rows}]))
+        result = self.ledger.get_operations("demo", START, END)
+        self.assertEqual(result["total"], 3)
+        fee = next(row for row in result["rows"] if row["id"] == "fee")
+        self.assertTrue(fee["commissionDuplicate"])
+        canceled = self.ledger.get_operations("demo", START, END, state="OPERATION_STATE_CANCELED")
+        self.assertEqual([row["id"] for row in canceled["rows"]], ["canceled"])
+        csv = self.ledger.operations_csv("demo", START, END, state="OPERATION_STATE_CANCELED").decode("utf-8-sig")
+        self.assertIn("canceled", csv)
+        self.assertNotIn("OPERATION_TYPE_BROKER_FEE", csv)
+
+    def test_archived_history_uses_dates_of_the_closed_account(self):
+        self.client.get_accounts = Mock(return_value=[
+            Account("demo", "Synthetic archive", "ACCOUNT_TYPE_TINKOFF_IIS", "ACCOUNT_STATUS_CLOSED",
+                    READ_ONLY, START, END),
+        ])
+        self.client._post = Mock(return_value={"items":[operation("archived")]})
+        service = InvestHistory(self.ledger, Mock(), lambda: self.client,
+                                clock=lambda: datetime(2026, 7, 5, tzinfo=UTC))
+        self.addCleanup(service.close)
+        self.assertEqual(service._load_operations(self.client, "demo")["state"], "ready")
+        sent = self.client._post.call_args.args[1]
+        self.assertEqual(sent["to"], "2026-06-30T23:59:59.000000+00:00")
+        self.assertEqual(sent["from"], "2026-06-01T00:00:00.000000+00:00")
+        self.assertEqual(self.ledger.get_operations("demo", START, END)["total"], 1)
