@@ -1,5 +1,6 @@
 import io
 import json
+import sqlite3
 import ssl
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from invest_client import InvestClient, InvestError, money
+from invest_client import Account, InvestClient, InvestError, money
 from invest_credentials import configure_token, dpapi, load_token
 
 
@@ -71,14 +72,32 @@ class ClientTests(unittest.TestCase):
                     client = InvestClient("synthetic", opener=Mock())
                     client.opener.open.return_value = io.BytesIO(json.dumps({"accounts": claims}).encode())
                     protect = Mock(return_value=b"new-encrypted-blob")
-                    with self.assertRaises(InvestError):
+                    with (patch("invest_credentials.load_token", return_value="previous"),
+                          self.assertRaises(InvestError)):
                         configure_token(path, "synthetic", client_factory=Mock(return_value=client), protect=protect)
                     self.assertEqual(path.read_bytes(), b"previous-encrypted-blob")
                     protect.assert_not_called()
             client = InvestClient("synthetic", opener=Mock())
             client.opener.open.return_value = io.BytesIO(json.dumps({"accounts": [account()]}).encode())
-            configure_token(path, "synthetic", client_factory=lambda _: client, protect=lambda _: b"ciphertext")
+            with patch("invest_credentials.load_token", return_value="previous"):
+                configure_token(path, "synthetic", client_factory=lambda _: client, protect=lambda _: b"ciphertext")
             self.assertEqual(path.read_bytes(), b"ciphertext")
+
+    def test_key_configuration_never_replaces_sqlite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ledger.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE decision (status TEXT)")
+            db.close()
+            original = path.read_bytes()
+            client = Mock()
+            client.get_accounts.return_value = [
+                Account("sample", "Sample", "ACCOUNT_TYPE_TINKOFF", "ACCOUNT_STATUS_OPEN",
+                        "ACCOUNT_ACCESS_LEVEL_READ_ONLY"),
+            ]
+            with self.assertRaises(InvestError):
+                configure_token(path, "synthetic", client_factory=lambda _: client, protect=lambda _: b"encrypted")
+            self.assertEqual(path.read_bytes(), original)
 
     @unittest.skipUnless(sys.platform == "win32", "DPAPI is available on Windows")
     def test_dpapi_round_trip_uses_encrypted_file(self):

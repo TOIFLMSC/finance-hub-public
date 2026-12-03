@@ -300,6 +300,8 @@ def main():
     if args.configure_invest:
         if args.import_bank is not None or args.import_candidates is not None:
             parser.error("Настройку инвестиций и импорт CSV запускайте отдельными командами")
+        if args.invest_token_file is not None or args.database.resolve() == token_path.resolve():
+            parser.error("Настройка записывает ключ рядом с базой. --invest-token-file применяется только при запуске")
         if sys.platform != "win32":
             parser.exit(1, "Хранилище ключа доступно в Windows. Раздел трат запускается без ключа.\n")
         try:
