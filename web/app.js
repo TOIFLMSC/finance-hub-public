@@ -117,10 +117,14 @@ function render() {
 }
 
 async function updateSpending() {
-  const hash = location.hash;
+  let hash = location.hash;
   const route = investments.readRoute(hash);
   if (!spendingUI || !route.section.startsWith("spend") || dialog.open || spendingPending === hash) return;
   const selection = spendingUI.filters(hash, spendFilters);
+  if (!hash.includes("?") && window.history) {
+    hash = spendingUI.link(route.section, selection);
+    window.history.replaceState(null, "", hash);
+  }
   const request = ++spendRequest;
   spendingPending = hash;
   const params = spendingUI.query(selection);
@@ -157,6 +161,27 @@ async function showOperation(id, insideDialog = false) {
     if (!dialog.open) dialog.showModal();
   } catch {
     notice.textContent = "Не удалось открыть операцию.";
+  }
+}
+
+async function searchRefundPurchase() {
+  const row = openedOperation;
+  const input = byId("spending-refund-search");
+  const select = dialog.querySelector("select[name=refundOf]");
+  if (!row || !input || !select) return;
+  const term = input.value;
+  const request = ++spendOperationRequest;
+  try {
+    const response = await fetch(`/api/spend/operation?id=${encodeURIComponent(row.id)}&q=${encodeURIComponent(term)}`);
+    if (!response.ok) throw Error("Не удалось найти покупки.");
+    const result = await response.json();
+    if (!dialog.open || openedOperation !== row || request !== spendOperationRequest) return;
+    select.innerHTML = spendingUI.refundOptions(result, select.value, select.selectedOptions[0]?.textContent);
+    byId("spending-edit-status").textContent = result.refundCandidates.length ? "" : "Подходящих покупок не найдено.";
+  } catch {
+    if (dialog.open && openedOperation === row && request === spendOperationRequest) {
+      byId("spending-edit-status").textContent = "Не удалось найти покупки.";
+    }
   }
 }
 
@@ -468,6 +493,7 @@ document.addEventListener("click",e=>{
   if(!b)return;
   const d=b.dataset;
   if(b.id==="close")dialog.close();
+  else if(b.id==="spending-refund-find")searchRefundPurchase();
   else if(d.spendOperation)showOperation(d.spendOperation, Boolean(b.closest("dialog")));
   else if(d.investAsset!==undefined){
     const position = investState.portfolio?.positions?.[Number(d.investAsset)];
@@ -497,6 +523,12 @@ document.addEventListener("click",e=>{
   else if(d.series)showSeries(d.series);
   else if(d.status)saveDecision(d.status);
   else if(d.queue){queue=d.queue;render();view.querySelector('[data-queue="'+queue+'"]').focus();}
+});
+document.addEventListener("keydown", event => {
+  if (event.target.id === "spending-refund-search" && event.key === "Enter") {
+    event.preventDefault();
+    searchRefundPurchase();
+  }
 });
 document.addEventListener("submit", event => {
   if (event.target.id === "spending-filters") {

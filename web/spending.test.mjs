@@ -30,6 +30,13 @@ test("drilldown retains both dates, currency, account and selected category", ()
   assert.match(render({section:"spend"}, {selection, summary}, 2), /#spend\/operations\?[^" ]*category=Music\+%26\+media/);
 });
 
+test("an explicit all-accounts URL overrides an earlier single-account selection", () => {
+  const path = link("spend", {...selection, account:""});
+  assert.match(path, /[?&]account=/);
+  assert.equal(filters(path, selection).account, "");
+  assert.equal(filters(path, {start:"2026-11-07",end:"2026-11-07"}).start, selection.start);
+});
+
 test("refund detail keeps original and local categories and a known linked purchase", () => {
   const markup = operationDetails({id:2, merchant:"<shop>", account:"Card", kind:"refund", status:"Ок", currency:"RUB", cents:300,
     category:"Local", bankCategory:"Досуг", localCategory:"Local", refundOf:1, refundCandidates:[

@@ -21,9 +21,10 @@ globalThis.financeSpending = (() => {
 
   function filters(hash, remembered = {}, now = new Date()) {
     const today = moscow.format(now);
-    const result = {start:today.slice(0, 7) + "-01", end:today, currency:"RUB", mode:"all",
-      ...remembered, category:"", merchant:"", kind:"", status:"", q:"", page:"1"};
     const encoded = hash.split("?")[1];
+    const result = {start:today.slice(0, 7) + "-01", end:today, currency:"RUB", mode:"all",
+      ...(encoded ? {} : remembered), account:"", category:"", merchant:"", kind:"", status:"", q:"", page:"1"};
+    if (!encoded && remembered.account) result.account = remembered.account;
     if (encoded) {
       for (const [name, value] of new URLSearchParams(encoded)) if (fields.includes(name)) result[name] = value;
     }
@@ -31,7 +32,7 @@ globalThis.financeSpending = (() => {
   }
 
   function query(options) {
-    return new URLSearchParams(fields.filter(key => options[key]).map(key => [key, options[key]])).toString();
+    return new URLSearchParams(fields.filter(key => key === "account" || options[key]).map(key => [key, options[key] || ""])).toString();
   }
 
   function link(section, options) {
@@ -118,7 +119,8 @@ globalThis.financeSpending = (() => {
       ${label ? `<p class="note">${label} <a href="${escape(link("spend-operations", {...selection, category:"", merchant:"", q:"", page:"1"}))}">Снять фильтр</a></p>` : ""}
       ${data.rows.length ? `<div class="spend-table"><table><thead><tr><th>Дата</th><th>Операция</th><th>Категория</th>
         <th>Вид и статус</th><th>Сумма</th></tr></thead><tbody>${data.rows.map(row => `<tr>
-        <td>${dateLabel(row.posted || row.occurred)}${row.posted ? "" : '<small class="stack">Дата операции</small>'}</td>
+        <td>${dateLabel(selection.mode === "estimated" ? row.occurred : row.posted || row.occurred)}${row.posted && selection.mode !== "estimated"
+          ? "" : '<small class="stack">Дата операции</small>'}</td>
         <td><button class="link" type="button" data-spend-operation="${row.id}">${escape(row.merchant)}</button>
         <small class="stack">${escape(row.account)}</small></td><td>${escape(row.category || "Без категории")}</td>
         <td>${captions[row.kind] || "—"} · ${escape(row.status)}</td><td>${amount(row.cents, row.currency)}</td></tr>`).join("")}
@@ -149,12 +151,17 @@ globalThis.financeSpending = (() => {
         ${details ? ranking("Получатели в оценке списаний", estimate.merchants, selection, "merchant", "estimated") : ""}` : "");
   }
 
-  function operationDetails(row) {
+  function refundOptions(row, selectedValue = null, selectedLabel = null) {
     const describe = item => `${dateLabel(item.posted)} · ${item.merchant} · ${amount(-item.cents, item.currency)}`;
     const options = [["", "Без связи"], ...row.refundCandidates.map(item => [String(item.id), describe(item)])];
     const active = row.refundOf == null ? "" : String(row.refundOf);
     if (!options.some(item => item[0] === active)) options.push([active, row.validRefund && row.refundTarget
       ? describe(row.refundTarget) : "Текущая связь требует проверки"]);
+    if (selectedValue && selectedLabel && !options.some(item => item[0] === selectedValue)) options.push([selectedValue, selectedLabel]);
+    return selectOptions(options, selectedValue ?? active);
+  }
+
+  function operationDetails(row) {
     return `<h2 id="dialog-title">${escape(row.merchant)}</h2><p class="sub">${escape(row.account)} · ${amount(row.cents, row.currency)}</p>
       <dl class="invest-facts"><div><dt>Дата операции</dt><dd>${dateLabel(row.occurred)}</dd></div>
       <div><dt>Дата проведения</dt><dd>${dateLabel(row.posted)}</dd></div><div><dt>Вид и статус</dt><dd>${captions[row.kind] || "—"} · ${escape(row.status)}</dd></div>
@@ -163,9 +170,11 @@ globalThis.financeSpending = (() => {
       ${row.refundTarget ? `<button class="link space" type="button" data-spend-operation="${row.refundTarget.id}">Открыть связанную покупку</button>` : ""}
       <form id="spending-edit" class="space"><label>Категория в Finance Hub<input type="text" name="category" maxlength="120"
         value="${escape(row.localCategory || "")}" placeholder="${escape(row.category || "Без категории")}"></label>
-        ${row.kind === "refund" ? `<label class="space">Связанная покупка<select name="refundOf">${selectOptions(options, active)}</select></label>` : ""}
+        ${row.kind === "refund" ? `<div class="actions space"><label>Поиск покупки<input type="search" id="spending-refund-search" maxlength="160"></label>
+          <button class="light" type="button" id="spending-refund-find">Найти</button></div>
+          <label>Связанная покупка<select name="refundOf">${refundOptions(row)}</select></label>` : ""}
         <div class="actions"><button class="light" type="submit">Сохранить</button></div><p class="note" id="spending-edit-status" role="status"></p></form>`;
   }
 
-  return {filters, link, query, render, operationDetails};
+  return {filters, link, query, render, operationDetails, refundOptions};
 })();

@@ -32,7 +32,7 @@ def initialize_spending(db):
         category TEXT, refund_of INTEGER REFERENCES operation(id) ON DELETE SET NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS spending_refund_link ON spending_operation_edit(refund_of)")
     db.execute("""CREATE TABLE IF NOT EXISTS spending_receipt_scope (
-        job TEXT PRIMARY KEY REFERENCES export_receipt(job) ON DELETE CASCADE, mode TEXT NOT NULL)""")
+        job TEXT PRIMARY KEY REFERENCES export_receipt(job) ON DELETE CASCADE, mode TEXT NOT NULL, observed_at INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS spending_receipt_product (
         job TEXT NOT NULL REFERENCES spending_receipt_scope(job) ON DELETE CASCADE,
         product TEXT NOT NULL, PRIMARY KEY(job, product))""")
@@ -60,8 +60,9 @@ def save_bank_evidence(db, operation, evidence, *, clear=False):
                (operation, evidence.posted, evidence.kind, evidence.original, evidence.custom))
 
 
-def record_spending_receipt(db, job, start, end):
-    db.execute("INSERT INTO spending_receipt_scope VALUES (?, 'all_products')", (job,))
+def record_spending_receipt(db, job, start, end, requested_at=None):
+    db.execute("""INSERT INTO spending_receipt_scope SELECT job,'all_products',coalesce(?,received)
+        FROM export_receipt WHERE job=?""", (requested_at, job))
     db.execute("""INSERT INTO spending_receipt_product
         SELECT ?, account FROM operation WHERE substr(occurred,1,10) BETWEEN ? AND ? AND trim(account)<>''
         GROUP BY account""", (job, start, end))
@@ -140,25 +141,32 @@ def coverage_for(db, start, end, accounts):
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='export_receipt'").fetchone():
         return {"state":"unconfirmed", "days":0, "basis":"operation_date"}
     scoped = defaultdict(set)
-    windows = db.execute("""SELECT r.start,r.end,p.product FROM export_receipt r
-        LEFT JOIN spending_receipt_product p ON p.job=r.job WHERE r.start<=? AND r.end>=?""", (end, start))
-    for first, last, account in windows:
-        scoped[None].add((max(first, start), min(last, end)))
+    windows = db.execute("""SELECT r.start,r.end,p.product,coalesce(s.observed_at,r.received) FROM export_receipt r
+        LEFT JOIN spending_receipt_scope s ON s.job=r.job LEFT JOIN spending_receipt_product p ON p.job=r.job
+        WHERE r.start<=? AND r.end>=?""", (end, start))
+    for first, last, account, observed_at in windows:
+        full_until = (datetime.fromtimestamp(observed_at, MOSCOW).date() - timedelta(days=1)).isoformat()
+        entry = (max(first, start), min(last, end), full_until)
+        scoped[None].add(entry)
         if account is not None:
-            scoped[account].add((max(first, start), min(last, end)))
+            scoped[account].add(entry)
     lower, upper = date.fromisoformat(start), date.fromisoformat(end)
     targets = accounts or [None]
     width = (upper - lower).days + 1
     covered_days = set(range(width))
+    partly_seen = set(range(width))
     for account in targets:
         offsets = set()
-        for first, last in scoped[account]:
+        observed = set()
+        for first, last, full_until in scoped[account]:
             begin = (date.fromisoformat(first) - lower).days
-            finish = (date.fromisoformat(last) - lower).days
+            finish = (date.fromisoformat(min(last, full_until)) - lower).days
             offsets.update(range(begin, finish + 1))
+            observed.update(range(begin, (date.fromisoformat(last) - lower).days + 1))
         covered_days.intersection_update(offsets)
+        partly_seen.intersection_update(observed)
     days = len(covered_days)
-    state = "complete" if days == width else "partial" if days else "unconfirmed"
+    state = "complete" if days == width else "partial" if partly_seen else "unconfirmed"
     return {"state":state, "days":days, "basis":"operation_date"}
 
 
@@ -167,7 +175,7 @@ def public_operation(row, links):
     category_row = source or row
     return {"id":row["id"], "occurred":row["occurred"], "posted":row["posted"], "account":row["account"],
             "merchant":row["merchant"], "currency":row["currency"], "cents":row["cents"], "status":row["status"],
-            "kind":row["kind"], "category":category_row["local_category"] or category_row["category"],
+            "kind":row["kind"], "category":category_row["local_category"] or category_row["category"] or "Без категории",
             "bankCategory":row["original"], "bankCustomCategory":row["custom"], "localCategory":row["local_category"],
             "refundOf":row["refund_of"], "validRefund":source is not None}
 
@@ -204,7 +212,7 @@ def is_estimate(row, links):
     return row["cents"] < 0 and possible and is_uncertain(row, links)
 
 
-def spending_operation(db, operation_id):
+def spending_operation(db, operation_id, phrase=""):
     records = movements(db)
     row = records.get(operation_id)
     if row is None:
@@ -216,7 +224,9 @@ def spending_operation(db, operation_id):
     for item in records.values():
         if item["id"] != operation_id and is_refund(item, records.get(item["refund_of"])):
             used[item["refund_of"]] += item["cents"]
-    targets = [purchase for purchase in records.values() if is_refund(row, purchase) and
+    term = phrase.strip().casefold()
+    targets = [purchase for purchase in records.values() if is_refund(row, purchase) and (not term or term in " ".join(
+               (purchase["merchant"], purchase["account"], purchase["posted"], str(-purchase["cents"] / 100))).casefold()) and
                row["cents"] + used[purchase["id"]] <= -purchase["cents"]]
     targets.sort(key=lambda item: (item["merchant"] == row["merchant"], item["posted"]), reverse=True)
     return result | {"refundCandidates":[public_operation(item, links) for item in targets[:30]],
@@ -239,7 +249,7 @@ def list_spending_operations(db, filters, mode):
     query = filters.get("q", "").strip().casefold()
     if query:
         rows = [row for row in rows if query in row["merchant"].casefold()]
-    rows.sort(key=lambda row: (row["posted"] or row["occurred"], row["id"]), reverse=True)
+    rows.sort(key=lambda row: (row["occurred"] if mode == "estimated" else row["posted"] or row["occurred"], row["id"]), reverse=True)
     first = (page - 1) * 40
     return {"rows":rows[first:first + 40], "total":len(rows), "limit":40}
 
@@ -290,7 +300,7 @@ def compare_period(db, records, links, first, last, today, accounts):
     if end < first:
         return None
     previous_close = first - timedelta(days=1)
-    if first.day == 1 and end.replace(day=1) == first:
+    if first == today.replace(day=1):
         previous_first = previous_close.replace(day=1)
         width = min((end - first).days, (previous_close - previous_first).days)
         end = first + timedelta(days=width)
@@ -311,5 +321,5 @@ def spending_options(db):
     return {"accounts":[row[0] for row in db.execute("SELECT DISTINCT account FROM operation ORDER BY account")],
             "currencies":[row[0] for row in db.execute("SELECT DISTINCT currency FROM operation ORDER BY currency")],
             "statuses":[row[0] for row in db.execute("SELECT DISTINCT status FROM operation ORDER BY status")],
-            "categories":[row[0] for row in db.execute("""SELECT DISTINCT coalesce(p.category,o.category) AS category
-                FROM operation o LEFT JOIN spending_operation_edit p ON p.operation=o.id ORDER BY category""") if row[0]]}
+            "categories":[row[0] for row in db.execute("""SELECT DISTINCT coalesce(nullif(p.category,''),nullif(o.category,''),
+                'Без категории') AS category FROM operation o LEFT JOIN spending_operation_edit p ON p.operation=o.id ORDER BY category""")]}

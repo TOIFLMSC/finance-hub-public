@@ -2,7 +2,7 @@ import csv
 import io
 import tempfile
 import unittest
-from datetime import date
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 from finance_hub import connect
@@ -10,6 +10,7 @@ from ledger_sync import import_csv
 from spending import (
     list_spending_operations,
     record_spending_receipt,
+    spending_operation,
     summarize_spending,
     update_operation_details,
 )
@@ -41,9 +42,12 @@ class SpendingTests(unittest.TestCase):
         self.addCleanup(self.conn.__exit__, None, None, None)
         SyncService(path, downloads=directory.name)
 
-    def receipt(self, first, last, identity="demo"):
+    def receipt(self, first, last, identity="demo", observed=None):
+        if observed is None:
+            observed = datetime.combine(date.fromisoformat(last) + timedelta(days=1), time(), UTC)
         with self.db:
-            self.db.execute("INSERT INTO export_receipt VALUES (?,?,?,?,?,?)", (identity, 1, first, last, "demo", "{}"))
+            self.db.execute("INSERT INTO export_receipt VALUES (?,?,?,?,?,?)",
+                            (identity, int(observed.timestamp()), first, last, "demo", "{}"))
             record_spending_receipt(self.db, identity, first, last)
 
     def test_spending_refund_uses_posted_date(self):
@@ -92,12 +96,26 @@ class SpendingTests(unittest.TestCase):
         ranges = ("2026-06-01", "2026-06-06")
         first = bank_row("02.06.2026", "Демо", "-10", posted="03.06.2026")
         second = bank_row("02.06.2026", "Демо", "-10", posted="04.06.2026")
+        legacy = list(first)
+        legacy[-2] = ""
+        import_csv(self.db, bank_csv(legacy, legacy), *ranges)
         import_csv(self.db, bank_csv(first, second), *ranges)
         before = list_spending_operations(self.db, {"start":ranges[0], "end":ranges[1], "currency":"RUB"}, "all")["rows"]
         import_csv(self.db, bank_csv(second, first), *ranges)
         after = list_spending_operations(self.db, {"start":ranges[0], "end":ranges[1], "currency":"RUB"}, "all")["rows"]
         self.assertEqual(before, after)
         self.assertEqual([row["posted"] for row in after], [None, None])
+
+    def test_distinct_bank_evidence_keeps_row_ids_after_replay(self):
+        ranges = ("2026-06-01", "2026-06-06")
+        first = bank_row("02.06.2026", "Демо", "-10", posted="03.06.2026")
+        second = bank_row("02.06.2026", "Демо", "-10", posted="04.06.2026")
+        import_csv(self.db, bank_csv(first, second), *ranges)
+        query = "SELECT operation,posted FROM spending_bank_evidence ORDER BY operation"
+        before = self.db.execute(query).fetchall()
+        self.assertEqual([tuple(row) for row in before], [(1,"2026-06-03"),(2,"2026-06-04")])
+        self.assertEqual(import_csv(self.db, bank_csv(second, first), *ranges)["unchanged"], 2)
+        self.assertEqual(self.db.execute(query).fetchall(), before)
 
     def test_corrected_original_invalidates_refunds_without_erasing_links(self):
         ranges = ("2026-06-01", "2026-06-06")
@@ -122,3 +140,38 @@ class SpendingTests(unittest.TestCase):
         filters = {"start":ranges[0], "end":ranges[1], "currency":"RUB"}
         self.assertEqual([row["merchant"] for row in list_spending_operations(self.db, filters, "expenses")["rows"]], ["Комиссия"])
         self.assertEqual([row["merchant"] for row in list_spending_operations(self.db, filters, "estimated")["rows"]], ["Списание"])
+
+    def test_closed_month_uses_adjacent_equal_window(self):
+        start, end = "2026-01-10", "2026-03-31"
+        import_csv(self.db, bank_csv(bank_row("01.03.2026", "Покупка", "-8"), bank_row("31.03.2026", "Покупка", "-100")), start, end)
+        self.receipt(start, end)
+        result = summarize_spending(self.db, "2026-03-01", end, [], "RUB", today=date(2026,6,3))
+        self.assertEqual((result["comparison"]["currentEnd"], result["comparison"]["currentNet"]), (end, 10800))
+        self.assertEqual(result["comparison"]["start"], "2026-01-29")
+
+    def test_morning_receipt_does_not_confirm_full_day(self):
+        day = "2026-06-01"
+        self.receipt(day, day, observed=datetime(2026,6,1,6,tzinfo=UTC))
+        result = summarize_spending(self.db, day, day, [], "RUB", today=date(2026,6,2))
+        self.assertIsNone(result["net"])
+        self.assertIsNone(result["comparison"])
+        self.assertEqual(result["coverage"]["state"], "partial")
+        self.receipt(day, day, identity="after-close")
+        self.assertEqual(summarize_spending(self.db, day, day, [], "RUB")["net"], 0)
+
+    def test_empty_bank_categories_match_exact_category_drilldown(self):
+        source = list(bank_row("02.06.2026", "Покупка", "-8"))
+        source[3] = ""
+        start, end = "2026-06-01", "2026-06-06"
+        import_csv(self.db, bank_csv(source), start, end)
+        label = summarize_spending(self.db, start, end, [], "RUB")["categories"][0]["key"]
+        result = list_spending_operations(self.db, {"start":start, "end":end, "currency":"RUB", "category":label}, "expenses")
+        self.assertEqual(result["total"], 1)
+
+    def test_refund_search_reaches_purchases_older_than_suggested_list(self):
+        start, end = "2026-06-01", "2026-06-06"
+        candidates = [bank_row("02.06.2026", "Самая ранняя", "-8"),
+                      *[bank_row("03.06.2026", f"Демо {index}", "-10") for index in range(1,32)]]
+        import_csv(self.db, bank_csv(*candidates, bank_row("04.06.2026", "Возврат", "1", kind="Возврат")), start, end)
+        self.assertNotIn(1, [row["id"] for row in spending_operation(self.db, 33)["refundCandidates"]])
+        self.assertEqual([row["id"] for row in spending_operation(self.db, 33, "ранняя")["refundCandidates"]], [1])

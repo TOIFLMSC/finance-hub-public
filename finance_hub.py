@@ -282,9 +282,10 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("BEGIN")
                 if request.path.endswith("/operation"):
                     fields = invest_query(request.query)
-                    if fields.keys() != {"id"} or not fields["id"].isascii() or not fields["id"].isdecimal():
+                    key = fields.get("id", "")
+                    if fields.keys() - {"id", "q"} or not key.isascii() or not key.isdecimal():
                         raise ValueError("Укажите операцию")
-                    summary = spending_operation(db, int(fields["id"]))
+                    summary = spending_operation(db, int(key), fields.get("q", ""))
                 elif request.path.endswith("overview"):
                     filters = spending_query(request.query)
                     summary = summarize_spending(db, filters["start"], filters["end"], filters["accounts"], filters["currency"])

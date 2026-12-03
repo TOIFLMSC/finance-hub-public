@@ -38,9 +38,14 @@ def _parse(blob, start, end):
 
 def _merge(db, incoming, start, end):
     existing = defaultdict(list)
-    for row in db.execute(f"SELECT id, {COLUMNS} FROM operation WHERE substr(occurred,1,10) BETWEEN ? AND ? ORDER BY id",
+    columns = ",".join("o." + name for name in COLUMNS.split(", "))
+    evidence = {}
+    for row in db.execute(f"""SELECT o.id,{columns},e.posted,e.kind,e.original,e.custom FROM operation o
+                          LEFT JOIN spending_bank_evidence e ON e.operation=o.id
+                          WHERE substr(o.occurred,1,10) BETWEEN ? AND ? ORDER BY o.id""",
                           (start, end)):
-        existing[tuple(row[1:5])].append((row[0], tuple(row[5:])))
+        existing[tuple(row[1:5])].append((row[0], tuple(row[5:9])))
+        evidence[row[0]] = BankEvidence(*row[9:])
 
     if existing.keys() - incoming.keys():
         raise ValueError("В выгрузке отсутствуют известные операции. Проверьте период и выбор всех продуктов")
@@ -48,22 +53,33 @@ def _merge(db, incoming, start, end):
     counts = {"rows": sum(map(len, incoming.values())), "inserted": 0, "updated": 0, "unchanged": 0}
     for key, observations in incoming.items():
         ids = defaultdict(deque)
+        known = defaultdict(deque)
         previous = existing.get(key, [])
         multiplicity = Counter(details for _, details in previous)
         for op_id, details in previous:
             ids[details].append(op_id)
-
-        evidence_by_details = defaultdict(set)
-        for details, evidence in observations:
-            evidence_by_details[details].add(evidence)
+            known[details, evidence[op_id]].append(op_id)
 
         unmatched = []
-        for details, _ in observations:
-            if ids[details]:
-                _record_evidence(db, ids[details].popleft(), evidence_by_details[details])
+        pending = []
+        totals = Counter(observations)
+        ambiguous = {pair for pair, candidates in known.items() if len(candidates) > 1 and len(candidates) > totals[pair]}
+        for details, item in observations:
+            if known[details, item] and (details, item) not in ambiguous:
+                op_id = known[details, item].popleft()
+                ids[details].remove(op_id)
                 counts["unchanged"] += 1
             else:
-                unmatched.append(details)
+                pending.append((details, item))
+        remaining_evidence = defaultdict(set)
+        for details, item in pending:
+            remaining_evidence[details].add(item)
+        for details, item in pending:
+            if ids[details]:
+                _record_evidence(db, ids[details].popleft(), remaining_evidence[details])
+                counts["unchanged"] += 1
+            else:
+                unmatched.append((details, item))
         unresolved = [(op_id, details) for details, remaining in ids.items() for op_id in remaining]
         if unresolved:
             # An exact match leaves an unambiguous 1:1 change only if the old
@@ -72,16 +88,16 @@ def _merge(db, incoming, start, end):
                     multiplicity[unresolved[0][1]] != 1):
                 raise ValueError("Неоднозначное изменение или пропуск совпадающих операций")
             op_id, old = unresolved[0]
-            new = unmatched.pop()
+            new, item = unmatched.pop()
             if old[0] * new[0] < 0:
                 raise ValueError("Смена направления платежа требует сверки")
             db.execute("UPDATE operation SET cents=?, status=?, category=?, in_analytics=? WHERE id=?",
                        (*new, op_id))
-            _record_evidence(db, op_id, evidence_by_details[new])
+            save_bank_evidence(db, op_id, item)
             counts["updated"] += 1
-        for details in unmatched:
+        for details, item in unmatched:
             operation = db.execute(f"INSERT INTO operation ({COLUMNS}) VALUES (?,?,?,?,?,?,?,?)", (*key, *details)).lastrowid
-            _record_evidence(db, operation, evidence_by_details[details])
+            save_bank_evidence(db, operation, item)
             counts["inserted"] += 1
     return counts
 
