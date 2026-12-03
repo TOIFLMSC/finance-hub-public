@@ -115,6 +115,8 @@ class CandidateAITests(unittest.TestCase):
         self.assertIsNone(clean_merchant("https://pay.example.com/secret"))
         self.assertIsNone(clean_merchant("1234567890123456"))
         self.assertEqual(clean_merchant("Music Shop заказ ABC12345"),"Music Shop")
+        self.assertEqual(clean_merchant("ООО Вектор клиент Иван Иванов"),"ООО Вектор")
+        self.assertEqual(clean_merchant("LLC Acme Customer John Smith"),"LLC Acme")
 
     def test_cleaning_does_not_treat_person_names_or_free_text_as_merchant_names(self):
         for text in ("Анна Сергеевна Петрова", "Иван Петров", "John Smith", "Фитнес для Анны Петровой",

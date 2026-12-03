@@ -48,7 +48,8 @@ def public_merchant(label):
 
 
 MERCHANT_TAIL = re.compile(r"(?:[•|;,\n\r]|https?://|\S+@\S+|\*{2,}|\b(?:карта|card|заказ|order|номер|receipt|invoice|тел|phone|"
-                           r"улица|ул|street|address|адрес|телефон|операция|transaction|reference|референс|rrn|terminal|терминал)\b)", re.IGNORECASE)
+                           r"улица|ул|street|address|адрес|телефон|операция|transaction|reference|референс|rrn|terminal|терминал|"
+                           r"клиент|плательщик|покупатель|customer|client|payer|beneficiary|member|participant)\b)", re.IGNORECASE)
 PERSON_OR_TRANSFER = re.compile(r"(?:\b(?:перевод|transfer|p2p|сбп|физлицо|заём|займ|кредит|счёт|получатель|отправитель|"
                                 r"recipient|sender|cardholder)\b|\bи\.?п\.?\s|"
                                 r"\b[а-яё]+(?:ов|ев|ин|ова|ева|ина|ский|ская)\s+[а-яё]\.?\s+[а-яё]\b|"
@@ -76,7 +77,8 @@ def clean_merchant(label):
     words = name.split()
     if not 3 <= len(name) <= 64 or not 2 <= len(words) <= 5 or FREE_TEXT.search(name):
         return None
-    if not (BUSINESS.fullmatch(words[-1]) or LEGAL_PREFIX.fullmatch(words[0]) or (len(words) == 2 and BUSINESS.fullmatch(words[0]))):
+    if not (BUSINESS.fullmatch(words[-1]) or (len(words) <= 3 and LEGAL_PREFIX.fullmatch(words[0]))
+            or (len(words) == 2 and BUSINESS.fullmatch(words[0]))):
         return None
     return name
 
