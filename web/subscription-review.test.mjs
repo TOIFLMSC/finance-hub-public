@@ -6,7 +6,7 @@ import vm from "node:vm";
 
 const context = vm.createContext({});
 vm.runInContext(readFileSync(new URL("./subscription-review.js", import.meta.url), "utf8"), context);
-const {render, editor, formPayload} = context.financeSubscriptionReview;
+const {render, editor, formPayload, restoreDraft} = context.financeSubscriptionReview;
 
 test("annual charge and monthly equivalent are labeled separately", () => {
   const model = {items:[], start:"2027-01-01", end:"2027-12-31", factFrom:"2027-01-01", factTo:"2027-01-01",
@@ -15,6 +15,7 @@ test("annual charge and monthly equivalent are labeled separately", () => {
   const html = render(model, "confirmed", "2027-01");
   assert.match(html, /Месячный эквивалент[\s\S]*?<strong>300\s+₽/);
   assert.match(html, /10\.01\.2027[\s\S]*?&lt;annual&gt;[\s\S]*?3\s*600\s+₽/);
+  assert.match(html, /data-review-series="demo" data-review-date="2027-01-10"/);
   assert.match(html, /Охват фактических списаний за период неполный/);
 });
 
@@ -35,4 +36,25 @@ test("late charges remain visible beside a saved cancellation date", () => {
   assert.match(markup,/После даты отмены обнаружено новое списание/);
   assert.match(markup,/Отменена с 31\.10\.2026/);
   assert.match(markup,/data-review-payment="1"/);
+});
+
+test("AI result displays its origin and escaped search evidence, while manual decisions stay distinct", () => {
+  const item = {label:"Public merchant", kind:"subscription", status:"confirmed", payments:[], decisionSource:"ai",
+    ai:{state:"determined", checkedAt:"2026-12-03", service:"Premium", explanation:"<main>",
+      sources:["https://www.spotify.com/premium/?a=1&b=2", "javascript:alert(1)"]}};
+  const html = editor(item);
+  assert.match(html,/Определено ИИ.*Premium[\s\S]*03\.12\.2026/);
+  assert.match(html,/&lt;main&gt;/);
+  assert.match(html,/href="https:\/\/www.spotify.com\/premium\/\?a=1&amp;b=2"[^>]+rel="noopener noreferrer"/);
+  assert.doesNotMatch(html,/javascript:/);
+  assert.match(editor({...item, decisionSource:"manual", ai:undefined}),/Вручную/);
+  assert.match(editor({...item, decisionSource:null, ai:{state:"needs_review", reason:"public_name_unverified"}}),/На согласование/);
+});
+
+test("restoring an outdated draft keeps its changed fields and leaves fresh evidence visible", () => {
+  const fields = {label:{value:"Fresh"}, amount:{value:"20"}, category:{value:"New provider category"}};
+  restoreDraft({elements:{namedItem:name => fields[name]}}, {label:"My label", amount:12345, version:2});
+  assert.equal(fields.label.value, "My label");
+  assert.equal(fields.amount.value, "123,45");
+  assert.equal(fields.category.value, "New provider category");
 });

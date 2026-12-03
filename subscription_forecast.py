@@ -10,6 +10,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
 from spending import coverage_for, is_charge, is_estimate
+from subscription_ai import candidate_jobs, decorate_candidate
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
@@ -115,7 +116,14 @@ def subscription_review(db, key):
     row = _series_rows(db, key).fetchone()
     if row is None:
         raise LookupError("Серия не найдена")
-    return _view(row, linked_payments(db, key)[key])
+    return decorate_candidate(_view(row, linked_payments(db, key)[key]), row, candidate_jobs(db, key))
+
+
+def review_items(db):
+    payments = linked_payments(db)
+    jobs = candidate_jobs(db)
+    for row in _series_rows(db):
+        yield decorate_candidate(_view(row, payments[row["id"]]), row, jobs)
 
 
 def validate_date(value):
@@ -170,6 +178,7 @@ def save_subscription_review(db, data):
         raise ValueError("Проверьте параметры разбора")
     with db:
         db.execute("BEGIN IMMEDIATE")
+        decide = True
         if action == "create":
             if not data.get("label") or "version" in data or "id" in data:
                 raise ValueError("Укажите название новой серии")
@@ -187,6 +196,13 @@ def save_subscription_review(db, data):
             if current["version"] != data["version"]:
                 raise ReviewConflict("Серия уже обновилась. Откройте её заново.")
             fields, status = _edits(data, current["status"])
+            if action == "update":
+                decide = "status" in data or bool(fields.keys() - {"title", "category"})
+                if not fields and not decide:
+                    return current
+            if decide and current["decisionSource"] == "ai":
+                fields.setdefault("kind", current["kind"])
+                fields.setdefault("category", current["category"])
             if action in {"link", "unlink"}:
                 _update_link(db, current, data.get("operation"), unlink=action == "unlink")
             elif action == "cancel":
@@ -194,7 +210,8 @@ def save_subscription_review(db, data):
             elif action == "reconsider":
                 status = "review"
             db.execute("INSERT OR IGNORE INTO subscription_review(series) VALUES (?)", (key,))
-        db.execute("INSERT INTO decision VALUES (?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status", (key, status))
+        if decide:
+            db.execute("INSERT INTO decision VALUES (?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status", (key, status))
         changes = ",".join(f"{field}=?" for field in fields)
         descriptor = db.execute("SELECT label,cadence,confidence,reason FROM series WHERE id=?", (key,)).fetchone()
         fingerprint = evidence_fingerprint(linked_payments(db, key)[key], descriptor)
@@ -295,10 +312,8 @@ def forecast_subscriptions(db, start_date, months=12):
     first = start_date.replace(day=1).isoformat()
     fact_to = start_date.isoformat()
     totals = defaultdict(lambda: {"actual":None, "observed":0, "forecast":0, "monthly":0, "savings":0})
-    payments = linked_payments(db)
     calendar, items = [], []
-    for row in _series_rows(db):
-        item = _view(row, payments[row["id"]])
+    for item in review_items(db):
         posted = paid_rows(item["payments"])
         items.append(item)
         if item["kind"] != "subscription" or item["status"] not in {"confirmed", "review"}:
