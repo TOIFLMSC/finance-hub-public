@@ -5,6 +5,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date
 
+from subscription_forecast import sync_evidence_versions
+
 SERVICE = {"цифровые товары", "онлайн-кинотеатры", "экосистема яндекс", "мобильная связь", "связь", "услуги банка"}
 ORDINARY = {"супермаркеты", "рестораны", "фастфуд", "заправки", "местный транспорт", "аптеки", "платные дороги", "лотереи"}
 EXCLUDE = {"переводы", "пополнения", "наличные", "проценты", "бонусы", "зарплата"}
@@ -23,6 +25,7 @@ CADENCES = {
     "квартал": (84, 99, 33, 3),
     "неделя": (6, 8, 17, 4),
     "день": (1, 1, 10, 5),
+    "год": (350, 380, 40, 2),
 }
 UNKNOWN = "не определена"
 
@@ -127,7 +130,8 @@ def suggestions(db):
     groups = defaultdict(list)
     for op, occurred, account, label, currency, category, cents in db.execute("""
         SELECT id, occurred, account, merchant, currency, category, cents FROM operation
-        WHERE status='Ок' AND cents<0 ORDER BY occurred, id
+        WHERE status='Ок' AND cents<0 AND NOT EXISTS (SELECT 1 FROM subscription_link_hold WHERE operation=operation.id)
+        ORDER BY occurred, id
     """):
         merchant = normalize(label)
         if normalize(category) not in EXCLUDE or EXPLICIT.search(merchant):
@@ -147,7 +151,7 @@ def suggestions(db):
                 chain, cadence = best_chain(same_price, minimums=True)
                 if not chain:
                     continue
-                strong = ((explicit or service) and not intermediary and cadence in ("месяц", "квартал")
+                strong = ((explicit or service) and not intermediary and cadence in ("месяц", "квартал", "год")
                           and len(chain) * 100 >= len(same_price) * 65)
                 reason = f"{len(chain)} отдельных дат соответствуют циклу «{cadence}», сумма одинакова."
                 if intermediary:
@@ -190,6 +194,7 @@ def refresh_subscriptions(db):
             unlinked_charges[account, normalize(merchant), currency, day, cents].add(op)
     ambiguous = set().union(*(ids for ids in unlinked_charges.values() if len(ids) > 1))
     reviewed = {key for key, in db.execute("SELECT id FROM decision")}
+    reviewed.update(key for key, in db.execute("SELECT series FROM subscription_review WHERE protected=1"))
     existing = {key: (cadence, confidence) for key, cadence, confidence in db.execute(
         "SELECT id,cadence,confidence FROM series"
     )}
@@ -232,3 +237,4 @@ def refresh_subscriptions(db):
         if key.startswith("auto-") or not current_links[key] & paid:
             db.execute("DELETE FROM link WHERE seq=?", (key,))
             db.execute("DELETE FROM series WHERE id=?", (key,))
+    sync_evidence_versions(db)

@@ -6,6 +6,7 @@ const investments = globalThis.financeInvestments;
 const journalUI = globalThis.financeJournal;
 const analyticsUI = globalThis.financeAnalytics;
 const spendingUI = globalThis.financeSpending;
+const reviewUI = globalThis.financeSubscriptionReview;
 const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
 const money = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:2, signDisplay:"negative"});
 const countFormat = new Intl.NumberFormat("ru-RU");
@@ -20,6 +21,7 @@ let queue = "candidate", confidence = "";
 let spendState = null, spendFilters = {}, spendRequest = 0, spendingPending = null, openedOperation = null;
 let spendOperationRequest = 0;
 let openedSeries = null;
+let reviewModel = null, reviewQueue = "candidate", reviewMonth = "", openedReview = null, reviewRequest = 0;
 let investState = {overview:null, routeKey:null};
 let investRequest = 0, investPendingRoute = null, investManual = false, investManualError = false;
 let journalFilters = journalUI?.defaultFilters(), journalError = "";
@@ -63,7 +65,7 @@ function subscriptions() {
     `<div class="list space">${rows.map(s=>{
       const latest=s.paid[0];
       return `<button class="series" data-series="${s.id}"><span><strong>${escapeHtml(s.label)}</strong>
-      <small>${escapeHtml((latest || s.history[0]).account)} · ${s.paid.length} списаний · ${escapeHtml(s.cadence)}</small></span>
+      <small>${escapeHtml((latest || s.history[0])?.account || "Вручную")} · ${s.paid.length} списаний · ${escapeHtml(s.cadence)}</small></span>
       <span class="end">${latest ? `<b>${amountHtml(-latest.cents,latest.currency)}</b><small>последнее ${day(latest.occurred)}</small>`
         : "<small>Нет успешных списаний</small>"}</span></button>`;
     }).join("")||'<p class="empty">Серий с таким статусом и основанием пока нет.</p>'}</div></article>`;
@@ -108,12 +110,90 @@ function render() {
     }
     return;
   }
-  if (route.section === "subscriptions") view.innerHTML = subscriptions();
+  if (route.section === "subscriptions") view.innerHTML = reviewUI && reviewModel
+    ? reviewUI.render(reviewModel, reviewQueue, reviewMonth) : subscriptions();
   else if (spendingUI) {
     const selection = spendingUI.filters(location.hash, spendFilters);
     const state = spendState?.hash === location.hash ? spendState : {selection};
     view.innerHTML = spendingUI.render(route, state, series.filter(item => item.status === "candidate").length);
   }
+}
+
+async function updateSubscriptionReview(force = false) {
+  if (!reviewUI || investments.readRoute(location.hash).section !== "subscriptions" || (dialog.open && !force)) return;
+  const request = ++reviewRequest;
+  try {
+    const response = await fetch("/api/spend/subscriptions");
+    if (!response.ok) throw Error("Не удалось загрузить прогноз подписок.");
+    const model = await response.json();
+    if (request !== reviewRequest || investments.readRoute(location.hash).section !== "subscriptions") return;
+    reviewModel = model;
+    render();
+  } catch {
+    if (request === reviewRequest && investments.readRoute(location.hash).section === "subscriptions") {
+      notice.textContent = "Календарь и редактирование подписок временно недоступны.";
+    }
+  }
+}
+
+async function readSubscription(id, search = "") {
+  const result = await fetch("/api/spend/subscription?id=" + encodeURIComponent(id) + "&q=" + encodeURIComponent(search));
+  if (!result.ok) throw Error("Не удалось открыть подписку.");
+  return result.json();
+}
+
+async function openSubscription(id) {
+  const hash = location.hash;
+  try {
+    const item = id ? await readSubscription(id) : null;
+    if (location.hash !== hash || dialog.open) return;
+    openedReview = item;
+    byId("details").innerHTML = reviewUI.editor(item);
+    dialog.showModal();
+  } catch (error) {
+    notice.textContent = error.message;
+  }
+}
+
+async function writeSubscription(payload) {
+  const target = byId("review-edit-status");
+  try {
+    const response = await fetch("/api/spend/subscription", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)});
+    const item = await response.json();
+    if (!response.ok) throw Error(item.error || "Не удалось сохранить подписку.");
+    if (dialog.open && byId("review-edit-status") === target) {
+      openedReview = item;
+      byId("details").innerHTML = reviewUI.editor(item);
+      byId("review-edit-status").textContent = "Изменения сохранены.";
+    }
+    await updateSubscriptionReview(true);
+  } catch (error) {
+    if (target?.isConnected) target.textContent = error.message || "Не удалось сохранить подписку.";
+  }
+}
+
+async function subscriptionAction(action, payment) {
+  const item = openedReview;
+  if (!item) return;
+  const draft = {id:item.id, version:item.version, action};
+  const status = byId("review-edit-status");
+  if (action === "search") {
+    try {
+      const found = await readSubscription(item.id, byId("review-link-query").value);
+      if (openedReview === item && dialog.open) {
+        byId("review-link-choice").innerHTML = reviewUI.candidates(found.linkCandidates);
+        status.textContent = found.linkCandidates.length ? "" : "Подходящих списаний нет.";
+      }
+    } catch (error) {
+      if (status?.isConnected) status.textContent = error.message;
+    }
+    return;
+  }
+  if (action === "link" || action === "unlink") draft.operation = Number(payment || byId("review-link-choice").value);
+  if (action === "cancel") draft.date = byId("review-cancel-date").value;
+  if (action === "restore") Object.assign(draft, {action:"update", cancelDate:null});
+  await writeSubscription(draft);
 }
 
 async function updateSpending() {
@@ -462,7 +542,8 @@ function showSeries(id) {
   openedSeries=s;
   const choices=Object.entries({confirmed:"Подтвердить подписку",review:"К пересмотру",rejected:"Исключить",candidate:"Вернуть на проверку"}).filter(([key])=>key!==s.status && (key!=="review"||s.status==="confirmed"));
   byId("details").innerHTML=`<span class="badge">${escapeHtml(s.confidence)}</span><h2 id="dialog-title">${escapeHtml(s.label)}</h2>
-    <p>${escapeHtml(s.reason)}</p><p class="note space">Статус: ${statusNames[s.status]} · Списано по серии: ${amountHtml(Math.abs(sum(s.paid)),s.history[0].currency)}</p>
+    <p>${escapeHtml(s.reason)}</p><p class="note space">Статус: ${statusNames[s.status]} · Списано по серии: ${s.history.length
+      ? amountHtml(Math.abs(sum(s.paid)),s.history[0].currency) : "—"}</p>
     <div class="actions">${choices.map(([key,label])=>`<button class="${key==="confirmed"?"decision":"light"}" data-status="${key}">${label}</button>`).join("")}</div>
     <p id="save-error" role="alert"></p><h3 class="space">Исходные списания</h3>${operationTable(s.history)}`;
   dialog.showModal();
@@ -493,6 +574,14 @@ document.addEventListener("click",e=>{
   if(!b)return;
   const d=b.dataset;
   if(b.id==="close")dialog.close();
+  else if(b.id==="review-add")openSubscription();
+  else if(d.reviewSeries)openSubscription(d.reviewSeries);
+  else if(d.reviewAction)subscriptionAction(d.reviewAction, d.reviewPayment);
+  else if(d.reviewQueue) {
+    reviewQueue = d.reviewQueue;
+    render();
+    view.querySelector(`[data-review-queue="${reviewQueue}"]`)?.focus();
+  }
   else if(b.id==="spending-refund-find")searchRefundPurchase();
   else if(d.spendOperation)showOperation(d.spendOperation, Boolean(b.closest("dialog")));
   else if(d.investAsset!==undefined){
@@ -531,6 +620,19 @@ document.addEventListener("keydown", event => {
   }
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "review-edit") {
+    event.preventDefault();
+    const submit = event.target.querySelector('[type="submit"]');
+    if (submit.disabled) return;
+    try {
+      const payload = reviewUI.formPayload(new FormData(event.target), openedReview);
+      submit.disabled = true;
+      writeSubscription(payload).finally(() => { submit.disabled = false; });
+    } catch (error) {
+      byId("review-edit-status").textContent = error.message;
+    }
+    return;
+  }
   if (event.target.id === "spending-filters") {
     event.preventDefault();
     const route = investments.readRoute(location.hash);
@@ -569,6 +671,11 @@ document.addEventListener("submit", event => {
   else updateInvestments();
 });
 document.addEventListener("change", event => {
+  if (event.target.id === "review-calendar-month") {
+    reviewMonth = event.target.value;
+    render();
+    byId("review-calendar-month")?.focus();
+  }
   if (event.target.id === "confidence") {
     confidence = event.target.value;
     render();
@@ -596,6 +703,7 @@ window.addEventListener("hashchange",()=>{
   render();
   updateInvestments();
   updateSpending();
+  updateSubscriptionReview();
   watchInvestments();
   if (location.hash !== "#page-main") {
     byId("page-main").focus({preventScroll:true});
@@ -613,9 +721,11 @@ async function start() {
       const history=s.operations.map(id=>lookup.get(id)).sort((a,b)=>b.occurred.localeCompare(a.occurred)||b.id-a.id);
       return {...s,history,paid:history.filter(op=>op.status==="Ок" && op.cents<0)};
     });
-    series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")||b.history.length-a.history.length||b.history[0].occurred.localeCompare(a.history[0].occurred));
+    series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")
+      ||b.history.length-a.history.length||(b.history[0]?.occurred || "").localeCompare(a.history[0]?.occurred || ""));
     if (investments.readRoute(location.hash).section !== "invest") render();
     updateSpending();
+    updateSubscriptionReview();
     return true;
   } catch {
     if (!operations.length && investments.readRoute(location.hash).section !== "invest") {
@@ -672,6 +782,7 @@ renderNavigation(initialSection);
 if (initialSection === "invest") render();
 updateInvestments();
 updateSpending();
+updateSubscriptionReview();
 updateSync();
 watchInvestments();
 setInterval(updateInvestments, 1800);
