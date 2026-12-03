@@ -92,6 +92,32 @@ class ImportTests(unittest.TestCase):
         with connect(self.db) as db:
             self.assertEqual(snapshot(db), before)
 
+    def test_malformed_initial_csv_keeps_database_empty_and_allows_retry(self):
+        bank = self.bank.read_bytes()
+        series = self.series.read_bytes()
+
+        def without_last_cell(data):
+            header, *rows = data.splitlines()
+            return b"\n".join([header, *(row.rsplit(b";", 1)[0] for row in rows)]) + b"\n"
+
+        invalid_flag = bank.replace(";Да\r\n".encode(), b";?\r\n")
+        self.assertNotEqual(bank, invalid_flag)
+        malformed = {"bank row": (without_last_cell(bank), series),
+                     "analytics flag": (invalid_flag, series),
+                     "candidate row": (bank, without_last_cell(series))}
+        with connect(self.db) as db:
+            for case, (bank_blob, candidate_blob) in malformed.items():
+                with self.subTest(case=case):
+                    self.bank.write_bytes(bank_blob)
+                    self.series.write_bytes(candidate_blob)
+                    with self.assertRaises(ValueError):
+                        import_snapshot(db, self.bank, self.series, require_empty=True)
+                    self.assertEqual(snapshot(db), {"operations": [], "series": []})
+            self.bank.write_bytes(bank)
+            self.series.write_bytes(series)
+            import_snapshot(db, self.bank, self.series, require_empty=True)
+            self.assertEqual(len(snapshot(db)["operations"]), 3)
+
     def test_real_reimport_keeps_decision_when_bank_rows_are_reordered(self):
         with connect(self.db) as db:
             import_snapshot(db, self.bank, self.series)

@@ -19,6 +19,11 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "private-data"
 DB = DATA / "finance-hub.sqlite3"
 STATUSES = {"candidate", "confirmed", "review", "rejected"}
+BANK_HEADERS = {"Дата операции", "Имя счёта", "Описание", "Категория по-умолчанию",
+                "Ваша категория", "Валюта операции", "Сумма операции", "Статус", "Учёт в аналитике"}
+CANDIDATE_HEADERS = {"Номера записей CSV (от 1 без заголовка)", "Наблюдений", "Валюта операции",
+                     "Списано по выбранным строкам", "Последняя сумма", "Основание проверки",
+                     "Периодичность", "Критерий выбора"}
 AMOUNT_FORMAT = re.compile(
     r"[+-]?(?:(?:\d+|\d{1,3}(?:[ \xa0]\d{3})+)(?:[.,]\d*)?|[.,]\d+)", re.ASCII
 )
@@ -50,8 +55,27 @@ def connect(path):
         db.close()
 
 
-def read_rows(blob):
-    return csv.DictReader(io.StringIO(blob.decode("utf-8-sig"), newline=""), delimiter=";")
+def read_rows(blob, *, strict=False):
+    return csv.DictReader(io.StringIO(blob.decode("utf-8-sig"), newline=""), delimiter=";", strict=strict)
+
+
+def checked_csv_rows(blob, required_headers):
+    reader = read_rows(blob, strict=True)
+    headers = reader.fieldnames or []
+    if not required_headers.issubset(headers) or len(headers) != len(set(headers)):
+        raise ValueError("Файл не содержит ожидаемый заголовок CSV")
+    for row in reader:
+        if None in row or None in row.values():
+            raise ValueError("Неполная строка CSV")
+        yield row
+
+
+def read_bank_rows(blob):
+    for row in checked_csv_rows(blob, BANK_HEADERS):
+        required_values = (row[name].strip() for name in ("Имя счёта", "Описание", "Валюта операции", "Статус"))
+        if not all(required_values) or row["Учёт в аналитике"] not in ("Да", "Нет"):
+            raise ValueError("Не удалось проверить обязательные поля операции")
+        yield row
 
 
 def cents(value):
@@ -80,7 +104,7 @@ def import_snapshot(db, bank_path, series_path, *, require_empty=False):
         for table in ("link", "series", "operation", "batch"):
             db.execute("DELETE FROM " + table)
         ops = {}
-        for i, row in enumerate(read_rows(bank_blob), 1):
+        for i, row in enumerate(read_bank_rows(bank_blob), 1):
             when = datetime.strptime(row["Дата операции"], "%d.%m.%Y %H:%M:%S").isoformat()
             op = (i, when, row["Имя счёта"], row["Описание"],
                   row["Ваша категория"].strip() or row["Категория по-умолчанию"],
@@ -96,7 +120,7 @@ def import_snapshot(db, bank_path, series_path, *, require_empty=False):
             evidence = (op[1], op[2], op[3], op[5], op[6], op[7])
             occurrences[evidence] += 1
             identities[i] = (*evidence, occurrences[evidence])
-        candidates = list(read_rows(series_blob))
+        candidates = list(checked_csv_rows(series_blob, CANDIDATE_HEADERS))
         if not candidates:
             raise ValueError("Отсутствует проверенная очередь кандидатов")
         for row in candidates:

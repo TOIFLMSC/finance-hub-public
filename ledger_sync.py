@@ -1,37 +1,25 @@
 """Incremental merge of all-product T-Bank CSV exports into the local ledger."""
 import csv
-import io
 from collections import Counter, defaultdict, deque
 from datetime import date, datetime
 from decimal import DecimalException
 
-HEADERS = {"Дата операции", "Имя счёта", "Описание", "Категория по-умолчанию",
-           "Ваша категория", "Валюта операции", "Сумма операции", "Статус", "Учёт в аналитике"}
 # Values are grouped by the recorded second, account, merchant and currency.
 # Within a group these four attributes may change when the bank posts a payment.
 COLUMNS = "occurred, account, merchant, currency, cents, status, category, in_analytics"
 
 
 def _parse(blob, start, end):
-    from finance_hub import cents
+    from finance_hub import cents, read_bank_rows
 
-    reader = csv.DictReader(io.StringIO(blob.decode("utf-8-sig"), newline=""),
-                            delimiter=";", strict=True)
-    headers = reader.fieldnames or []
-    if not HEADERS.issubset(headers) or len(headers) != len(set(headers)):
-        raise ValueError("Файл не содержит ожидаемый заголовок выгрузки операций")
     incoming = defaultdict(list)
-    for row in reader:
-        if None in row or None in row.values():
-            raise ValueError("Неполная строка CSV")
+    for row in read_bank_rows(blob):
         occurred = datetime.strptime(row["Дата операции"], "%d.%m.%Y %H:%M:%S")
         if not start <= occurred.date() <= end:
             raise ValueError("Дата операции за пределами выбранного периода")
         account, merchant, currency = (row[name] for name in ("Имя счёта", "Описание", "Валюта операции"))
         status = row["Статус"]
         analytics = row["Учёт в аналитике"]
-        if not all((account.strip(), merchant.strip(), currency.strip(), status.strip())) or analytics not in ("Да", "Нет"):
-            raise ValueError("Не удалось проверить обязательные поля операции")
         amount = row["Сумма операции"]
         if len(amount) > 32 or "e" in amount.lower():
             raise ValueError("Недопустимый формат суммы")
