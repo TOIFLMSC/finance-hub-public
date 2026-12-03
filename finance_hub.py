@@ -39,6 +39,7 @@ STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
           "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
+          "/invest-analytics.js": ("web/invest-analytics.js", "text/javascript; charset=utf-8"),
           "/styles.css": ("web/styles.css", "text/css; charset=utf-8")}
 
 
@@ -175,12 +176,17 @@ def set_decision(db, key, status):
                    (key, status))
 
 
-def invest_period(parameters, zone=MOSCOW):
+def invest_dates(parameters):
     today = datetime.now(MOSCOW).date()
     first = date.fromisoformat(parameters.get("from") or today.replace(day=1).isoformat())
     last = date.fromisoformat(parameters.get("to") or today.isoformat())
     if first > last:
         raise ValueError("Неверный период")
+    return first, last
+
+
+def invest_period(parameters, zone=MOSCOW):
+    first, last = invest_dates(parameters)
     return (utc_text(datetime.combine(first, time.min, zone).isoformat()),
             utc_text(datetime.combine(last, time.max, zone).isoformat()))
 
@@ -236,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
             target = urlsplit(self.path)
             if target.path == "/api/invest/overview" and not target.query:
                 return self.reply(200, self.server.invest.overview())
+            if target.path in {"/api/invest/analytics", "/api/invest/payouts"}:
+                return self.read_investment_analytics(target.path, invest_query(target.query))
             if target.path in {"/api/invest/operations", "/api/invest/operations.csv",
                                "/api/invest/market", "/api/invest/report"}:
                 return self.read_investment_history(target.path, invest_query(target.query))
@@ -253,6 +261,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": error.code})
         except sqlite3.Error:
             return self.reply(503, {"error": "Инвестиционный снимок временно недоступен"})
+
+    def read_investment_analytics(self, path, query):
+        if query.keys() - {"account", "from", "to"}:
+            raise ValueError("Неверные параметры аналитики")
+        first, last = (day.isoformat() for day in invest_dates(query))
+        account = query.get("account") or None
+        history = self.server.invest_history
+        action = history.analytics.read if path.endswith("/analytics") else history.analytics.payouts
+        result = action(account, first, last)
+        return self.reply(200, result | {"refresh": history.status("analytics", account, first, last)})
 
     def read_investment_history(self, path, query):
         history = self.server.invest_history
@@ -302,7 +320,8 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError:
                 return self.reply(503, {"error": "Обновление временно недоступно"})
             return self.reply(202 if job["jobId"] else 409, job)
-        if self.path in {"/api/invest/operations/refresh", "/api/invest/market", "/api/invest/report"}:
+        if self.path in {"/api/invest/operations/refresh", "/api/invest/analytics/refresh",
+                         "/api/invest/market", "/api/invest/report"}:
             return self.request_investment_history()
         if self.path != "/api/decision":
             return self.reply(404, {})
@@ -327,6 +346,10 @@ class Handler(BaseHTTPRequestHandler):
             account = data.get("account") or None
             if self.path == "/api/invest/operations/refresh":
                 job = history.request_operations(account)
+                return self.reply(202 if job["state"] == "loading" else 409, job)
+            if self.path == "/api/invest/analytics/refresh" and not data.keys() - {"account", "from", "to"}:
+                first, last = (day.isoformat() for day in invest_dates(data))
+                job = history.request_analytics(account, first, last)
                 return self.reply(202 if job["state"] == "loading" else 409, job)
             start, end = invest_period(data, UTC if self.path == "/api/invest/report" else MOSCOW)
             window = datetime.fromisoformat(end) - datetime.fromisoformat(start)
@@ -353,9 +376,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     from invest_client import InvestClient
     from invest_credentials import TOKEN_FILENAME, configure_token, load_token
+    from invest_historical import InvestHistorical
     from invest_history import InvestHistory
     from invest_ledger import InvestLedger
     from invest_market import InvestMarket
+    from invest_references import InvestReferences
     from invest_store import InvestStore
     from invest_sync import InvestSync
     from sync_service import SyncService
@@ -425,7 +450,9 @@ def main():
             return make_invest_client(token) if token else None
 
         server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
-        server.invest_history = InvestHistory(InvestLedger(args.database), InvestMarket(args.database), client_factory)
+        ledger, market = InvestLedger(args.database), InvestMarket(args.database)
+        analytics = InvestHistorical(ledger, market, InvestReferences(args.database, ca_file=args.invest_ca_file))
+        server.invest_history = InvestHistory(ledger, market, client_factory, analytics=analytics)
         try:
             if token_path.is_file():
                 server.invest.request_refresh()

@@ -1,0 +1,230 @@
+"""Connect investment analytics to stored observations and explicit refreshes."""
+
+import json
+from collections import defaultdict
+from contextlib import closing
+from datetime import date, timedelta
+from decimal import Decimal
+
+from invest_analytics import ZERO, build_valuation_series, calculate_returns
+from invest_client import InvestError, decimal_text
+from invest_market import time_windows
+from invest_payouts import build_payout_calendar, calendar_date
+from invest_sync import SUPPORTED_TYPES
+from invest_timeline import active_on, confirmed_through, day_end, reconstruct, uid
+
+MOEX_CLASSES = {"TQBR", "TQTF", "TQOB", "TQCB", "TQIF", "TQPI", "TQDE", "TQOD"}
+
+
+class InvestHistorical:
+    def __init__(self, ledger, market, references):
+        self.ledger = ledger
+        self.market = market
+        self.references = references
+
+    def read(self, scope, first, last):
+        data, observations, events = self._read(scope, first, last)
+        state = reconstruct(scope, (first, last), data, observations)
+        series = build_valuation_series(scope, (first, last), observations | state)
+        flows = [row for row in state["flows"] if row["date"] > first]
+        latest = series["points"][-1] if series["points"] else {}
+        composition = position_breakdown(latest, observations["metadata"])
+        return {"series": series, "returns": calculate_returns(series, flows),
+                "composition": composition, "realized": state["realized"],
+                "incompleteBasis": state["incompleteBasis"],
+                "instruments": observations["labels"],
+                "flows": flows,
+                "benchmark": benchmark(series, flows, observations["benchmark"]),
+                "payouts": payout_result(data, events, scope, first, last)}
+
+    def payouts(self, scope, first, last):
+        data, _, events = self._read(scope, first, last)
+        return payout_result(data, events, scope, first, last)
+
+    def _read(self, scope, first, last):
+        validate_period(first, last)
+        end = day_end(last)
+        with closing(self.ledger.connect()) as db:
+            db.execute("BEGIN")
+            snapshots = db.execute("SELECT payload FROM invest_snapshot WHERE slot='latest'").fetchone()
+            accounts = json.loads(snapshots["payload"])["accounts"] if snapshots else []
+            accounts = [account for account in accounts if account["type"] in SUPPORTED_TYPES]
+            known = {account["id"] for account in accounts}
+            if scope not in {"all", None} and scope not in known:
+                raise InvestError("account_not_available")
+            rows = db.execute("SELECT * FROM invest_operation WHERE occurred <= ? ORDER BY occurred,id", (end,))
+            operations = [row for row in self.ledger._items(db, rows) if row["account"] in known]
+            coverage = defaultdict(list)
+            for account, start, finish in db.execute("SELECT account,start,end FROM invest_operation_coverage"):
+                coverage[account].append((start, finish))
+            observed, events = self._read_observations(db, scope, first, last, operations)
+        return {"accounts": accounts, "operations": operations, "coverage": coverage}, observed, events
+
+    @staticmethod
+    def _read_observations(db, scope, first, last, operations):
+        quote_start = (date.fromisoformat(first) - timedelta(days=10)).isoformat()
+        wanted = {uid(row) for row in operations if uid(row) and (scope in {"all", None} or row["account"] == scope)}
+        instruments = {asset: json.loads(content) for asset, content in
+                       db.execute("SELECT uid,payload FROM invest_instrument") if asset in wanted}
+        moex_assets = {asset for asset, info in instruments.items() if info.get("classCode") in MOEX_CLASSES}
+        quotes = {}
+        for asset, occurred, content in db.execute("SELECT uid,occurred,payload FROM invest_candle WHERE occurred<=?",
+                                                  (day_end(last),)):
+            day = calendar_date(occurred)
+            if asset in wanted and quote_start <= day <= last:
+                quotes[asset, day] = json.loads(content)
+        events = []
+        for asset, occurred, content in db.execute("SELECT uid,occurred,payload FROM invest_issuer_event WHERE occurred<=?",
+                                                  (day_end(last),)):
+            if asset in wanted and first <= calendar_date(occurred) <= last:
+                events.append(json.loads(content) | {"instrument": asset})
+        fx_history, calendar, index, bonds = defaultdict(list), {}, {}, {}
+        for kind, subject, day, raw in db.execute("""SELECT kind,subject,day,payload FROM invest_reference
+            WHERE day <= ? ORDER BY kind,subject,day""", (last,)):
+            payload = json.loads(raw)
+            if kind == "fx":
+                fx_history[subject].append((day, payload))
+            elif kind == "calendar":
+                calendar[day] = payload
+            elif kind == "benchmark":
+                index[day] = payload
+            elif kind == "bond" and subject in wanted:
+                bonds[subject, day] = payload
+        fx_coverage = defaultdict(list)
+        for subject, start, end in db.execute("""SELECT subject,start,end FROM invest_reference_coverage
+            WHERE kind='fx' AND start <= ? ORDER BY subject,start""", (last,)):
+            fx_coverage[subject].append((start, end))
+        fx = align_fx(fx_history, fx_coverage, first, last)
+        labels = {asset: info.get("ticker") or info.get("name") or asset for asset, info in instruments.items()}
+        return {"quotes": quotes, "bonds": bonds, "fx": fx, "calendar": calendar, "benchmark": index, "labels": labels,
+                "metadata": instruments, "moexAssets": moex_assets}, events
+
+    def refresh(self, client, scope, first, last):
+        data, _, _ = self._read(scope, first, last)
+        rows = [row for row in data["operations"] if scope in {"all", None} or row["account"] == scope]
+        if not data["coverage"] or (scope and not data["coverage"].get(scope)):
+            raise InvestError("journal_coverage_missing")
+        assets = sorted({row["instrumentUid"] for row in rows if row.get("instrumentUid")})
+        currencies = {row[money]["currency"] for row in rows for money in ("payment", "commission") if row.get(money)}
+        quote_start = (date.fromisoformat(first) - timedelta(days=10)).isoformat()
+        since = quote_start + "T00:00:00+03:00"
+        until = day_end(last)
+        failures = set()
+        for asset in assets:
+            try:
+                market = self.market.refresh(client, asset, since, until)
+                instrument = market["instrument"]
+                currencies.update(candle["currency"] for candle in market["candles"] if candle.get("currency"))
+                if instrument and instrument["kind"] == "bond":
+                    self._refresh_bonds(client, asset, first, last, since, until)
+            except InvestError as error:
+                failures.add(error.code)
+        fx_start = min((calendar_date(row["date"]) for row in rows), default=first)
+        for currency in sorted(currencies - {"RUB"}):
+            try:
+                self.references.refresh_fx(currency, min(first, fx_start), last)
+            except InvestError:
+                try:
+                    self.references.refresh_fx(currency, first, last)
+                except InvestError as error:
+                    failures.add(error.code)
+        for update, start in ((self.references.refresh_calendar, quote_start), (self.references.refresh_index, first)):
+            try:
+                update(start, last)
+            except InvestError as error:
+                failures.add(error.code)
+        return {"state": "partial" if failures else "ready", "reason": min(failures, default=None)}
+
+    def _refresh_bonds(self, client, asset, first, last, since, until):
+        dated = {}
+        for start, end in time_windows(since, until):
+            for value in client.get_bond_terms(asset, start, end):
+                dated[calendar_date(value["time"])] = value
+        self.references.store("bond", asset, first, last, dated)
+
+
+def dates(first, last):
+    start, end = date.fromisoformat(first), date.fromisoformat(last)
+    return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
+
+
+def position_breakdown(latest, instruments):
+    result = []
+    for instrument, amount in latest.get("positions", {}).items():
+        info = instruments.get(instrument, {})
+        result.append({"instrument": instrument, "value": amount, "kind": info.get("kind"),
+                       "currency": info.get("currency", "").upper() or None, "sector": info.get("sector")})
+    for currency, amount in latest.get("cashByCurrency", {}).items():
+        result.append({"instrument": None, "value": amount, "currency": currency, "kind": "cash", "sector": None})
+    return result
+
+
+def payout_result(data, events, scope, first, last):
+    accounts = [account for account in data["accounts"] if scope in (None, "all", account["id"])]
+    days = dates(first, last)
+    windows = [(account, day) for account in accounts for day in days if active_on(account, day)]
+    confirmed = sum(confirmed_through(account, day, data["coverage"].get(account["id"], []))
+                    for account, day in windows)
+    unknown_dates = any(not account.get("openedAt") for account in accounts)
+    coverage = "partial" if confirmed else "unconfirmed"
+    if windows and confirmed == len(windows) and not unknown_dates:
+        coverage = "complete"
+    result = build_payout_calendar(scope, (first, last), data["operations"], events)
+    return result | {"postedCoverage": coverage}
+
+
+def validate_period(first, last):
+    delta = date.fromisoformat(last) - date.fromisoformat(first)
+    if not timedelta(0) <= delta < timedelta(days=366):
+        raise InvestError("invalid_analytics_period")
+
+
+def align_fx(rates, coverage, first, last):
+    result = {}
+    if not rates:
+        return result
+    earliest = min(start for ranges in coverage.values() for start, _ in ranges) if coverage else first
+    for currency, by_day in rates.items():
+        index, current = 0, None
+        for day in dates(min(first, earliest), last):
+            while index < len(by_day) and by_day[index][0] <= day:
+                current = by_day[index][1]
+                index += 1
+            if current is not None and any(start <= day <= stop for start, stop in coverage.get(currency, [])):
+                result[currency, day] = current
+    return result
+
+
+def benchmark(series, flows, index):
+    points = series["points"]
+    common = next((point for point in points if point["date"] in index and point["value"] is not None
+                   and Decimal(point["value"]) > ZERO), None)
+    if common is None:
+        return {"label": "MCFTR", "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
+    first = common["date"]
+    reference = Decimal(index[first]["value"])
+    if reference <= ZERO:
+        return {"label": "MCFTR", "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
+    shares = Decimal(common["value"]) / reference
+    cashflows = defaultdict(Decimal)
+    gap = False
+    for flow in flows:
+        if flow["date"] > first:
+            if flow["amount"] is None:
+                gap = True
+            else:
+                cashflows[flow["date"]] += Decimal(flow["amount"])
+    result, unknown = [], gap
+    for point in points:
+        day = point["date"]
+        if day < first:
+            continue
+        close = Decimal(index[day]["value"]) if day in index else None
+        if cashflows[day]:
+            if close is None or close <= ZERO:
+                unknown = True
+            else:
+                shares += cashflows[day] / close
+        result.append({"date": day, "value": None if unknown or close is None else decimal_text(shares * close)})
+    reason = "benchmark_flow_unpriced" if unknown else None
+    return {"label": "MCFTR", "source": "Московская биржа", "points": result, "reason": reason}

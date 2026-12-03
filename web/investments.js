@@ -70,6 +70,14 @@ globalThis.financeInvestments = (() => {
     if (hash === "#subscriptions") return {section:"subscriptions"};
     if (hash === "#invest") return {section:"invest", account:null};
     if (hash === "#invest/operations") return {section:"invest", journal:true, account:null};
+    const analytics = /^#invest\/(analytics|payouts)(?:\/([^/]+))?$/.exec(hash);
+    if (analytics) {
+      try {
+        return {section:"invest", analytic:analytics[1], account:analytics[2] ? decodeURIComponent(analytics[2]) : null};
+      } catch {
+        return {section:"invest", invalid:true};
+      }
+    }
     if (hash.startsWith("#invest/")) {
       try {
         const journal = hash.startsWith("#invest/operations/");
@@ -167,6 +175,7 @@ globalThis.financeInvestments = (() => {
       ${portfolio.state === "ready" ? `<p class="note">За день по данным брокера · ${amount(portfolio.daily?.amount)}
         ${validNumber(portfolio.daily?.percent) ? ` (${numberText(portfolio.daily.percent)}%)` : ""}</p>` : ""}
       <a class="invest-back space" href="#invest/operations/${escape(encodeURIComponent(portfolio.id))}">${portfolio.state === "closed" ? "Архив операций" : "Журнал этого счёта"}</a>
+      <a class="invest-back" href="#invest/analytics/${escape(encodeURIComponent(portfolio.id))}">Аналитика этого счёта</a>
       <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>
       <article class="panel space"><h3>Позиции</h3>${renderPositions(portfolio.positions)}</article>`;
   }
@@ -186,7 +195,7 @@ globalThis.financeInvestments = (() => {
       ${overview.error ? `<p class="note invest-source-error" role="status">${reasonText(overview.error)}</p>` : ""}
       ${coverage}
       <section class="invest-section">
-        ${state.route.journal ? globalThis.financeJournal.renderJournal({
+        ${state.route.analytic ? globalThis.financeAnalytics.render(state) : state.route.journal ? globalThis.financeJournal.renderJournal({
           accounts:overview.accounts || [], filters:state.filters, journal:state.journal,
           report:state.report, requestError:state.journalError,
         }) : `${detail ? '<a class="invest-back" href="#invest">← Все портфели</a>' : "<h2>Портфели</h2>"}
