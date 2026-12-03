@@ -2,6 +2,7 @@
 const view = document.querySelector("#view");
 const dialog = document.querySelector("dialog");
 const notice = document.querySelector("#notice");
+const investments = globalThis.financeInvestments;
 const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
 const money = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:2, signDisplay:"negative"});
 const monthName = new Intl.DateTimeFormat("ru-RU", {month:"long", year:"numeric", timeZone:"UTC"});
@@ -17,6 +18,8 @@ const byId = id => document.getElementById(id);
 let operations = [], series = [], months = [], accounts = [], page = 0;
 let month = "", account = "", category = "", queue = "candidate", confidence = "", ledgerMode = "spend";
 let openedSeries = null;
+let investState = {overview:null, routeKey:null};
+let investRequest = 0, investPendingRoute = null, investManual = false;
 const pageSize = 30;
 const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
 function isExpenseCategory(op) {
@@ -84,12 +87,93 @@ function subscriptions() {
         : "<small>Нет успешных списаний</small>"}</span></button>`;
     }).join("")||'<p class="empty">Серий с таким статусом и основанием пока нет.</p>'}</div></article>`;
 }
-function render() {
-  const name=location.hash==="#subscriptions"?"subscriptions":"spending";
+function renderNavigation(section) {
+  const isInvest = section === "invest";
+  byId("invest-nav").hidden = !isInvest;
+  byId("invest-controls").hidden = !isInvest;
+  byId("spend-nav").hidden = isInvest;
+  byId("spend-controls").hidden = isInvest;
   for(const a of document.querySelectorAll("nav a")) {
-    if(a.hash==="#"+name) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
+    const primary = Boolean(a.closest(".topbar"));
+    const current = primary ? (isInvest ? "#invest" : "#spend") : "#" + section;
+    if (a.hash === current) {
+      a.setAttribute("aria-current", primary && section === "subscriptions" ? "location" : "page");
+    } else {
+      a.removeAttribute("aria-current");
+    }
   }
-  view.innerHTML=name==="subscriptions"?subscriptions():spending();
+}
+function render() {
+  const route = investments.readRoute(location.hash);
+  renderNavigation(route.section);
+  if (route.section === "invest") {
+    const saved = investState.routeKey === location.hash ? investState : {overview:investState.overview};
+    investments.renderInvestments(view, {...saved, route});
+    return;
+  }
+  view.innerHTML = route.section === "subscriptions" ? subscriptions() : spending();
+}
+
+async function readInvestOverview() {
+  const response = await fetch("/api/invest/overview");
+  if (!response.ok) throw Error("Unable to load investment overview");
+  return response.json();
+}
+
+async function readInvestPortfolio(account) {
+  const response = await fetch("/api/invest/portfolio?account=" + encodeURIComponent(account));
+  if (response.status === 404) return null;
+  if (!response.ok) throw Error("Unable to load portfolio");
+  return response.json();
+}
+
+async function updateInvestments() {
+  const routeKey = location.hash;
+  const route = investments.readRoute(routeKey);
+  if (route.section !== "invest" || investPendingRoute === routeKey || dialog.open) return;
+  const request = ++investRequest;
+  investPendingRoute = routeKey;
+  try {
+    const overview = await readInvestOverview();
+    const portfolio = route.account ? await readInvestPortfolio(route.account) : null;
+    if (request !== investRequest || routeKey !== location.hash || dialog.open) return;
+    if (portfolio?.version !== undefined && portfolio.version !== overview.version) return;
+    const updated = {overview, routeKey, portfolio, missing:Boolean(route.account && !portfolio)};
+    const changed = JSON.stringify(updated) !== JSON.stringify(investState);
+    investState = updated;
+    byId("invest-refresh").disabled = investManual || ["loading", "disconnected"].includes(overview.state);
+    byId("invest-job-status").textContent = overview.state === "loading" ? "Обновляем оценку…" : "";
+    if (changed) render();
+  } catch {
+    if (request === investRequest && routeKey === location.hash && !dialog.open) {
+      const summary = investState.overview;
+      const overview = summary?.total ? {...summary, state:"stale"} : null;
+      const portfolio = investState.routeKey === routeKey ? investState.portfolio : null;
+      investState = {overview, routeKey, portfolio, missing:false, error:true};
+      byId("invest-job-status").textContent = "Связь с локальным сервисом недоступна";
+      byId("invest-refresh").disabled = false;
+      render();
+    }
+  } finally {
+    if (request === investRequest) investPendingRoute = null;
+  }
+}
+
+async function refreshInvestments() {
+  if (investManual) return;
+  investManual = true;
+  byId("invest-refresh").disabled = true;
+  try {
+    const response = await fetch("/api/invest/refresh", {method:"POST"});
+    if (!response.ok) throw Error("Unable to request an investment refresh");
+    byId("invest-job-status").textContent = "Обновляем оценку…";
+  } catch {
+    byId("invest-job-status").textContent = "Не удалось запросить обновление";
+  } finally {
+    investManual = false;
+    byId("invest-refresh").disabled = false;
+  }
+  await updateInvestments();
 }
 function showSeries(id) {
   const s=series.find(item=>item.id===id);
@@ -130,17 +214,37 @@ document.addEventListener("change",e=>{
   page=0;render();byId(el.id)?.focus();
 });
 document.addEventListener("click",e=>{
+  if (e.target.closest(".skip-link")) {
+    e.preventDefault();
+    byId("page-main").focus();
+    return;
+  }
   const b=e.target.closest("button");
   if(!b)return;
   const d=b.dataset;
   if(b.id==="close")dialog.close();
+  else if(d.investAsset!==undefined){
+    const position = investState.portfolio?.positions?.[Number(d.investAsset)];
+    if (!position) return;
+    byId("details").innerHTML = investments.assetDetails(position);
+    dialog.showModal();
+  }
   else if(d.series)showSeries(d.series);
   else if(d.status)saveDecision(d.status);
   else if(d.queue){queue=d.queue;render();view.querySelector('[data-queue="'+queue+'"]').focus();}
   else if(d.page){page+=Number(d.page);render();byId("journal").scrollIntoView();}
   else if(d.category){category=d.category;ledgerMode="spend";page=0;render();byId("journal").scrollIntoView();}
 });
-window.addEventListener("hashchange",()=>{if(dialog.open)dialog.close();notice.textContent="";render();window.scrollTo(0,0);});
+window.addEventListener("hashchange",()=>{
+  if(dialog.open)dialog.close();
+  notice.textContent="";
+  render();
+  updateInvestments();
+  if (location.hash !== "#page-main") {
+    byId("page-main").focus({preventScroll:true});
+    window.scrollTo(0,0);
+  }
+});
 async function start() {
   try {
     const response=await fetch("/api/snapshot");
@@ -155,10 +259,12 @@ async function start() {
     series.sort((a,b)=>Number(b.confidence==="Выраженный повтор")-Number(a.confidence==="Выраженный повтор")||b.history.length-a.history.length||b.history[0].occurred.localeCompare(a.history[0].occurred));
     months=sortedUnique(operations.map(o=>o.occurred.slice(0,7))).reverse();
     accounts=sortedUnique(operations.map(o=>o.account));
-    render();
+    if (investments.readRoute(location.hash).section !== "invest") render();
     return true;
   } catch {
-    if (!operations.length) view.innerHTML='<h1>История недоступна</h1><p>Проверьте запуск Finance Hub и обновите страницу.</p>';
+    if (!operations.length && investments.readRoute(location.hash).section !== "invest") {
+      view.innerHTML='<h1>История недоступна</h1><p>Проверьте запуск Finance Hub и обновите страницу.</p>';
+    }
     return false;
   }
 }
@@ -202,5 +308,11 @@ async function updateSync(manual = false) {
   }
 }
 byId("refresh").addEventListener("click", () => updateSync(true));
+byId("invest-refresh").addEventListener("click", refreshInvestments);
+const initialSection = investments.readRoute(location.hash).section;
+renderNavigation(initialSection);
+if (initialSection === "invest") render();
+updateInvestments();
 updateSync();
+setInterval(updateInvestments, 1800);
 setInterval(() => updateSync(), 10000);
