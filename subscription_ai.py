@@ -39,7 +39,7 @@ def initialize_subscription_ai(db):
 def current_candidate(row, payments):
     from subscription_forecast import paid_rows
 
-    if row["status"] is not None or row["protected"] or row["manual"]:
+    if row["status"] is not None or row["manual"]:
         return None
     paid = paid_rows(payments)
     if not paid:
@@ -195,7 +195,7 @@ def decorate_candidate(item, row, jobs):
     item["ai"] = (details or {}) | {"state":job["state"], "checkedAt":datetime.fromtimestamp(job["updated"], UTC).isoformat()}
     if job["state"] == "determined":
         item.update(kind=details["kind"], decisionSource="ai", status="confirmed",
-                    category=details["category"] or item["category"])
+                    category=row["category"] or details["category"] or item["category"])
     return item
 
 

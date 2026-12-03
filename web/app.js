@@ -132,7 +132,8 @@ async function updateSubscriptionReview(force = false, polling = false) {
     reviewModel = model;
     render();
     if (focused?.dataset.reviewSeries) {
-      const button = Array.from(view.querySelectorAll("[data-review-series]")).find(row => row.dataset.reviewSeries === focused.dataset.reviewSeries);
+      const button = Array.from(view.querySelectorAll("[data-review-series]")).find(row =>
+        row.dataset.reviewSeries === focused.dataset.reviewSeries && row.dataset.reviewDate === focused.dataset.reviewDate);
       (button || view.querySelector(`[data-review-queue="${reviewQueue}"]`))?.focus({preventScroll:true});
     } else if (focused?.dataset.reviewQueue) {
       view.querySelector(`[data-review-queue="${focused.dataset.reviewQueue}"]`)?.focus({preventScroll:true});
@@ -163,12 +164,24 @@ async function openSubscription(id) {
   }
 }
 
-async function writeSubscription(payload) {
+async function writeSubscription(payload, keepDraft = false) {
   const target = byId("review-edit-status");
   try {
     const response = await fetch("/api/spend/subscription", {method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(payload)});
     const item = await response.json();
+    if (response.status === 409 && keepDraft && payload.action === "update" && target?.isConnected) {
+      const current = await readSubscription(payload.id);
+      if (dialog.open && byId("review-edit-status") === target) {
+        openedReview = current;
+        byId("details").innerHTML = reviewUI.editor(current);
+        const form = byId("review-edit");
+        reviewUI.restoreDraft(form, payload);
+        byId("review-edit-status").textContent = "Серия обновилась. Ваши правки восстановлены. Проверьте карточку и сохраните снова.";
+        form.querySelector('[type="submit"]')?.focus();
+      }
+      return;
+    }
     if (!response.ok) throw Error(item.error || "Не удалось сохранить подписку.");
     if (dialog.open && byId("review-edit-status") === target) {
       openedReview = item;
@@ -635,7 +648,7 @@ document.addEventListener("submit", event => {
     try {
       const payload = reviewUI.formPayload(new FormData(event.target), openedReview);
       submit.disabled = true;
-      writeSubscription(payload).finally(() => { submit.disabled = false; });
+      writeSubscription(payload, true).finally(() => { submit.disabled = false; });
     } catch (error) {
       byId("review-edit-status").textContent = error.message;
     }

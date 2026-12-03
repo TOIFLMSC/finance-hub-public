@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from datetime import datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -85,14 +86,20 @@ class CandidateAITests(unittest.TestCase):
         self.assertEqual((view["status"], view["decisionSource"]), ("rejected", "manual"))
 
     def test_manual_decision_wins_concurrent_worker_completion(self):
-        self.add_series("demo", "Spotify")
-        self.provider.return_value = EVIDENCE | {"kind":"recurring"}
-        self.worker.seed()
-        self.assertTrue(self.worker.run_once())
-        with connect(self.database) as separate:
-            set_decision(separate, "demo", "confirmed")
-        resolved = subscription_review(self.db, "demo")
-        self.assertEqual((resolved["status"], resolved["kind"], resolved["decisionSource"]), ("confirmed", "recurring", "manual"))
+        for ai_first in (True, False):
+            key = str(ai_first)
+            self.add_series(key, "Spotify")
+            self.worker.seed()
+            job = claim_candidate(self.db)
+            evidence = EVIDENCE | {"kind":"recurring"}
+            if ai_first:
+                self.assertTrue(apply_candidate_result(self.db, job, evidence))
+            with connect(self.database) as separate:
+                set_decision(separate, key, "confirmed")
+            if not ai_first:
+                self.assertFalse(apply_candidate_result(self.db, job, evidence))
+            resolved = subscription_review(self.db, key)
+            self.assertEqual((resolved["status"], resolved["kind"], resolved["decisionSource"]), ("confirmed", "subscription", "manual"))
 
     def test_manual_edit_preserves_unchanged_ai_kind_and_category(self):
         self.add_series("demo", "Spotify")
@@ -100,8 +107,20 @@ class CandidateAITests(unittest.TestCase):
         self.worker.seed()
         self.worker.run_once()
         current = subscription_review(self.db, "demo")
-        updated = save_subscription_review(self.db, {"action":"update", "id":"demo", "version":current["version"], "label":"Моё название"})
+        updated = save_subscription_review(self.db, {"action":"update", "id":"demo", "version":current["version"], "status":"review"})
         self.assertEqual((updated["kind"], updated["decisionSource"], updated["category"]), ("recurring", "manual", "Публичная категория"))
+
+    def test_label_and_category_edits_keep_queue_eligible_and_are_preserved(self):
+        self.add_series("demo", "Spotify")
+        self.worker.seed()
+        job = claim_candidate(self.db)
+        current = subscription_review(self.db, "demo")
+        edited = save_subscription_review(self.db, {"action":"update", "id":"demo", "version":current["version"],
+                                                    "category":"Моя категория", "label":"Моё название"})
+        self.assertEqual((edited["decisionSource"], edited["ai"]["state"]), (None, "running"))
+        self.assertTrue(apply_candidate_result(self.db, job, EVIDENCE))
+        updated = subscription_review(self.db, "demo")
+        self.assertEqual((updated["label"], updated["category"], updated["decisionSource"]), ("Моё название", "Моя категория", "ai"))
 
     def test_changed_payment_features_discard_late_result(self):
         self.add_series("demo", "Spotify")
@@ -179,7 +198,8 @@ class CandidateAITests(unittest.TestCase):
         self.provider.assert_not_called()
 
     def test_provider_request_parameters_and_raw_response_shape(self):
-        root = {"status":"completed", "output":[{"type":"web_search_call","action":{"sources":[{"url":PUBLIC_URL}]}},
+        root = {"status":"completed", "output":[{"type":"web_search_call", "status":"completed",
+            "action":{"type":"search", "sources":[{"url":PUBLIC_URL}]}},
             {"type":"message","content":[{"type":"output_text","text":json.dumps(EVIDENCE),"annotations":[]}]}]}
         opener = MagicMock()
         opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(root).encode()
@@ -192,8 +212,17 @@ class CandidateAITests(unittest.TestCase):
         self.assertEqual(payload["tools"][0]["type"], "web_search")
         self.assertEqual(payload["tools"][0]["filters"]["allowed_domains"], ["spotify.com"])
         self.assertNotIn("private-account", request.data.decode())
-        root["output"][0]["action"]["sources"] = []
+        root["output"][0]["action"]["sources"] = [{"url":"https://www.spotify.com/about/"}]
+        root["output"][1]["content"][0]["annotations"] = [{"type":"url_citation", "url":PUBLIC_URL}]
         self.assertEqual(parse_response(root)["sources"], [])
         root["output"].pop(0)
         with self.assertRaises(ResearchError):
             parse_response(root)
+
+    def test_interrupted_http_body_is_retryable_and_sanitized(self):
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value.read.side_effect = IncompleteRead(b"internal response")
+        with self.assertRaises(ResearchError) as captured:
+            OpenAIResearch("sk-secret", opener=opener).research_merchant("Spotify")
+        self.assertEqual((captured.exception.code, captured.exception.retry), ("provider_unavailable", True))
+        self.assertNotIn("internal response", str(captured.exception))

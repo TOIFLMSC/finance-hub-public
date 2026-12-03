@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request
@@ -100,13 +101,13 @@ def parse_response(root):
     for item in root["output"]:
         if not isinstance(item, dict):
             continue
-        if item.get("type") == "web_search_call" and item.get("status") in {None, "completed"}:
+        if item.get("type") == "web_search_call" and item.get("status") == "completed":
             action = item.get("action")
-            if isinstance(action, dict):
+            if isinstance(action, dict) and action.get("type") in {"search", "open_page", "find_in_page"}:
                 used_search = True
                 sources = array(action.get("sources"))
                 urls.update(source["url"] for source in sources if isinstance(source, dict) and isinstance(source.get("url"), str))
-                if isinstance(action.get("url"), str):
+                if action["type"] in {"open_page", "find_in_page"} and isinstance(action.get("url"), str):
                     urls.add(action["url"])
         if item.get("type") == "message":
             for content in array(item.get("content")):
@@ -116,9 +117,6 @@ def parse_response(root):
                     raise ResearchError("research_incomplete")
                 if content.get("type") == "output_text" and isinstance(content.get("text"), str):
                     responses.append(content["text"])
-                    urls.update(annotation["url"] for annotation in array(content.get("annotations"))
-                                if isinstance(annotation, dict) and annotation.get("type") == "url_citation"
-                                and isinstance(annotation.get("url"), str))
     if not used_search or len(responses) != 1:
         raise ResearchError("research_incomplete")
     try:
@@ -166,7 +164,7 @@ class OpenAIResearch:
             if code in {400, 401, 402, 403, 404}:
                 raise ResearchError("provider_unavailable", shared=True) from None
             raise ResearchError("provider_unavailable", retry=code in {408, 429} or 500 <= code < 600, shared=True) from None
-        except (URLError, OSError):
+        except (URLError, OSError, HTTPException):
             raise ResearchError("provider_unavailable", retry=True, shared=True) from None
         except (ValueError, RecursionError):
             raise ResearchError("research_incomplete") from None

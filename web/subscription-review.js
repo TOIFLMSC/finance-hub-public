@@ -65,7 +65,7 @@ globalThis.financeSubscriptionReview = (() => {
     return `<article class="panel space"><div class="between"><h2>Календарь ожидаемых платежей</h2>
       <label>Месяц <select id="review-calendar-month">${options(months.map(value => [value, month.format(new Date(value + "-01T00:00:00Z"))]), selected)}</select></label></div>
       ${payments.length ? `<div class="spend-table"><table><thead><tr><th>Дата</th><th>Подписка</th><th>Сумма</th></tr></thead>
-        <tbody>${payments.map(row => `<tr><td>${day(row.date)}</td><td><button class="link" type="button" data-review-series="${escape(row.id)}">
+        <tbody>${payments.map(row => `<tr><td>${day(row.date)}</td><td><button class="link" type="button" data-review-series="${escape(row.id)}" data-review-date="${escape(row.date)}">
         ${escape(row.label)}</button>${row.review ? '<small class="stack">К пересмотру</small>' : ""}</td><td>${amount(row.cents, row.currency)}</td></tr>`).join("")}
         </tbody></table></div>` : '<p class="empty">В этом месяце ожидаемых платежей нет.</p>'}</article>`;
   }
@@ -131,5 +131,14 @@ globalThis.financeSubscriptionReview = (() => {
     return {action:"update", id:item.id, version:item.version, ...changed};
   }
 
-  return {render, editor, candidates, formPayload};
+  function restoreDraft(form, payload) {
+    for (const name of ["label", "kind", "category", "status", "amount", "currency", "cadence", "nextDate"]) {
+      if (!Object.hasOwn(payload, name)) continue;
+      const field = form.elements.namedItem(name);
+      const value = payload[name];
+      field.value = value == null ? "" : name === "amount" ? String(value / 100).replace(".", ",") : value;
+    }
+  }
+
+  return {render, editor, candidates, formPayload, restoreDraft};
 })();
