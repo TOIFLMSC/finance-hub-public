@@ -212,29 +212,32 @@ class InvestLedger:
         for row in rows:
             item = json.loads(row["payload"]) | {"key": row["id"], "account": row["account"]}
             if item["type"] in FEE_TYPES and item["state"] == EXECUTED and row["parent_source_id"] and item.get("payment"):
-                item["commissionDuplicate"] = InvestLedger._duplicate_fee(db, row, item["payment"])
+                parent, duplicate = InvestLedger._fee_parent(db, row, item["payment"])
+                item["commissionDuplicate"] = duplicate
+                if parent is not None:
+                    item["feeParentKey"] = parent
             yield item
 
     @staticmethod
-    def _duplicate_fee(db, row, payment):
+    def _fee_parent(db, row, payment):
         parent = db.execute("""SELECT operation.payload, operation.id
             FROM invest_operation_alias AS alias JOIN invest_operation AS operation ON operation.id=alias.row_id
             WHERE alias.account=? AND alias.source_id=? AND operation.state=?""",
                             (row["account"], row["parent_source_id"], EXECUTED)).fetchone()
         if parent is None:
-            return False
+            return None, False
         value = json.loads(parent["payload"]).get("commission")
         if not value or value["currency"] != payment["currency"]:
-            return False
+            return parent["id"], False
         charge = abs(Decimal(value["value"]))
         if charge == 0 or Decimal(payment["value"]) != -charge:
-            return False
+            return parent["id"], False
         earlier = db.execute("""SELECT fee.payload FROM invest_operation AS fee
             JOIN invest_operation_alias AS alias
               ON fee.account=alias.account AND fee.parent_source_id=alias.source_id
             WHERE alias.account=? AND alias.row_id=? AND fee.id < ? AND fee.state=? AND fee.kind IN (?, ?)""",
                              (row["account"], parent["id"], row["id"], EXECUTED, *sorted(FEE_TYPES)))
-        return all(json.loads(entry["payload"]).get("payment") != payment for entry in earlier)
+        return parent["id"], all(json.loads(entry["payload"]).get("payment") != payment for entry in earlier)
 
     def get_operations(self, account, start, end, *, instrument=None, kind=None, state=None, page=1, limit=50):
         if page < 1 or page > 100000 or not 1 <= limit <= 250:

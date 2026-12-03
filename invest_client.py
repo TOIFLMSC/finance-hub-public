@@ -24,6 +24,7 @@ METHODS = {
     "OperationsService/GetOperationsByCursor", "OperationsService/GetBrokerReport",
     "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
+    "InstrumentsService/BondBy", "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
 }
 
 
@@ -219,23 +220,23 @@ def position(data):
     return details
 
 
+def verified_opener(ca_file=None):
+    context = ssl.create_default_context()
+    if ca_file is not None:
+        try:
+            context.load_verify_locations(cafile=str(ca_file))
+        except OSError:
+            raise InvestError("invalid_ca_file") from None
+    return build_opener(HTTPSHandler(context=context), NoRedirect())
+
+
 class InvestClient:
     def __init__(self, token, *, timeout=10, opener=None, ca_file=None):
         if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise InvestError("invalid_token")
         self._token = token
         self.timeout = timeout
-        self.opener = self._opener(ca_file) if opener is None else opener
-
-    @staticmethod
-    def _opener(ca_file):
-        context = ssl.create_default_context()
-        if ca_file is not None:
-            try:
-                context.load_verify_locations(cafile=str(ca_file))
-            except OSError:
-                raise InvestError("invalid_ca_file") from None
-        return build_opener(HTTPSHandler(context=context), NoRedirect())
+        self.opener = verified_opener(ca_file) if opener is None else opener
 
     def _post(self, method, payload):
         if method not in METHODS:
@@ -345,7 +346,7 @@ class InvestClient:
     def get_instrument(self, uid):
         fields = self._post("InstrumentsService/GetInstrumentBy", {"idType": "INSTRUMENT_ID_TYPE_UID", "id": uid})
         item = require_dict(fields.get("instrument"))
-        result = text_fields(item, "uid", "figi", "ticker", "classCode", "name", "currency", "instrumentType",
+        result = text_fields(item, "uid", "figi", "ticker", "classCode", "name", "currency", "sector", "instrumentType",
                              "instrumentKind", "first1dayCandleDate")
         if result.pop("uid", None) != uid:
             raise InvestError("invalid_response")
@@ -387,13 +388,52 @@ class InvestClient:
         events = []
         for row in rows(result, field):
             occurred = row.get(day)
-            reference = row.get("recordDate") if kind == "dividend" else occurred
+            rights = row.get("recordDate") if kind == "dividend" else row.get("fixDate")
+            reference = rights if kind == "dividend" else occurred
             if occurred and reference:
                 status = "canceled" if str(row.get("dividendType")).strip().lower() in {"cancelled","canceled"} else "announced"
                 events.append({"time": utc_text(occurred), "amount": optional(row, payment, money),
-                               "sourceTime": utc_text(reference),
+                               "sourceTime": utc_text(reference), "rightsTime": utc_text(rights) if rights else None,
                                "kind": kind, "status": status, "source": "t-invest-rest"})
         return events
+
+    def get_bond_redemptions(self, uid, start, end):
+        result = self._post("InstrumentsService/GetBondEvents", {"instrumentId": uid, "from": start, "to": end,
+                                                                 "type": "EVENT_TYPE_MTY"})
+        events = []
+        for row in rows(result, "events"):
+            if row.get("eventType") != "EVENT_TYPE_MTY" or not row.get("eventDate"):
+                continue
+            rights = row.get("fixDate")
+            kind = "amortization" if row.get("operationType") in {"CA", "OA"} else "redemption"
+            events.append({"time": utc_text(row.get("payDate") or row["eventDate"]),
+                           "amount": optional(row, "payOneBond", money), "sourceTime": utc_text(row["eventDate"]),
+                           "rightsTime": utc_text(rights) if rights else None, "kind": kind,
+                           "status": "default" if row.get("execution") in {"D", "TD", "T"} else "announced",
+                           "source": "t-invest-rest"})
+        return events
+
+    def get_bond_terms(self, uid, start, end):
+        details = self._post("InstrumentsService/BondBy", {"idType": "INSTRUMENT_ID_TYPE_UID", "id": uid})
+        instrument = require_dict(details.get("instrument"))
+        if instrument.get("uid") != uid:
+            raise InvestError("invalid_response")
+        description = money(instrument.get("nominal"))
+        result = self._post("InstrumentsService/GetAccruedInterests", {"instrumentId": uid, "from": start, "to": end})
+        terms = []
+        for row in rows(result, "accruedInterests"):
+            nominal = optional(row, "nominal", quotation)
+            relative = optional(row, "valuePercent", quotation)
+            accrued = optional(row, "value", quotation)
+            if nominal is None or relative is None or accrued is None or nominal <= 0:
+                continue
+            if abs(nominal * relative / 100 - accrued) > Decimal("0.02"):
+                continue
+            currency = description["currency"]
+            terms.append({"time": utc_text(row.get("date")), "source": "t-invest-rest-accrued-interests",
+                          "nominal": {"value": decimal_text(nominal), "currency": currency},
+                          "aci": {"value": decimal_text(accrued), "currency": currency}})
+        return terms
 
     def generate_report(self, account, start, end):
         data = self._post("OperationsService/GetBrokerReport", {

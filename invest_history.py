@@ -7,13 +7,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 from invest_client import READ_ONLY, InvestError, read_only_accounts, utc_text
+from invest_historical import validate_period
 from invest_sync import SUPPORTED_TYPES
 
 
 class InvestHistory:
-    def __init__(self, ledger, market, client_factory, *, clock=lambda: datetime.now(UTC)):
+    def __init__(self, ledger, market, client_factory, *, analytics=None, clock=lambda: datetime.now(UTC)):
         self.ledger = ledger
         self.market = market
+        self.analytics = analytics
         self.client_factory = client_factory
         self.clock = clock
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="finance-hub-history")
@@ -38,6 +40,10 @@ class InvestHistory:
 
     def request_report(self, account, start, end):
         return self._submit(("report", account, start, end), self._load_report, account, start, end)
+
+    def request_analytics(self, account, first, last):
+        validate_period(first, last)
+        return self._submit(("analytics", account, first, last), self._load_analytics, account, first, last)
 
     def _submit(self, key, action, *args):
         with self._lock:
@@ -139,3 +145,7 @@ class InvestHistory:
     def _load_report(self, client, account, start, end):
         self._accounts(client, account)
         return self.market.refresh_report(client, account, start, end)
+
+    def _load_analytics(self, client, account, first, last):
+        self._accounts(client, account)
+        return self.analytics.refresh(client, account, first, last)

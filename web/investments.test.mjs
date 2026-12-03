@@ -7,10 +7,12 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("./investments.js", import.meta.url), "utf8");
 const journalSource = readFileSync(new URL("./invest-journal.js", import.meta.url), "utf8");
+const analyticsSource = readFileSync(new URL("./invest-analytics.js", import.meta.url), "utf8");
 const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const context = vm.createContext({});
 vm.runInContext(source, context);
 vm.runInContext(journalSource, context);
+vm.runInContext(analyticsSource, context);
 const {readRoute, renderInvestments} = context.financeInvestments;
 
 const price = (value, currency = "RUB") => ({value, currency});
@@ -72,6 +74,37 @@ test("journal links retain account scope and CSV uses the same filters as the ta
   assert.match(body, /Купон/);
   assert.match(body, /operations\.csv\?[^"]*account=closed%2Faccount[^"]*kind=OPERATION_TYPE_COUPON/);
   assert.match(body, /Брокерский отчёт/);
+});
+
+test("historical analytics retain account scope and distinguish quote gaps from missing FX", () => {
+  const route = readRoute("#invest/analytics/second");
+  assert.equal(route.account, "second");
+  assert.equal(route.analytic, "analytics");
+  const filters = {from:"2026-06-01", to:"2026-06-03"};
+  const markup = render("#invest/analytics/second", {analyticsFilters:filters, analytics:{
+    series:{firstReliable:"2026-06-01", points:[{date:"2026-06-01",value:"100"},
+      {date:"2026-06-02",value:null,reason:"missing_quote"}, {date:"2026-06-03",value:null,reason:"missing_fx"}]},
+    benchmark:{points:[]}, returns:{profit:null, profitReason:"incomplete_valuation", xirr:{}, twr:{}},
+    composition:[], realized:[], incompleteBasis:[], instruments:{}, flows:[],
+  }});
+  assert.match(markup, /href="#invest\/payouts\/second"/);
+  assert.match(markup, /Нет цены закрытия/);
+  assert.match(markup, /Нет курса ЦБ/);
+  assert.match(markup, /aria-label="Дневная стоимость/);
+  assert.match(markup, /value="second" selected/);
+  assert.equal(context.financeAnalytics.defaultFilters(new Date("2026-06-20T11:00Z"), "year").from, "2026-01-01");
+});
+
+test("payouts show unknown coverage and label canceled announcements", () => {
+  const markup = render("#invest/payouts", {analyticsFilters:{from:"2026-06-01", to:"2026-06-30"}, analytics:{
+    posted:[], postedCoverage:"unconfirmed", regularTotals:{}, taxTotals:{},
+    announced:[{date:"2026-06-04",sourceTime:"2026-06-01",instrument:"<demo>",kind:"dividend",status:"canceled"}],
+  }});
+  assert.match(markup, /Покрытие журнала за период не подтверждено/);
+  assert.match(markup, /Отменено/);
+  assert.match(markup, /Дата реестра/);
+  assert.match(markup, /&lt;demo&gt;/);
+  assert.doesNotMatch(markup, /За выбранный период записей нет/);
 });
 
 test("applying a filter updates CSV URL even when the table stays empty", async () => {

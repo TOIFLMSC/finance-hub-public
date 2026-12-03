@@ -4,6 +4,7 @@ const dialog = document.querySelector("dialog");
 const notice = document.querySelector("#notice");
 const investments = globalThis.financeInvestments;
 const journalUI = globalThis.financeJournal;
+const analyticsUI = globalThis.financeAnalytics;
 const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
 const money = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:2, signDisplay:"negative"});
 const monthName = new Intl.DateTimeFormat("ru-RU", {month:"long", year:"numeric", timeZone:"UTC"});
@@ -22,6 +23,11 @@ let openedSeries = null;
 let investState = {overview:null, routeKey:null};
 let investRequest = 0, investPendingRoute = null, investManual = false, investManualError = false;
 let journalFilters = journalUI?.defaultFilters(), journalError = "";
+let analyticsFilters = analyticsUI?.defaultFilters(), analyticsError = "", analyticsPane = "value";
+let analyticsStructure = "instrument";
+let payoutKind = "";
+let analyticsCache = null, analyticsNextRead = 0;
+let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
 let marketInstrument = null, marketPending = false;
 const pageSize = 30;
 const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
@@ -98,8 +104,9 @@ function renderNavigation(section) {
   byId("spend-controls").hidden = isInvest;
   for(const a of document.querySelectorAll("nav a")) {
     const primary = Boolean(a.closest(".topbar"));
-    const isJournal = isInvest && investments.readRoute(location.hash).journal;
-    const current = primary ? (isInvest ? "#invest" : "#spend") : isJournal ? "#invest/operations" : "#" + section;
+    const route = investments.readRoute(location.hash);
+    const subpage = route.analytic || (route.journal ? "operations" : "");
+    const current = primary ? (isInvest ? "#invest" : "#spend") : subpage ? "#invest/" + subpage : "#" + section;
     if (a.hash === current) {
       a.setAttribute("aria-current", primary && section === "subscriptions" ? "location" : "page");
     } else {
@@ -112,7 +119,20 @@ function render() {
   renderNavigation(route.section);
   if (route.section === "invest") {
     const saved = investState.routeKey === location.hash ? investState : {overview:investState.overview};
-    investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError});
+    const renderKey = route.analytic ? location.hash + "|" + analyticsUI.query(analyticsFilters) : null;
+    const focused = document.activeElement;
+    const restoreFocus = renderKey && renderKey === renderedAnalyticsKey && view.contains(focused)
+      && (["analytics-day","analytics-structure","analytics-payout-kind"].includes(focused.id) || focused.dataset.analyticsPane);
+    if (renderKey !== renderedAnalyticsKey) selectedAnalyticsDate = null;
+    renderedAnalyticsKey = renderKey;
+    investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError, analyticsFilters,
+      analyticsError, analyticsPane, analyticsStructure, payoutKind});
+    if (route.analytic && saved.analytics) analyticsUI.draw(view, saved.analytics, selectedAnalyticsDate,
+      day => { selectedAnalyticsDate = day; });
+    if (restoreFocus) {
+      const target = focused.id ? byId(focused.id) : view.querySelector(`[data-analytics-pane="${focused.dataset.analyticsPane}"]`);
+      target?.focus({preventScroll:true});
+    }
     return;
   }
   view.innerHTML = route.section === "subscriptions" ? subscriptions() : spending();
@@ -144,11 +164,21 @@ async function readJournalReport(filters) {
   return response.ok ? response.json() : null;
 }
 
+async function readAnalytics(route, filters, cacheKey) {
+  if (analyticsCache?.key === cacheKey && Date.now() < analyticsNextRead) return analyticsCache.data;
+  const response = await fetch("/api/invest/" + route.analytic + "?" + analyticsUI.query(filters));
+  if (!response.ok) {
+    if (response.status === 400) throw Error("Проверьте счёт и период до 366 дней.");
+    throw Error("История временно недоступна.");
+  }
+  return response.json();
+}
+
 async function updateInvestments() {
   const routeKey = location.hash;
   const route = investments.readRoute(routeKey);
-  const filters = route.journal ? {...journalFilters} : null;
-  const requestKey = filters ? routeKey + "|" + journalUI.query(filters) : routeKey;
+  const filters = route.journal ? {...journalFilters} : route.analytic ? {...analyticsFilters, account:route.account || ""} : null;
+  const requestKey = filters ? routeKey + "|" + (route.analytic ? analyticsUI : journalUI).query(filters) : routeKey;
   if (route.section !== "invest" || investPendingRoute === requestKey || dialog.open) return;
   const request = ++investRequest;
   investPendingRoute = requestKey;
@@ -156,11 +186,19 @@ async function updateInvestments() {
     const overview = await readInvestOverview();
     let portfolio = null, portfolioError = false;
     let journal = null, report = null;
+    let analytics = null, readError = "";
     if (route.journal) {
       try {
         [journal, report] = await Promise.all([readJournal(filters), readJournalReport(filters)]);
       } catch {
         journalError = "Данные журнала временно недоступны";
+      }
+    } else if (route.analytic) {
+      try {
+        analytics = await readAnalytics(route, filters, requestKey);
+      } catch (error) {
+        readError = error.message || "История временно недоступна.";
+        if (analyticsCache?.key === requestKey && !readError.startsWith("Проверьте")) analytics = analyticsCache.data;
       }
     } else if (route.account) {
       try {
@@ -173,9 +211,14 @@ async function updateInvestments() {
     if (portfolio?.version !== undefined && portfolio.version !== overview.version) return;
     const known = overview.accounts?.some(account => account.id === route.account);
     const waiting = ["loading", "disconnected"].includes(overview.state);
-    if (route.account && !waiting && (known || overview.error) && !portfolio) portfolioError = true;
-    const missing = Boolean(route.account && !portfolio && !portfolioError && !waiting);
-    const updated = {overview, routeKey, portfolio, missing, portfolioError, journal, report, filters};
+    if (route.account && !route.journal && !route.analytic && !waiting && (known || overview.error) && !portfolio) portfolioError = true;
+    const missing = Boolean(route.account && !route.journal && !route.analytic && !portfolio && !portfolioError && !waiting);
+    if (analytics && analytics !== analyticsCache?.data) {
+      analyticsCache = {key:requestKey, data:analytics};
+      analyticsNextRead = Date.now() + (analytics.refresh?.state === "loading" ? 5000 : 60000);
+    }
+    const updated = {overview, routeKey, portfolio, missing, portfolioError, journal, report, filters, analytics, readError};
+    if (route.analytic && readError !== investState.readError) analyticsError = readError;
     const changed = JSON.stringify(updated) !== JSON.stringify(investState);
     investState = updated;
     byId("invest-refresh").disabled = investManual || ["loading", "disconnected"].includes(overview.state);
@@ -188,7 +231,9 @@ async function updateInvestments() {
       const previousState = summary?.state === "loading" ? summary.snapshotState : summary?.state;
       const overview = summary?.total ? {...summary, state:previousState === "ready" ? "stale" : previousState} : null;
       const portfolio = investState.routeKey === routeKey ? investState.portfolio : null;
-      const updated = {overview, routeKey, portfolio, missing:false, error:true};
+      const analytics = route.analytic && analyticsCache?.key === requestKey ? analyticsCache.data : null;
+      const updated = {overview, routeKey, portfolio, analytics, missing:false, error:true};
+      if (route.analytic) analyticsError = "Связь с локальным сервисом недоступна. Показаны сохранённые данные, если они есть.";
       byId("invest-job-status").textContent = "Связь с локальным сервисом недоступна";
       byId("invest-refresh").disabled = false;
       if (JSON.stringify(updated) !== JSON.stringify(investState)) {
@@ -199,6 +244,27 @@ async function updateInvestments() {
   } finally {
     if (request === investRequest) investPendingRoute = null;
   }
+}
+
+async function refreshAnalytics() {
+  const route = investments.readRoute(location.hash);
+  const payload = {...analyticsFilters, account:route.account || ""};
+  const button = byId("invest-analytics-refresh");
+  if (button) button.disabled = true;
+  analyticsError = "";
+  try {
+    const response = await fetch("/api/invest/analytics/refresh", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)});
+    if (response.status === 400) throw Error("Проверьте счёт и период до 366 дней.");
+    if (!response.ok) throw Error("Не удалось запустить обновление периода.");
+  } catch (error) {
+    analyticsError = error.message || "Не удалось запустить обновление периода.";
+    render();
+  }
+  analyticsNextRead = 0;
+  investPendingRoute = null;
+  await updateInvestments();
+  if (button?.isConnected && investState.analytics?.refresh?.state !== "loading") button.disabled = false;
 }
 
 async function requestJournalWork(action) {
@@ -325,6 +391,18 @@ document.addEventListener("click",e=>{
     byId("invest-market-request")?.addEventListener("click", () => requestAssetMarket(position.instrumentUid));
   }
   else if(b.id==="invest-journal-refresh")requestJournalWork("operations");
+  else if(b.id==="invest-analytics-refresh")refreshAnalytics();
+  else if(d.analyticsPane) {
+    analyticsPane = d.analyticsPane;
+    render();
+    view.querySelector(`[data-analytics-pane="${analyticsPane}"]`)?.focus();
+  }
+  else if(d.analyticsPeriod) {
+    analyticsFilters = analyticsUI.defaultFilters(new Date(), d.analyticsPeriod);
+    analyticsError = "";
+    analyticsNextRead = 0;
+    updateInvestments();
+  }
   else if(b.id==="invest-report-request")requestJournalWork("report");
   else if(d.investPage){journalFilters.page=d.investPage;updateInvestments();}
   else if(d.series)showSeries(d.series);
@@ -334,6 +412,18 @@ document.addEventListener("click",e=>{
   else if(d.category){category=d.category;ledgerMode="spend";page=0;render();byId("journal").scrollIntoView();}
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "invest-analytics-filters") {
+    event.preventDefault();
+    const route = investments.readRoute(location.hash);
+    const fields = Object.fromEntries(new FormData(event.target));
+    analyticsFilters = {from:fields.from, to:fields.to};
+    analyticsError = "";
+    analyticsNextRead = 0;
+    const next = "#invest/" + route.analytic + (fields.account ? "/" + encodeURIComponent(fields.account) : "");
+    if (location.hash !== next) location.hash = next;
+    else updateInvestments();
+    return;
+  }
   if (event.target.id !== "invest-journal-filters") return;
   event.preventDefault();
   const data = new FormData(event.target);
@@ -344,11 +434,22 @@ document.addEventListener("submit", event => {
   if (location.hash !== next) location.hash = next;
   else updateInvestments();
 });
+document.addEventListener("change", event => {
+  if (event.target.id === "analytics-structure") {
+    analyticsStructure = event.target.value;
+    render();
+  }
+  if (event.target.id === "analytics-payout-kind") {
+    payoutKind = event.target.value;
+    render();
+  }
+});
 window.addEventListener("hashchange",()=>{
   if(dialog.open)dialog.close();
   marketInstrument = null;
   const route = investments.readRoute(location.hash);
   if (route.journal) journalFilters = {...journalFilters, account:route.account || "", page:"1"};
+  if (route.analytic) analyticsError = "";
   notice.textContent="";
   render();
   updateInvestments();

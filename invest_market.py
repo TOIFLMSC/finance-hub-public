@@ -56,7 +56,7 @@ class InvestMarket:
         db.row_factory = sqlite3.Row
         return db
 
-    def refresh(self, client, uid, start, end):
+    def refresh(self, client, uid, start, end, *, redemptions=False):
         start, end = utc_text(start), utc_text(end)
         if start > end:
             raise InvestError("invalid_window")
@@ -71,6 +71,8 @@ class InvestMarket:
             events_start = (datetime.fromisoformat(start) - timedelta(days=60)).isoformat(timespec="microseconds")
         for first, last in time_windows(events_start, end):
             events.extend(client.get_issuer_events(instrument, first, last))
+            if redemptions and instrument["kind"] == "bond":
+                events.extend(client.get_bond_redemptions(uid, first, last))
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""INSERT INTO invest_instrument VALUES (?,?)
@@ -78,9 +80,11 @@ class InvestMarket:
             db.executemany("""INSERT INTO invest_candle VALUES (?,?,?)
                 ON CONFLICT(uid,occurred) DO UPDATE SET payload=excluded.payload""",
                            ((uid, at, to_payload(item)) for at, item in candles.items()))
-            db.execute("""DELETE FROM invest_issuer_event WHERE uid=? AND source_time BETWEEN ? AND ?
-                AND (json_extract(payload,'$.kind')='coupon' OR json_extract(payload,'$.sourceTime') IS NOT NULL)""",
-                       (uid, events_start, end))
+            managed = {"bond": ["coupon", "redemption", "amortization"] if redemptions else ["coupon"],
+                       "share": ["dividend"]}.get(instrument["kind"], [])
+            for kind in managed:
+                db.execute("""DELETE FROM invest_issuer_event WHERE uid=? AND source_time BETWEEN ? AND ?
+                    AND json_extract(payload,'$.kind')=?""", (uid, events_start, end, kind))
             db.executemany("""DELETE FROM invest_issuer_event WHERE uid=? AND occurred=?
                 AND json_extract(payload,'$.kind')=? AND json_extract(payload,'$.sourceTime') IS NULL""",
                            ((uid, item["time"], item["kind"]) for item in events))

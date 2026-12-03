@@ -61,3 +61,20 @@ aside .local{color:#c0cfc7}
   .invest-hero,.invest-grid{grid-template-columns:minmax(0,1fr)}
   .invest-summary{justify-self:start}
 }
+.analytics-totals,.analytics-metrics {display:flex;flex-wrap:wrap;gap:1rem 1.75rem;margin:.6rem 0}
+.analytics-totals span {display:flex;gap:.45rem;align-items:baseline}
+.analytics-metrics > div {flex:1 1 10rem;padding:.7rem .9rem;background:#f3f6fb;border-radius:.7rem}
+.analytics-metrics strong {font-size:1.3rem}
+.analytics-figure {margin:1rem 0 0}
+.analytics-figure canvas {display:block;width:100%;height:auto;background:#f6f9fd;border-radius:.75rem}
+.analytics-figure figcaption {display:flex;flex-wrap:wrap;gap:.6rem 1.3rem;margin:.65rem 0;font-size:.88rem}
+.analytics-figure figcaption span {border-left:.3rem solid #2864ca;padding-left:.55rem}
+.analytics-figure figcaption span + span {border-color:#ad590d}
+.analytics-figure label,.analytics-figure output {display:block;margin:.4rem 0}
+.analytics-figure input {width:100%;margin:0}
+.analytics-scroll {overflow:auto}
+.analytics-list {margin:.5rem 0 0;padding:0;list-style:none}
+.analytics-list li {display:flex;justify-content:space-between;gap:.8rem;padding:.55rem 0;border-bottom:1px solid #e4eaf1}
+.analytics-list li > span {flex-grow:1}
+.analytics-list meter {width:5.5rem;align-self:center}
+[data-analytics-pane][aria-pressed="true"] {color:#fff;background:#234c93;border-color:#234c93}
