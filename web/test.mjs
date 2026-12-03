@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {test} from "node:test";
 import {setImmediate} from "node:timers";
-import {URL} from "node:url";
+import {URL, URLSearchParams} from "node:url";
 import vm from "node:vm";
 
 const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const investments = readFileSync(new URL("./investments.js", import.meta.url), "utf8");
+const spending = readFileSync(new URL("./spending.js", import.meta.url), "utf8");
 const receipt = {state:"ok", bridge_seen:new Date().toISOString(), start:"2026-12-07",
   end:"2026-12-13", last_success:"2026-12-13T12:30:00+03:00"};
 
@@ -17,9 +18,11 @@ async function screen(sync, snapshot = {operations:[], series:[]}, hash = "#subs
     return elements.get(id);
   };
   const document = {getElementById:element, querySelector:element, querySelectorAll:()=>[], addEventListener(){}};
-  const context = vm.createContext({document, window:{addEventListener(){}}, location:{hash},
-    fetch:async url=>({ok:true, json:async ()=>url==="/api/sync"?sync:snapshot}), setInterval(){}});
+  const overview = {coverage:{state:"unconfirmed"},categories:[],merchants:[],buckets:[],options:{accounts:[],currencies:["RUB"]}};
+  const context = vm.createContext({document, URLSearchParams, window:{addEventListener(){}}, location:{hash},
+    fetch:async url=>({ok:true, json:async ()=>url==="/api/sync"?sync:url.startsWith("/api/spend/overview?")?overview:snapshot}), setInterval(){}});
   vm.runInContext(investments, context);
+  vm.runInContext(spending, context);
   vm.runInContext(app, context);
   await new Promise(resolve=>setImmediate(resolve));
   return {element, showSeries:id=>context.showSeries(id)};

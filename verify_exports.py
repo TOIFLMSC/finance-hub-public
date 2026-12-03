@@ -56,6 +56,7 @@ def run_order(path, sequence, expected_week_count, period):
             import_csv(db, *item)
 
         contents = rows(db, f"SELECT id, {COLUMNS} FROM operation ORDER BY id")
+        spending_evidence = rows(db, "SELECT * FROM spending_bank_evidence ORDER BY operation")
         remaining = {(row[0], *row[1:5]) for row in contents}
         require(set(before) <= remaining, "Изменились идентификаторы существующих операций")
         in_week = [r for r in contents if period[0] <= r[1][:10] <= period[1]]
@@ -69,6 +70,8 @@ def run_order(path, sequence, expected_week_count, period):
         require(rows(db, f"SELECT id, {COLUMNS} FROM operation ORDER BY id") == contents,
                 "При повторе изменились операции или их идентификаторы")
         require(subscription_state(db) == subscriptions, "Изменились решения, серии или связанные операции")
+        require(rows(db, "SELECT * FROM spending_bank_evidence ORDER BY operation") == spending_evidence,
+                "При повторе изменились банковские даты, виды или категории операций")
     return Counter(row[1:] for row in contents), len(subscriptions[0]), len(subscriptions[1])
 
 

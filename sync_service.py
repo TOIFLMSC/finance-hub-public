@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from ledger_sync import import_csv
+from spending import record_spending_receipt
 from subscriptions import refresh_subscriptions
 
 MOSCOW = timezone(timedelta(hours=3))
@@ -300,6 +301,7 @@ class SyncService:
                     audit = last.isoformat() if not row["audit"] or (last - first).days >= 29 else row["audit"]
                     db.execute("INSERT INTO export_receipt VALUES (?,?,?,?,?,?)",
                                (result["id"], now, row["job_start"], row["job_end"], digest, json.dumps(counts)))
+                    record_spending_receipt(db, result["id"], row["job_start"], row["job_end"], row["last_check"])
                     db.execute("""UPDATE export_sync SET last_success=?,start=?,end=?,audit=?,counts=?""",
                                (now, row["job_start"], row["job_end"], audit, json.dumps(counts)))
                     outcome = "ok"
