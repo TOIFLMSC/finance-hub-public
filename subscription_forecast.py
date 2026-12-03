@@ -202,7 +202,7 @@ def save_subscription_review(db, data):
                     return current
             if decide and current["decisionSource"] == "ai":
                 fields.setdefault("kind", current["kind"])
-                fields.setdefault("category", current["ai"]["category"] or None)
+                fields.setdefault("category", current["category"])
             if action in {"link", "unlink"}:
                 _update_link(db, current, data.get("operation"), unlink=action == "unlink")
             elif action == "cancel":

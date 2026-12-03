@@ -121,6 +121,8 @@ class CandidateAITests(unittest.TestCase):
         self.assertTrue(apply_candidate_result(self.db, job, EVIDENCE))
         updated = subscription_review(self.db, "demo")
         self.assertEqual((updated["label"], updated["category"], updated["decisionSource"]), ("Моё название", "Моя категория", "ai"))
+        reviewed = save_subscription_review(self.db, {"action":"reconsider", "id":"demo", "version":updated["version"]})
+        self.assertEqual((reviewed["category"], reviewed["decisionSource"]), ("Моя категория", "manual"))
 
     def test_changed_payment_features_discard_late_result(self):
         self.add_series("demo", "Spotify")
