@@ -136,3 +136,22 @@ class SubscriptionReviewTests(unittest.TestCase):
         self.assertGreater(subscription_review(self.db,item["id"])["version"], item["version"])
         with self.assertRaises(ReviewConflict):
             save_subscription_review(self.db, {"action":"update", "id":item["id"], "version":item["version"], "category":"Устарело"})
+
+    def test_analytics_eligibility_correction_and_transfer_do_not_count_as_paid(self):
+        item = self.create()
+        row = list(bank_row("02.12.2026", "Local subscription", "-399"))
+        window = ("2026-12-01", "2026-12-03")
+        import_csv(self.db, bank_csv(row), *window)
+        item = save_subscription_review(self.db, {"action":"link", "id":item["id"], "version":item["version"], "operation":1})
+        self.assertEqual(forecast_subscriptions(self.db,date(2026,12,3))["totals"]["RUB"]["actual"], 39900)
+        for included, kind in (("Нет", "Покупка"), ("Да", "Перевод")):
+            row[8], row[10] = included, kind
+            import_csv(self.db, bank_csv(row), *window)
+            with self.db:
+                refresh_subscriptions(self.db)
+            current = subscription_review(self.db, item["id"])
+            self.assertGreater(current["version"], item["version"])
+            item = current
+            result = forecast_subscriptions(self.db,date(2026,12,3))["totals"]["RUB"]
+            self.assertIsNone(result["actual"])
+            self.assertEqual(result["observed"], 0)

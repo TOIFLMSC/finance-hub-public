@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
-from spending import EXPENSE_KINDS, coverage_for
+from spending import coverage_for, is_charge, is_estimate
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
@@ -34,21 +34,24 @@ def initialize_subscription_review(db):
 
 
 def linked_payments(db, key=None):
-    query = """SELECT link.seq,o.id,o.occurred,o.account,o.merchant,o.category,o.cents,o.currency,o.status,e.posted,e.kind
+    query = """SELECT link.seq,o.id,o.occurred,o.account,o.merchant,o.category,o.cents,o.currency,o.status,
+                       e.posted,e.kind,e.original,o.in_analytics
                FROM link JOIN operation o ON o.id=link.op LEFT JOIN spending_bank_evidence e ON e.operation=o.id"""
     params = (key,) if key is not None else ()
     if params:
         query += " WHERE link.seq=?"
     query += " ORDER BY o.occurred,o.id"
     payments = defaultdict(list)
-    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind in db.execute(query, params):
+    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind, original, included in db.execute(query, params):
         payments[series].append({"id":identifier, "date":when[:10], "account":account, "label":merchant, "category":category,
-                                 "cents":value, "currency":currency, "status":status, "posted":posted, "bankKind":kind})
+                                 "cents":value, "currency":currency, "status":status, "posted":posted, "bankKind":kind,
+                                 "bankCategory":original, "inAnalytics":bool(included)})
     return payments
 
 
 def evidence_fingerprint(payments, descriptor=()):
-    fields = ("id", "date", "posted", "bankKind", "cents", "currency", "status", "label", "account", "category")
+    fields = ("id", "date", "posted", "bankKind", "cents", "currency", "status", "label", "account", "category",
+              "bankCategory", "inAnalytics")
     values = [[row[field] for field in fields] for row in payments]
     return hashlib.sha256(json.dumps([list(descriptor), values], separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
@@ -76,7 +79,12 @@ def timestamp():
 
 
 def paid_rows(payments):
-    return [row for row in payments if row["status"] == "Ок" and row["cents"] < 0]
+    paid = []
+    for payment in payments:
+        movement = payment | {"kind":payment["bankKind"], "original":payment["bankCategory"], "in_analytics":payment["inAnalytics"]}
+        if is_charge(movement) or is_estimate(movement, {}):
+            paid.append(payment)
+    return paid
 
 
 def _series_rows(db, key=None):
@@ -296,7 +304,7 @@ def forecast_subscriptions(db, start_date, months=12):
         if item["kind"] != "subscription" or item["status"] not in {"confirmed", "review"}:
             continue
         for payment in posted:
-            if payment["posted"] and payment["bankKind"] in EXPENSE_KINDS:
+            if payment["posted"] and payment["bankKind"] is not None:
                 if first <= payment["posted"] <= fact_to:
                     bucket = totals[payment["currency"]]
                     bucket["actual"] = (bucket["actual"] or 0) - payment["cents"]
