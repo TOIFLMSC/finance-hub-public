@@ -62,6 +62,10 @@ PUBLIC_NAMES = {normalized(alias): name for name, (_, aliases, _) in MERCHANTS.i
 CARRIER_NUMBER = re.compile(r"(билайн|beeline|мегафон|megafon) ([0-9 ]+)", re.ASCII)
 
 
+def is_payment_platform(merchant):
+    return merchant in MERCHANTS and MERCHANTS[merchant][2]
+
+
 def public_merchant(label, *, legacy=False):
     if not isinstance(label, str):
         return None
@@ -180,6 +184,20 @@ VERDICT_INSTRUCTIONS = (
     "Do not invent a merchant, tariff, enrollment, auto-renewal or source. "
     "Return a short reason and category in Russian, and a service name only when supported."
 )
+PLATFORM_VERDICT_GUIDANCE = (
+    " For a payment platform, separate payment type from service identity. You can decide the payment type even if the "
+    "creator, app, plan or auto-renewal setting cannot be identified. Leave service empty when its identity is unknown. "
+    "Compare the observed intervals across distinct billing dates with the cadence and check whether the amount is "
+    "stable or its changes are consistent with the same schedule. Calendar months can differ in length, and an isolated "
+    "gap near a multiple of the usual interval can be a skipped cycle. A repeated pattern across several independent "
+    "intervals, such as four or more separate charges at roughly monthly intervals with a stable amount, is strong "
+    "series-level evidence for paid access when the platform is known to offer recurring memberships and there is no "
+    "series-specific evidence for another payment type. Generic support for donations, top-ups and individual purchases "
+    "does not on its own outweigh that pattern. Two charges, same-day clusters, or irregular intervals or amounts can "
+    "still be ambiguous. A predictable payment can also be a donation, installment or other bill: choose recurring or "
+    "oneoff when the evidence supports those types, and unknown when credible alternatives remain unresolved. "
+    "If a generic processor has no established paid-access offering, a schedule alone does not identify the product."
+)
 
 
 class ResearchError(Exception):
@@ -274,7 +292,7 @@ class OpenAIResearch:
                    "cadence":cadence if cadence in CADENCES else None},
                   "public_research":{"reason":public.get("reason"), "plans":plans, "sources":urls} if urls else None}
         if merchant in MERCHANTS:
-            inputs["merchant_role"] = "platform_or_processor" if MERCHANTS[merchant][2] else "direct_merchant"
+            inputs["merchant_role"] = "platform_or_processor" if is_payment_platform(merchant) else "direct_merchant"
         if "series" in observed:
             series = observed["series"]
             amount_change = series["amount_change"]
@@ -283,7 +301,8 @@ class OpenAIResearch:
                 "amount_change":{"pattern":amount_change["pattern"],
                     "min":format(Decimal(amount_change["min_minor"]) / 100, ".2f") if amount_change["min_minor"] is not None else None,
                     "max":format(Decimal(amount_change["max_minor"]) / 100, ".2f") if amount_change["max_minor"] is not None else None}}
-        payload = {"model":self.model, "instructions":VERDICT_INSTRUCTIONS, "input":json.dumps(inputs, ensure_ascii=False),
+        instructions = VERDICT_INSTRUCTIONS + PLATFORM_VERDICT_GUIDANCE if is_payment_platform(merchant) else VERDICT_INSTRUCTIONS
+        payload = {"model":self.model, "instructions":instructions, "input":json.dumps(inputs, ensure_ascii=False),
                    "store":False, "max_output_tokens":4096, "reasoning":{"effort":"medium"},
                    "text":{"format":{"type":"json_schema", "name":"subscription_verdict", "strict":True, "schema":VERDICT_SCHEMA}}}
         verdict = self._respond(payload, web_search=False)

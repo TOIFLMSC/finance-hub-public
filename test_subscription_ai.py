@@ -22,6 +22,7 @@ from subscription_ai import (
     claim_candidate,
     current_candidate,
     enqueue_pending,
+    feature_hash,
     model_result,
 )
 from subscription_forecast import save_subscription_review, subscription_review
@@ -277,6 +278,42 @@ class CandidateAITests(unittest.TestCase):
                                                            (digest(v2),"needs_review",2,'{"reason":"model_uncertain"}')))
         item=subscription_review(self.db,"demo")
         self.assertEqual((item["status"],item["ai"]["state"]),("candidate","needs_review"))
+
+    def test_platform_prompt_refresh_keeps_only_the_exact_previous_verdict_visible(self):
+        for key, brand in (("demo", "Boosty"), ("direct", "Spotify"), ("changed", "Tribute"), ("manual", "Boosty")):
+            self.add_series(key, brand)
+        set_decision(self.db, "manual", "rejected")
+        previous = json.dumps({"kind":"subscription", "category":"Подписки", "sources":[]})
+        with self.db:
+            for key, brand, amount in (("demo", "Boosty", 1099), ("direct", "Spotify", 1099), ("changed", "Tribute", 2499)):
+                self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                    VALUES (?,?,?,'determined',1,1,?)""", (key,feature_hash([3,brand,model_input(amount,"USD")]),brand,previous))
+        self.assertEqual(self.enqueue(), 2)
+        self.assertEqual(self.enqueue(), 0)
+        pending = subscription_review(self.db, "demo")
+        self.assertEqual((pending["status"],pending["ai"]["refreshState"]),("confirmed","queued"))
+        self.assertEqual(subscription_review(self.db, "changed")["ai"]["state"], "queued")
+        self.assertEqual(subscription_review(self.db, "manual")["decisionSource"], "manual")
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
+        while self.worker.run_once():
+            pass
+        reviewed = subscription_review(self.db, "demo")
+        self.assertEqual((reviewed["status"], reviewed["ai"]["state"]), ("candidate", "needs_review"))
+        self.assertGreater(reviewed["version"], pending["version"])
+
+    def test_multi_product_platform_verdict_weighs_schedule_without_requiring_a_plan_name(self):
+        with patch.object(OpenAIResearch, "_respond") as respond:
+            respond.side_effect = [{"reason":"Подписки и донаты.","sources":[]}, EVIDENCE, EVIDENCE]
+            client = OpenAIResearch("sk-synthetic")
+            client.review_candidate("Boosty", model_input(1099, "USD"))
+            client.review_candidate(None, model_input(1099, "USD"))
+        search, platform, unnamed = (call.args[0] for call in respond.call_args_list)
+        self.assertEqual(search["input"], "Boosty")
+        self.assertNotIn("tools", platform)
+        self.assertEqual(json.loads(platform["input"])["merchant_role"], "platform_or_processor")
+        self.assertIn("separate payment type from service identity", platform["instructions"])
+        self.assertIn("distinct billing dates", platform["instructions"])
+        self.assertNotIn("separate payment type from service identity", unnamed["instructions"])
 
     def test_provider_unavailable_preserves_data_and_retries_after_restart(self):
         self.add_series("demo", "Spotify")

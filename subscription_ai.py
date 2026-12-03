@@ -14,6 +14,7 @@ from openai_subscription_research import (
     KINDS,
     ResearchError,
     clean_merchant,
+    is_payment_platform,
     public_merchant,
     safe_bank_category,
     safe_mcc,
@@ -75,7 +76,8 @@ def current_candidate(row, payments, *, allow_clean_labels=False):
     latest = paid[-1]
     observed = {"cadence":row["detected"], "currency":latest["currency"], "amount":-latest["cents"],
                 "series":series_context(paid)}
-    feature = feature_hash([3, merchant, observed])
+    version = 4 if is_payment_platform(merchant) else 3
+    feature = feature_hash([version, merchant, observed])
     return {"merchant":merchant, "feature":feature, "observed":observed}
 
 
@@ -177,7 +179,7 @@ def save_candidate_result(db, job, *, result=None, failure=None, now=None):
             details = {"reason":failure.code}
         else:
             state, details = result["state"], result
-            if state == "determined":
+            if state == "determined" or is_payment_platform(job["merchant"]):
                 db.execute("""INSERT INTO subscription_review (series,version) VALUES (?,2)
                     ON CONFLICT(series) DO UPDATE SET version=subscription_review.version+1""", (key,))
         db.execute("""UPDATE subscription_ai_job SET state=?,updated=?,next_attempt=?,lease=NULL,result=?
@@ -190,9 +192,13 @@ def apply_candidate_result(db, job, evidence):
     return save_candidate_result(db, job, result=result)
 
 
-def legacy_decision(item, row, jobs, *, allow_clean_labels):
+def legacy_decision(item, row, candidate, jobs, *, allow_clean_labels):
     from subscription_forecast import paid_rows
 
+    if is_payment_platform(candidate["merchant"]):
+        v3 = jobs.get((item["id"], feature_hash([3, candidate["merchant"], candidate["observed"]])))
+        if v3 is not None and v3["state"] in {"determined", "needs_review"}:
+            return v3
     paid = paid_rows(item["payments"])
     latest = paid[-1]
     merchant = public_merchant(row["label"], legacy=True)
@@ -215,7 +221,7 @@ def decorate_candidate(item, row, jobs, *, allow_clean_labels=False):
     job = jobs.get((item["id"], candidate["feature"]))
     refresh_state = job["state"] if job is not None else None
     if refresh_state in {None, "queued", "running", "unavailable", "obsolete"}:
-        prior = legacy_decision(item, row, jobs, allow_clean_labels=allow_clean_labels)
+        prior = legacy_decision(item, row, candidate, jobs, allow_clean_labels=allow_clean_labels)
         if prior is not None:
             job = prior
         else:
