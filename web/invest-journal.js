@@ -84,6 +84,7 @@ globalThis.financeJournal = (() => {
       ${filters.account ? `<button class="light space" type="button" id="invest-report-request"${reportBusy ? " disabled" : ""}>${reportState}</button>` : ""}
       <p class="note" role="status">${escape(jobText(report?.refresh) || jobText(report))}
         ${report?.reason && report.state === "error" ? ` · ${escape(failureLabels[report.reason] || "Банк не предоставил готовый отчёт")}` : ""}
+        ${report?.state !== "ready" && report?.rows?.length ? ` · Строк в последнем готовом отчёте: ${report.rows.length}` : ""}
         ${report?.state === "ready" ? ` · Строк: ${report.rows.length}` : ""}</p></section>`;
   }
 
@@ -105,7 +106,7 @@ globalThis.financeJournal = (() => {
         ${last ? ` · Последнее закрытие ${escape(last.close)} ${last.unit === "points" ? "п." : escape(last.currency || "")}
            (${displayDate(last.time)} МСК)` : " · Закрытая свеча пока недоступна"}</p>
       ${events.length ? `<ul>${events.map(event => `<li>${displayDate(event.time)} ·
-        ${event.kind === "coupon" ? "Купон" : "Дивиденд"} · ${displayMoney(event.amount)}</li>`).join("")}</ul>` : ""}`;
+        ${event.kind === "coupon" ? "Купон" : "Дивиденд"} · ${event.status === "canceled" ? "Отменено" : displayMoney(event.amount)}</li>`).join("")}</ul>` : ""}`;
   }
 
   return {defaultFilters, query, renderJournal, renderMarket};

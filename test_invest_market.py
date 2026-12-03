@@ -84,11 +84,25 @@ class InvestmentMarketTests(unittest.TestCase):
         self.assertEqual(second["rows"], [{"tradeId":"second"}])
         self.assertEqual(self.client._post.call_count, 4)
 
+    def test_report_failure_keeps_last_ready_rows_and_expired_task_can_restart(self):
+        self.client.generate_report = Mock(side_effect=["initial", "expired", "replacement"])
+        row = [{"tradeId":"verified-row"}]
+        self.client.read_report = Mock(side_effect=[row, InvestError("report_pending"),
+            InvestError("report_task_missing"), [{"tradeId":"newly-verified"}]])
+        self.assertEqual(self.market.refresh_report(self.client, "demo", START, END)["state"], "ready")
+        pending = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual((pending["state"], pending["rows"]), ("pending", row))
+        missing = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual((missing["taskId"], missing["rows"]), (None, row))
+        recovered = self.market.refresh_report(self.client, "demo", START, END)
+        self.assertEqual(recovered["rows"], [{"tradeId":"newly-verified"}])
+
     def test_dividend_is_indexed_by_payment_date_but_refreshed_by_record_date(self):
         self.client.get_instrument = Mock(return_value={"id":"asset","kind":"share"})
         self.client.get_daily_candles = Mock(return_value=[])
         self.client._post = Mock(return_value={"dividends":[{"recordDate":"2026-06-30T00:00:00Z",
-            "paymentDate":"2026-07-10T00:00:00Z", "dividendNet":{"units":"15","currency":"rub"}}]})
+            "paymentDate":"2026-07-10T00:00:00Z", "dividendType":"Cancelled",
+            "dividendNet":{"units":"15","currency":"rub"}}]})
         july = "2026-07-01T00:00:00Z", "2026-07-31T23:59:59Z"
         june_result = self.market.refresh(self.client, "asset", START, END)
         self.assertEqual(june_result["events"], [])
@@ -96,4 +110,5 @@ class InvestmentMarketTests(unittest.TestCase):
         july_result = self.market.refresh(self.client, "asset", *july)
         self.assertEqual(len(july_result["events"]), 1)
         self.assertEqual(july_result["events"][0]["amount"]["value"], "15")
+        self.assertEqual(july_result["events"][0]["status"], "canceled")
         self.assertLess(self.client._post.call_args.args[1]["from"], july[0])

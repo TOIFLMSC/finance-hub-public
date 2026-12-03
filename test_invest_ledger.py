@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -132,3 +133,37 @@ class InvestmentJournalTests(unittest.TestCase):
         outcome = self.ledger.merge("demo", self.read_window([{"items":replay}]))
         self.assertEqual(outcome.state, "complete")
         self.assertEqual(keys(), previous)
+
+    def test_global_and_scoped_refresh_never_fetch_same_account_concurrently(self):
+        entitled = Account("demo", "Synthetic", "ACCOUNT_TYPE_TINKOFF", "ACCOUNT_STATUS_OPEN",
+                           READ_ONLY, START)
+        entered, unblock, second_started = threading.Event(), threading.Event(), threading.Event()
+        client_a, client_b = (Mock(get_accounts=Mock(return_value=[entitled])) for _ in range(2))
+        finished = []
+        closing = datetime.fromisoformat(END)
+
+        def fetch(client_started, state, wait=False):
+            def load(account, start, end):
+                client_started.set()
+                if wait:
+                    unblock.wait(2)
+                return self.read_window([{"items":[operation("scoped", state=state)]}])
+            return load
+
+        client_a.fetch_operations.side_effect = fetch(entered, "OPERATION_STATE_PROGRESS", wait=True)
+        client_b.fetch_operations.side_effect = fetch(second_started, "OPERATION_STATE_EXECUTED")
+        service = InvestHistory(self.ledger, Mock(), lambda: None, clock=lambda: closing)
+        self.addCleanup(service.close)
+        one = threading.Thread(target=lambda: finished.append(service._load_operations(client_a, None)))
+        two = threading.Thread(target=lambda: finished.append(service._load_operations(client_b, "demo")))
+        one.start()
+        self.assertTrue(entered.wait(1))
+        two.start()
+        try:
+            self.assertFalse(second_started.wait(0.1))
+        finally:
+            unblock.set()
+            one.join(2)
+            two.join(2)
+        self.assertEqual(len(finished), 2)
+        self.assertEqual(self.ledger.get_operations("demo", START, END)["rows"][0]["state"], "OPERATION_STATE_EXECUTED")

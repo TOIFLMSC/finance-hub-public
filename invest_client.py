@@ -126,6 +126,26 @@ def require_dict(value):
     return value
 
 
+def report_error(error):
+    if error.code not in (400, 404):
+        return None
+    header = error.headers.get("x-error-code") if error.headers else None
+    try:
+        payload = json.loads(error.read(8192))
+    except (ValueError, OSError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    code = str(payload.get("code"))
+    message = str(payload.get("message", "")).strip().lower()
+    supplied = {code, header, message.partition(":")[0].strip()}
+    if "30058" in supplied or (code == "3" and "task not completed yet" in message):
+        return "report_pending"
+    if "50007" in supplied or (code == "5" and "task not found" in message):
+        return "report_task_missing"
+    return None
+
+
 def read_only_accounts(accounts):
     access = {account.access for account in accounts}
     if FULL_ACCESS in access:
@@ -230,23 +250,9 @@ class InvestClient:
                 raise InvestError("invalid_response")
             parsed = json.loads(body)
         except HTTPError as error:
-            pending_report = False
-            if method == "OperationsService/GetBrokerReport" and error.code == 400:
-                try:
-                    response = json.loads(error.read(8192))
-                    pending_report = isinstance(response, dict) and str(response.get("code")) == "30058"
-                    pending_report |= bool(error.headers and error.headers.get("x-error-code") == "30058")
-                    if isinstance(response, dict) and isinstance(response.get("message"), str):
-                        message = response["message"].strip().lower()
-                        pending_report |= message.partition(":")[0] == "30058"
-                        pending_report |= (str(response.get("code")) == "3" and
-                                           "task not completed yet" in message)
-                except (ValueError, OSError):
-                    pass
+            domain_error = report_error(error) if method == "OperationsService/GetBrokerReport" else None
             error.close()
-            if pending_report:
-                raise InvestError("report_pending") from None
-            raise InvestError(HTTP_FAILURES.get(error.code, "unavailable")) from None
+            raise InvestError(domain_error or HTTP_FAILURES.get(error.code, "unavailable")) from None
         except TimeoutError:
             raise InvestError("timeout") from None
         except URLError as error:
@@ -383,9 +389,10 @@ class InvestClient:
             occurred = row.get(day)
             if occurred:
                 reference = row.get("recordDate") if kind == "dividend" else occurred
+                status = "canceled" if str(row.get("dividendType")).strip().lower() in {"cancelled","canceled"} else "announced"
                 events.append({"time": utc_text(occurred), "amount": optional(row, payment, money),
                                "sourceTime": utc_text(reference) if reference else None,
-                               "kind": kind, "source": "t-invest-rest"})
+                               "kind": kind, "status": status, "source": "t-invest-rest"})
         return events
 
     def generate_report(self, account, start, end):

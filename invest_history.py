@@ -19,6 +19,7 @@ class InvestHistory:
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="finance-hub-history")
         self._lock = threading.Lock()
         self._work = OrderedDict()
+        self._account_locks = {}
         self._stop = threading.Event()
 
     def close(self):
@@ -98,7 +99,10 @@ class InvestHistory:
         complete = 0
         for account in accounts:
             try:
-                self._load_account_history(client, account)
+                with self._lock:
+                    account_lock = self._account_locks.setdefault(account.id, threading.Lock())
+                with account_lock:
+                    self._load_account_history(client, account)
             except InvestError as error:
                 failures.append({"account": account.id, "reason": error.code})
             else:

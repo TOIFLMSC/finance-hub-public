@@ -119,14 +119,17 @@ class InvestMarket:
             result = client.read_report(task)
         except InvestError as error:
             state = "pending" if error.code == "report_pending" else "error"
+            if error.code == "report_task_missing":
+                task = None
             self._save_report(account, start, end, task, state, error.code)
         else:
             self._save_report(account, start, end, task, "ready", data=result)
         return self.report(account, start, end)
 
-    def _save_report(self, account, start, end, task, state, reason=None, *, data=()):
+    def _save_report(self, account, start, end, task, state, reason=None, *, data=None):
         with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO invest_report VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(account,start,end) DO UPDATE SET task=excluded.task,state=excluded.state,
-                reason=excluded.reason,payload=excluded.payload""",
-                       (account, start, end, task, state, reason, to_payload(data)))
+                reason=excluded.reason,payload=CASE WHEN ? THEN invest_report.payload ELSE excluded.payload END""",
+                       (account, start, end, task, state, reason, to_payload([] if data is None else data),
+                        data is None))
