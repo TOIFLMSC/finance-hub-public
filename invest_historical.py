@@ -8,12 +8,24 @@ from decimal import Decimal
 
 from invest_analytics import ZERO, build_valuation_series, calculate_returns
 from invest_client import InvestError, decimal_text
+from invest_ledger import FEE_TYPES
 from invest_market import time_windows
 from invest_payouts import build_payout_calendar, calendar_date
 from invest_sync import SUPPORTED_TYPES
-from invest_timeline import active_on, confirmed_through, day_end, reconstruct, uid
+from invest_timeline import (
+    INPUTS,
+    OUTPUTS,
+    SECURITY_IN,
+    SECURITY_OUT,
+    active_on,
+    confirmed_through,
+    day_end,
+    reconstruct,
+    uid,
+)
 
 MOEX_CLASSES = {"TQBR", "TQTF", "TQOB", "TQCB", "TQIF", "TQPI", "TQDE", "TQOD"}
+RELATED_OPERATIONS = sorted(INPUTS | OUTPUTS | SECURITY_IN | SECURITY_OUT | FEE_TYPES)
 
 
 class InvestHistorical:
@@ -58,7 +70,10 @@ class InvestHistorical:
             known = {account["id"] for account in accounts}
             if scope not in {"all", None} and scope not in known:
                 raise InvestError("account_not_available")
-            rows = db.execute("SELECT * FROM invest_operation WHERE occurred <= ? ORDER BY occurred,id", (end,))
+            related_kinds = ",".join("?" for _ in RELATED_OPERATIONS)
+            rows = db.execute(f"""SELECT * FROM invest_operation
+                WHERE occurred <= ? OR kind IN ({related_kinds})
+                ORDER BY occurred,id""", (end, *RELATED_OPERATIONS))
             operations = [row for row in self.ledger._items(db, rows) if row["account"] in known]
             coverage = defaultdict(list)
             for account, start, finish in db.execute("SELECT account,start,end FROM invest_operation_coverage"):
@@ -69,6 +84,9 @@ class InvestHistorical:
     @staticmethod
     def _read_observations(db, scope, first, last, operations):
         quote_start = (date.fromisoformat(first) - timedelta(days=10)).isoformat()
+        rate_end = max((calendar_date(row["date"]) for row in operations if row.get("feeParentKey") is not None),
+                       default=last)
+        rate_end = max(last, rate_end)
         wanted = {uid(row) for row in operations if uid(row) and (scope in {"all", None} or row["account"] == scope)}
         instruments = {asset: json.loads(content) for asset, content in
                        db.execute("SELECT uid,payload FROM invest_instrument") if asset in wanted}
@@ -86,7 +104,7 @@ class InvestHistorical:
                 events.append(json.loads(content) | {"instrument": asset})
         fx_history, calendar, index, bonds = defaultdict(list), {}, {}, {}
         for kind, subject, day, raw in db.execute("""SELECT kind,subject,day,payload FROM invest_reference
-            WHERE day <= ? ORDER BY kind,subject,day""", (last,)):
+            WHERE day <= ? ORDER BY kind,subject,day""", (rate_end,)):
             payload = json.loads(raw)
             if kind == "fx":
                 fx_history[subject].append((day, payload))
@@ -98,23 +116,23 @@ class InvestHistorical:
                 bonds[subject, day] = payload
         fx_coverage = defaultdict(list)
         for subject, start, end in db.execute("""SELECT subject,start,end FROM invest_reference_coverage
-            WHERE kind='fx' AND start <= ? ORDER BY subject,start""", (last,)):
+            WHERE kind='fx' AND start <= ? ORDER BY subject,start""", (rate_end,)):
             fx_coverage[subject].append((start, end))
-        fx = align_fx(fx_history, fx_coverage, previous_day(first), last)
+        fx = align_fx(fx_history, fx_coverage, previous_day(first), rate_end)
         labels = {asset: info.get("ticker") or info.get("name") or asset for asset, info in instruments.items()}
         return {"quotes": quotes, "bonds": bonds, "fx": fx, "calendar": calendar, "benchmark": index, "labels": labels,
                 "metadata": instruments, "moexAssets": moex_assets}, events
 
     def refresh(self, client, scope, first, last):
         data, _, _ = self._read(scope, first, last)
-        rows = [row for row in data["operations"] if scope in {"all", None} or row["account"] == scope]
+        until = day_end(last)
+        rows = [row for row in data["operations"] if row["date"] <= until and scope in ("all", None, row["account"])]
         if not data["coverage"] or (scope and not data["coverage"].get(scope)):
             raise InvestError("journal_coverage_missing")
         assets = sorted({row["instrumentUid"] for row in rows if row.get("instrumentUid")})
         currencies = {row[money]["currency"] for row in rows for money in ("payment", "commission") if row.get(money)}
         quote_start = (date.fromisoformat(first) - timedelta(days=10)).isoformat()
         since = quote_start + "T00:00:00+03:00"
-        until = day_end(last)
         failures = set()
         for asset in assets:
             try:

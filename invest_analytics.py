@@ -255,6 +255,9 @@ class FifoBook:
         sold = self._remove(account, uid, quantity)
         return Decimal(proceeds) - Decimal(fee) - sum((lot.cost for lot in sold), ZERO)
 
+    def withdraw(self, account, uid, quantity):
+        self._remove(account, uid, quantity)
+
     def basis(self, account, uid):
         return sum((lot.cost for lot in self.lots[account, uid]), ZERO)
 

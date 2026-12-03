@@ -44,17 +44,26 @@ def uid(row):
     return row.get("instrumentUid") or row.get("figi")
 
 
-def resolve_pairs(operations):
-    sent = [row for row in operations if row["type"] in SECURITY_OUT and row["state"] == EXECUTED]
-    received = [row for row in operations if row["type"] in SECURITY_IN and row["state"] == EXECUTED]
+def security_terms(row):
+    return (uid(row), quantity(row)) if uid(row) and quantity(row) else None
+
+
+def cash_terms(row):
+    payment = row.get("payment")
+    return (payment["currency"], abs(Decimal(payment["value"]))) if payment and Decimal(payment["value"]) else None
+
+
+def resolve_pairs(operations, outbound, inbound, terms):
+    sent = [row for row in operations if row["type"] in outbound and row["state"] == EXECUTED]
+    received = [row for row in operations if row["type"] in inbound and row["state"] == EXECUTED]
     candidates = {}
     used = defaultdict(int)
     for origin in sent:
-        if not uid(origin) or not quantity(origin):
+        identity = terms(origin)
+        if identity is None:
             continue
         matches = [target for target in received if target["account"] != origin["account"]
-                   and origin["date"] <= target["date"] and uid(origin) == uid(target)
-                   and quantity(origin) == quantity(target)
+                   and origin["date"] <= target["date"] and identity == terms(target)
                    and linked(origin, target)]
         if len(matches) != 1:
             continue
@@ -82,7 +91,7 @@ def ordered_transfers(rows, pairs):
         if row["key"] in yielded:
             continue
         partner = pairs.get(row["key"])
-        if row["type"] in SECURITY_IN and partner and partner["date"] == row["date"] and partner["key"] not in yielded:
+        if row["type"] in SECURITY_IN | INPUTS and partner and partner["date"] == row["date"] and partner["key"] not in yielded:
             yield partner
             yielded.add(partner["key"])
         yield row
@@ -92,19 +101,24 @@ def ordered_transfers(rows, pairs):
 class Reconstruction:
     def __init__(self, accounts, scope, rows, observations, coverage):
         self.accounts = {entry["id"]: entry for entry in accounts}
+        self.scope = scope
         self.selected = set(self.accounts) if scope in {"all", None} else {scope}
         self.observations = observations
         self.coverage = coverage
-        self.pairs = resolve_pairs(rows)
+        self.pairs = resolve_pairs(rows, SECURITY_OUT, SECURITY_IN, security_terms)
+        self.cash_pairs = resolve_pairs(rows, OUTPUTS, INPUTS, cash_terms)
         self.fifo = FifoBook()
         self.cash = defaultdict(lambda: defaultdict(Decimal))
         self.holdings = defaultdict(lambda: defaultdict(Decimal))
         self.valuation_gaps = defaultdict(set)
         self.fifo_gaps = set()
         self.in_transit = set()
+        self.cash_in_transit = set()
         self.flows = []
         self.realized = []
         self.linked_fees = self._fees(rows)
+        self.trade_keys = {row["key"] for row in rows if row["type"] in BUYS | SELLS and row["state"] == EXECUTED
+                           and row.get("commission")}
 
     @staticmethod
     def _fees(rows):
@@ -122,15 +136,17 @@ class Reconstruction:
             self._transfer(row, account, kind, day)
             return
         payment = row.get("payment")
+        duplicate = row.get("commissionDuplicate") and row.get("feeParentKey") in self.trade_keys
         if payment:
-            self.cash[account][payment["currency"]] += Decimal(payment["value"])
+            if not duplicate:
+                self.cash[account][payment["currency"]] += Decimal(payment["value"])
         elif kind in BUYS | SELLS | INPUTS | OUTPUTS | OTHER_CASH | FEES:
             self.valuation_gaps[account].add("missing_cash_amount")
         if kind in BUYS or kind in SELLS:
             self._trade(row, account, kind, day)
         elif kind in INPUTS or kind in OUTPUTS:
             if account in self.selected:
-                self._cash_flow(payment, day)
+                self._cash_transfer(row, payment, day)
         elif kind in SECURITY_UNKNOWN or kind not in OTHER_CASH | FEES:
             self.valuation_gaps[account].add("unclassified_operation")
         if kind in REPAYMENTS:
@@ -148,6 +164,15 @@ class Reconstruction:
             value = None
         self.flows.append({"date": day, "amount": value})
 
+    def _cash_transfer(self, row, payment, day):
+        counterpart = self.cash_pairs.get(row["key"])
+        if counterpart is None or counterpart["account"] not in self.selected:
+            self._cash_flow(payment, day)
+        elif row["type"] in OUTPUTS:
+            self.cash_in_transit.add(row["key"])
+        else:
+            self.cash_in_transit.discard(counterpart["key"])
+
     def _trade(self, row, account, kind, day):
         instrument, total = uid(row), quantity(row)
         if not instrument or not total:
@@ -160,15 +185,15 @@ class Reconstruction:
         self.holdings[account][instrument] += total if buy else -total
         commission = row.get("commission")
         fees = self.linked_fees[row["key"]]
-        embedded = commission and not any(item["commissionDuplicate"] for item in fees)
-        if embedded:
+        if commission:
             self.cash[account][commission["currency"]] -= abs(Decimal(commission["value"]))
         if not self._confirmed_basis(account, instrument, row["date"]):
             return
         try:
             payments = abs(self._convert(row.get("payment"), day))
-            fee = -sum((self._convert(item["payment"], calendar_date(item["date"])) for item in fees), ZERO)
-            if embedded:
+            fee = -sum((self._convert(item["payment"], calendar_date(item["date"])) for item in fees
+                        if not item["commissionDuplicate"]), ZERO)
+            if commission:
                 fee += abs(self._convert(commission, day))
             if buy:
                 self.fifo.buy(account, instrument, total, payments + fee, day)
@@ -210,9 +235,19 @@ class Reconstruction:
         self.holdings[account][instrument] += -total if outgoing else total
         partner = self.pairs.get(row["key"])
         if partner is None:
-            self.fifo_gaps.add((account, instrument))
+            if outgoing:
+                if self._confirmed_basis(account, instrument, row["date"]):
+                    try:
+                        self.fifo.withdraw(account, instrument, total)
+                    except IncompleteValuation:
+                        self.fifo_gaps.add((account, instrument))
+            else:
+                self.fifo_gaps.add((account, instrument))
             if account in self.selected:
-                self.flows.append({"date": day, "amount": None, "reason": "unverified_security_transfer"})
+                if self.scope in (None, "all"):
+                    self.flows.append({"date": day, "amount": None, "reason": "unverified_security_transfer"})
+                else:
+                    self._security_flow(instrument, -total if outgoing else total, day)
             return
         origin, destination = (row, partner) if outgoing else (partner, row)
         transit = f"transfer:{origin['key']}"
@@ -274,6 +309,8 @@ class Reconstruction:
                 holdings[instrument] += value
         if self.in_transit:
             return {"reason": "securities_in_transit"}
+        if self.cash_in_transit:
+            return {"reason": "cash_in_transit"}
         return {"cash": {key: decimal_text(value) for key, value in cash.items() if value},
                 "holdings": {key: decimal_text(value) for key, value in holdings.items() if value},
                 "carry": calendar.get(day, {}).get("open") is False}
@@ -311,7 +348,7 @@ def reconstruct(scope, period, data, observations, *, extra_days=()):
     state = Reconstruction(data["accounts"], scope, rows, observations, data["coverage"])
     first, last = map(date.fromisoformat, period)
     requested_days = {(first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1)}
-    pending = iter(ordered_transfers(rows, state.pairs))
+    pending = iter(ordered_transfers(rows, state.pairs | state.cash_pairs))
     next_row = next(pending, None)
     days = {}
     for day in sorted(requested_days.union(extra_days)):

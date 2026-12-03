@@ -104,6 +104,38 @@ class HistoricalEndpointsTests(unittest.TestCase):
         self.assertEqual(result["returns"]["profit"], "100")
         self.assertEqual(result["flows"], [{"date":"2026-06-02", "amount":"1200"}])
 
+    def test_outgoing_security_uses_known_basis_without_recipient_account(self):
+        self.add_operations("active", END, [
+            operation("first", payment="-100", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"1"},
+            operation("second", payment="-120", timestamp="2026-06-02T10:02:00Z") | {"quantityDone":"1"},
+            operation("move", kind="OPERATION_TYPE_OUTPUT_SECURITIES", payment="0",
+                      timestamp="2026-06-03T10:00:00Z") | {"quantityDone":"1"},
+            operation("sell", kind="OPERATION_TYPE_SELL", payment="150", timestamp="2026-06-04T10:00:00Z") | {"quantityDone":"1"},
+        ])
+        self.quote("2026-06-02", "120")
+        self.quote("2026-06-03", "125")
+        result = self.analytics.read("active", "2026-06-02", "2026-06-05")
+        self.assertEqual(result["flows"], [{"date":"2026-06-03", "amount":"-120"}])
+        self.assertEqual([row["value"] for row in result["realized"]], ["30"])
+        self.assertEqual(result["incompleteBasis"], [])
+
+    def test_linked_cash_transfer_is_internal_only_for_combined_scope(self):
+        self.add_operations("archive", ARCHIVE_END, [
+            operation("cash", kind="OPERATION_TYPE_INPUT", payment="120", timestamp="2026-06-01T10:00:00Z"),
+            operation("sent", kind="OPERATION_TYPE_OUTPUT", payment="-120", parent="paired-cash", timestamp="2026-06-02T10:00:00Z"),
+        ])
+        self.add_operations("active", END, [
+            operation("received", kind="OPERATION_TYPE_INPUT", payment="120", parent="paired-cash", timestamp="2026-06-03T10:00:00Z"),
+        ])
+        combined = self.analytics.read(None, "2026-06-02", "2026-06-05")
+        self.assertEqual(combined["flows"], [])
+        self.assertEqual(combined["series"]["points"][0]["reason"], "cash_in_transit")
+        self.assertEqual(combined["series"]["points"][-1]["value"], "120")
+        shorter = self.analytics.read(None, "2026-06-02", "2026-06-02")
+        self.assertEqual(shorter["series"]["points"][0], combined["series"]["points"][0])
+        single = self.analytics.read("active", "2026-06-02", "2026-06-05")
+        self.assertEqual(single["flows"], [{"date":"2026-06-03", "amount":"120"}])
+
     def test_fifo_includes_separate_linked_fee(self):
         self.add_operations("active", END, [
             operation("buy", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"1"},
@@ -112,6 +144,21 @@ class HistoricalEndpointsTests(unittest.TestCase):
         ])
         result = self.analytics.read("active", "2026-06-02", "2026-06-05")
         self.assertEqual([row["value"] for row in result["realized"]], ["48"])
+        shorter = self.analytics.read("active", "2026-06-02", "2026-06-03")
+        self.assertEqual(shorter["realized"], result["realized"])
+
+    def test_duplicate_fee_later_than_trade_does_not_depend_on_period_end(self):
+        self.add_operations("active", END, [
+            operation("cash", kind="OPERATION_TYPE_INPUT", payment="102", timestamp="2026-06-01T09:00:00Z"),
+            operation("buy", commission="-2", timestamp="2026-06-02T10:01:00Z") | {"quantityDone":"1"},
+            operation("fee", kind="OPERATION_TYPE_BROKER_FEE", payment="-2", parent="buy", timestamp="2026-06-03T10:01:00Z"),
+        ])
+        self.quote("2026-06-02", "100")
+        self.quote("2026-06-03", "100")
+        short = self.analytics.read("active", "2026-06-02", "2026-06-02")["series"]["points"]
+        long = self.analytics.read("active", "2026-06-02", "2026-06-03")["series"]["points"]
+        self.assertEqual(short[0], long[0])
+        self.assertEqual([point["value"] for point in long], ["100", "100"])
 
     def test_partial_redemption_reduces_fifo_cost(self):
         self.add_operations("active", END, [
