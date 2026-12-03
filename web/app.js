@@ -19,7 +19,7 @@ let operations = [], series = [], months = [], accounts = [], page = 0;
 let month = "", account = "", category = "", queue = "candidate", confidence = "", ledgerMode = "spend";
 let openedSeries = null;
 let investState = {overview:null, routeKey:null};
-let investRequest = 0, investPendingRoute = null, investManual = false;
+let investRequest = 0, investPendingRoute = null, investManual = false, investManualError = false;
 const pageSize = 30;
 const movementCategories = new Set(["Переводы","Пополнения","Наличные","Бонусы","Зарплата","Проценты","Металлы в слитках","Финансы"]);
 function isExpenseCategory(op) {
@@ -135,24 +135,40 @@ async function updateInvestments() {
   investPendingRoute = routeKey;
   try {
     const overview = await readInvestOverview();
-    const portfolio = route.account ? await readInvestPortfolio(route.account) : null;
+    let portfolio = null, portfolioError = false;
+    if (route.account) {
+      try {
+        portfolio = await readInvestPortfolio(route.account);
+      } catch {
+        portfolioError = true;
+      }
+    }
     if (request !== investRequest || routeKey !== location.hash || dialog.open) return;
     if (portfolio?.version !== undefined && portfolio.version !== overview.version) return;
-    const updated = {overview, routeKey, portfolio, missing:Boolean(route.account && !portfolio)};
+    const known = overview.accounts?.some(account => account.id === route.account);
+    const waiting = ["loading", "disconnected"].includes(overview.state);
+    const missing = Boolean(route.account && !portfolio && !portfolioError && !known && !waiting);
+    if (route.account && !waiting && known && !portfolio) portfolioError = true;
+    const updated = {overview, routeKey, portfolio, missing, portfolioError};
     const changed = JSON.stringify(updated) !== JSON.stringify(investState);
     investState = updated;
     byId("invest-refresh").disabled = investManual || ["loading", "disconnected"].includes(overview.state);
-    byId("invest-job-status").textContent = overview.state === "loading" ? "Обновляем оценку…" : "";
+    byId("invest-job-status").textContent = investManualError ? "Не удалось запросить обновление"
+      : overview.state === "loading" ? "Обновляем оценку…" : "";
     if (changed) render();
   } catch {
     if (request === investRequest && routeKey === location.hash && !dialog.open) {
       const summary = investState.overview;
-      const overview = summary?.total ? {...summary, state:"stale"} : null;
+      const previousState = summary?.state === "loading" ? summary.snapshotState : summary?.state;
+      const overview = summary?.total ? {...summary, state:previousState === "ready" ? "stale" : previousState} : null;
       const portfolio = investState.routeKey === routeKey ? investState.portfolio : null;
-      investState = {overview, routeKey, portfolio, missing:false, error:true};
+      const updated = {overview, routeKey, portfolio, missing:false, error:true};
       byId("invest-job-status").textContent = "Связь с локальным сервисом недоступна";
       byId("invest-refresh").disabled = false;
-      render();
+      if (JSON.stringify(updated) !== JSON.stringify(investState)) {
+        investState = updated;
+        render();
+      }
     }
   } finally {
     if (request === investRequest) investPendingRoute = null;
@@ -162,12 +178,14 @@ async function updateInvestments() {
 async function refreshInvestments() {
   if (investManual) return;
   investManual = true;
+  investManualError = false;
   byId("invest-refresh").disabled = true;
   try {
     const response = await fetch("/api/invest/refresh", {method:"POST"});
     if (!response.ok) throw Error("Unable to request an investment refresh");
     byId("invest-job-status").textContent = "Обновляем оценку…";
   } catch {
+    investManualError = true;
     byId("invest-job-status").textContent = "Не удалось запросить обновление";
   } finally {
     investManual = false;

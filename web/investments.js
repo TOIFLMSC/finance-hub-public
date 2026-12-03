@@ -110,6 +110,7 @@ globalThis.financeInvestments = (() => {
         <span>${escape(accountTypes[account.type] || "Портфель")}</span>
         <h3>${escape(account.name)}</h3>
         <strong>${amount(account.total)}</strong>
+        ${account.state === "ready" ? `<span class="invest-card-note">За день · ${amount(account.daily?.amount)}</span>` : ""}
         <span class="invest-card-note">${reasonText(account.reason) || label(account.state)}</span>
       </a>`).join("")}</div>`;
   }
@@ -145,7 +146,13 @@ globalThis.financeInvestments = (() => {
   function renderPortfolio(state) {
     const portfolio = state.portfolio;
     if (state.route.invalid || state.missing) return '<h2>Портфель не найден</h2><p>Проверьте ссылку или выберите портфель из списка.</p>';
-    if (!portfolio) return `<h2>Портфель</h2><p>${state.error ? "Данные портфеля недоступны" : "Загружаем данные портфеля…"}</p>`;
+    if (!portfolio) {
+      const disconnected = state.overview?.state === "disconnected";
+      const message = state.portfolioError || state.error ? "Данные портфеля недоступны"
+        : disconnected ? "Добавьте ключ только для чтения, чтобы открыть портфель."
+          : "Загружаем данные портфеля…";
+      return `<h2>Портфель</h2><p>${message}</p>`;
+    }
     const closedDate = formattedDate(dayFormat, portfolio.closedAt);
     const asOf = formattedDate(timeFormat, portfolio.asOf);
     return `<div class="invest-portfolio-heading"><div><h2>${escape(portfolio.name)}</h2>
@@ -154,6 +161,8 @@ globalThis.financeInvestments = (() => {
       <strong>${amount(portfolio.total)}</strong></div>
       ${reasonText(portfolio.reason) ? `<p class="note">${reasonText(portfolio.reason)}</p>` : ""}
       ${asOf ? `<p class="note">Снимок Т‑Инвестиций · ${asOf} МСК</p>` : ""}
+      ${portfolio.state === "ready" ? `<p class="note">За день по данным брокера · ${amount(portfolio.daily?.amount)}
+        ${validNumber(portfolio.daily?.percent) ? ` (${numberText(portfolio.daily.percent)}%)` : ""}</p>` : ""}
       ${portfolio.state === "closed" ? '<p class="note">Архив операций появится после подключения журнала.</p>' : ""}
       <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>
       <article class="panel space"><h3>Позиции</h3>${renderPositions(portfolio.positions)}</article>`;

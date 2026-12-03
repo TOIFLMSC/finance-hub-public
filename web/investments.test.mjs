@@ -18,7 +18,7 @@ const overview = {
   asOf: point,
   state: "ready",
   coverage: {known: 2, assessed: 2, excluded: []},
-  accounts: [{id:"first", name:"Брокерский", state:"ready", total:price("200000")},
+  accounts: [{id:"first", name:"Брокерский", state:"ready", total:price("200000"), daily:{amount:price("13")}},
     {id:"second", name:"ИИС <demo>", state:"ready", total:price("100000")}],
 };
 
@@ -38,6 +38,7 @@ test("portfolio route keeps aggregate header and changes the detail rows", () =>
   const header = html => html.match(/<section class="invest-hero"[^>]*>[\s\S]*?<\/section>/)[0];
   assert.equal(header(initial), header(detail));
   assert.match(initial, /href="#invest\/second"/);
+  assert.match(initial, /За день · 13[^<]*₽/);
   assert.match(detail, /ИИС &lt;demo&gt;/);
   assert.match(detail, /DEMO/);
   assert.match(detail, /USD|\$/);
@@ -106,4 +107,70 @@ test("app opens a deep portfolio link while CSV polling leaves the investments v
   handlers.get("hashchange")();
   assert.match(get("#view").innerHTML, /Регулярные платежи/);
   assert.equal(get("spend-controls").hidden, false);
+});
+
+async function openInvestmentApp(hash, responses) {
+  const elements = new Map();
+  const intervals = new Map();
+  const element = id => {
+    if (!elements.has(id)) {
+      elements.set(id, {writes:0, addEventListener(){}, focus(){},
+        get innerHTML(){ return this.content; },
+        set innerHTML(value){ this.content=value; this.writes++; }});
+    }
+    return elements.get(id);
+  };
+  const document = {querySelector:element, getElementById:element, querySelectorAll:() => [], addEventListener(){}};
+  const fetch = async (url, options) => {
+    const lookup = url === "/api/invest/refresh" ? (options?.method || "GET") + " " + url : url;
+    const response = responses[lookup] || {data:{operations:[], series:[], state:"waiting"}};
+    return {ok:(response.status || 200) < 400, status:response.status || 200, json:async () => response.data};
+  };
+  const browser = vm.createContext({document, location:{hash}, window:{addEventListener(){}}, fetch,
+    setInterval:(handler, delay) => intervals.set(delay, handler)});
+  vm.runInContext(source, browser);
+  vm.runInContext(app, browser);
+  await new Promise(resolve => setImmediate(resolve));
+  return {view:element("#view"), status:element("invest-job-status"), poll:intervals.get(1800),
+    refresh:()=>browser.refreshInvestments()};
+}
+
+test("a local connection failure keeps the partial total and does not rerender an identical error", async () => {
+  const responses = {"/api/invest/overview":{data:{...overview, state:"partial", version:2}}};
+  const {view, poll} = await openInvestmentApp("#invest", responses);
+  responses["/api/invest/overview"] = {status:503};
+  await poll();
+  assert.match(view.innerHTML, /Подтверждённый подытог/);
+  assert.doesNotMatch(view.innerHTML, /Последняя полная оценка/);
+  const writes = view.writes;
+  await poll();
+  assert.equal(view.writes, writes);
+});
+
+test("failed portfolio detail preserves a successful overview", async () => {
+  const responses = {"/api/invest/overview":{data:{...overview, version:1}},
+    "/api/invest/portfolio?account=second":{status:503}};
+  const {view} = await openInvestmentApp("#invest/second", responses);
+  assert.match(view.innerHTML, /300[^<]*000[^<]*₽/);
+  assert.match(view.innerHTML, /Данные портфеля недоступны/);
+});
+
+test("cold start waits for publication before showing an account as missing", async () => {
+  const responses = {"/api/invest/overview":{data:{state:"loading", version:0, accounts:[]}},
+    "/api/invest/portfolio?account=second":{status:404}};
+  const {view, poll} = await openInvestmentApp("#invest/second", responses);
+  assert.match(view.innerHTML, /Загружаем данные портфеля/);
+  assert.doesNotMatch(view.innerHTML, /Портфель не найден/);
+  responses["/api/invest/overview"] = {data:{state:"empty", version:1, accounts:[]}};
+  await poll();
+  assert.match(view.innerHTML, /Портфель не найден/);
+});
+
+test("successful polling does not erase a failed manual refresh", async () => {
+  const responses = {"/api/invest/overview":{data:{...overview, version:1}},
+    "POST /api/invest/refresh":{status:503}};
+  const {status, refresh, poll} = await openInvestmentApp("#invest", responses);
+  await refresh();
+  await poll();
+  assert.equal(status.textContent, "Не удалось запросить обновление");
 });
