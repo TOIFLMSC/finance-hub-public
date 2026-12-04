@@ -26,6 +26,15 @@ METHODS = {
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
     "InstrumentsService/BondBy", "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
 }
+PORTFOLIO_CLASSES = {
+    "share": "totalAmountShares",
+    "bond": "totalAmountBonds",
+    "etf": "totalAmountEtf",
+    "cash": "totalAmountCurrencies",
+    "futures": "totalAmountFutures",
+    "option": "totalAmountOptions",
+    "structured": "totalAmountSp",
+}
 
 
 class InvestError(Exception):
@@ -57,6 +66,7 @@ class Portfolio:
     daily_amount: dict[str, str] | None
     daily_relative: Decimal | None
     positions: list[dict] = field(default_factory=list)
+    class_values: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -310,9 +320,11 @@ class InvestClient:
         daily = optional(result, "dailyYield", money)
         if daily is not None and daily["currency"] != currency:
             daily = None
+        class_values = {kind: amount for kind, name in PORTFOLIO_CLASSES.items()
+                        if (amount := optional(result, name, money)) is not None and amount["currency"] == currency}
         return Portfolio(total, optional(result, "expectedYield", quotation), daily,
                          optional(result, "dailyYieldRelative", quotation),
-                         [position(row) for row in rows(result, "positions")])
+                         [position(row) for row in rows(result, "positions")], class_values)
 
     def get_positions(self, account_id):
         result = self._post("OperationsService/GetPositions", {"accountId": account_id})
