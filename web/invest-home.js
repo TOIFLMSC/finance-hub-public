@@ -131,8 +131,9 @@ globalThis.financeInvestHome = (() => {
       <span>${row.amount ? totalText(row.amount.value,row.amount.currency) : "Нет суммы"}</span></li>`).join("")}</ol>
       <a href="${escape(journal)}">Открыть журнал операций</a></details>`;
   }
-  function render(data, account, settings = {}, error = "", refreshError = "", refreshing = false) {
-    if (!data) return `<article class="panel home-widget"><h2>Выплаты</h2><p class="note" role="status">${escape(error || "Загружаем выплаты…")}</p></article>`;
+  function render(data, account, settings = {}, error = "", refreshError = "", refreshing = false, goal = "") {
+    if (!data) return `<div class="home-activity"><article class="panel home-widget"><h2>Выплаты</h2>
+      <p class="note" role="status">${escape(error || "Загружаем выплаты…")}</p></article>${goal}</div>`;
     const currencies = new Set(["RUB"]);
     data.months.forEach(item=>Object.values(item.totals).forEach(amounts=>Object.keys(amounts).forEach(key=>currencies.add(key))));
     data.upcoming.forEach(event=>{if(event.amount) currencies.add(event.amount.currency);});
@@ -149,7 +150,7 @@ globalThis.financeInvestHome = (() => {
     const coverage = data.issuerCoverage;
     const checked = coverage?.total ? `Проверены объявления по ${coverage.checked} из ${coverage.total} инструментов.` : "";
     const status = refreshError || (job === "partial" || job === "error" ? "Часть объявлений не удалось обновить. Сохранённые события доступны." : "");
-    return `<section class="home-activity" aria-label="События и денежные выплаты">
+    return `<section class="home-activity" aria-label="События, выплаты и цель">
       ${error ? `<p class="note" role="status">${escape(error)}</p>` : ""}
       <article class="panel home-widget"><header><h2>Ближайшие события</h2><div class="home-actions">
         <button type="button" class="light" id="home-refresh-events"${pending ? " disabled" : ""}>${pending ? "Обновляем…" : "Обновить события"}</button>
@@ -170,6 +171,7 @@ globalThis.financeInvestHome = (() => {
           ${chart(posted,filters.currency,["Зачислено"],"Полученные выплаты")}${paidOperations(data,filters,months,account)}</article>
         <article class="panel home-widget home-compare"><header><h2>Динамика выплат</h2></header>
           ${comparison(data.months,filters) || '<p class="empty">История выплат пока недоступна.</p>'}</article>
+        ${goal}
       </div></section>`;
   }
   return {render};

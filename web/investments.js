@@ -300,13 +300,16 @@ globalThis.financeInvestments = (() => {
       ${amountsHidden ? "Показать суммы" : "Скрыть суммы"}</button>`;
     const hasDetail = isHome && (state.route.capital ? overview.total : state.portfolio?.state === "ready");
     const tools = globalThis.financeInvestHomeTools;
-    const home = hasDetail ? amountsHidden ? '<p class="note space">Денежные графики, котировки и цель скрыты.</p>' :
-      (tools?.market(state.homeActivity,state.homeScope?.watch,state.homeFilters?.moverCurrency,state.homeFilters?.rankBy) || "") +
-      (globalThis.financeInvestHome?.render(
-        state.homeActivity, state.route.account, state.homeFilters, state.homeError, state.homeRefreshError, state.homeRefreshing,
-      ) || "") +
-      `<div class="home-activity">${tools?.renderGoal(state.homeScope?.goal,
-        state.route.capital ? valuationState(overview) === "partial" ? null : overview.total : state.portfolio.total) || ""}</div>` : "";
+    let home = "";
+    if (hasDetail && amountsHidden) home = '<p class="note space">Денежные графики, котировки и цель скрыты.</p>';
+    if (hasDetail && !amountsHidden && tools) {
+      const total = state.route.capital ? overview.total : state.portfolio.total;
+      const goalBase = state.route.capital && valuationState(overview) === "partial" ? null : total;
+      const goal = tools.renderGoal(state.homeScope?.goal,goalBase);
+      const market = tools.market(state.homeActivity,state.homeScope?.watch,state.homeFilters?.moverCurrency,state.homeFilters?.rankBy);
+      home = market + globalThis.financeInvestHome.render(state.homeActivity,state.route.account,state.homeFilters,
+        state.homeError,state.homeRefreshError,state.homeRefreshing,goal);
+    }
     const controls = `<div class="home-actions">${privacy}
       ${detail ? "" : `<label>Порядок счетов<select id="home-list-sort">
         ${Object.entries({source:"Как у брокера",name:"По названию",value:"По стоимости",daily:"За сессию"})
