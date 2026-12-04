@@ -5,9 +5,12 @@ import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from invest_client import READ_ONLY, InvestError, read_only_accounts, utc_text
 from invest_historical import validate_period
+from invest_home import InvestHome, local_date_time, shift_month
+from invest_payouts import MOSCOW
 from invest_sync import SUPPORTED_TYPES
 
 
@@ -16,12 +19,14 @@ class InvestHistory:
         self.ledger = ledger
         self.market = market
         self.analytics = analytics
+        self.home = InvestHome(ledger)
         self.client_factory = client_factory
         self.clock = clock
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="finance-hub-history")
         self._lock = threading.Lock()
         self._work = OrderedDict()
         self._account_locks = {}
+        self._home_returns = OrderedDict()
         self._stop = threading.Event()
         self.broker_paused = lambda: False
 
@@ -48,6 +53,25 @@ class InvestHistory:
     def request_analytics(self, account, first, last):
         validate_period(first, last)
         return self._submit(("analytics", account, first, last), self._load_analytics, account, first, last)
+
+    def request_home_events(self, account):
+        return self._submit(("home-events", account, None, None), self._load_home_events, account)
+
+    def home_statistics(self, account, today):
+        if self.analytics is None:
+            return {}
+        key = account, today
+        with self._lock:
+            cached = self._home_returns.get(key)
+        if cached and cached[0] > monotonic():
+            return cached[1]
+        result = self.analytics.home_returns(account, today)
+        with self._lock:
+            self._home_returns[key] = (monotonic() + 120, result)
+            self._home_returns.move_to_end(key)
+            if len(self._home_returns) > 16:
+                self._home_returns.popitem(last=False)
+        return result
 
     def _submit(self, key, action, *args):
         with self._lock:
@@ -104,6 +128,24 @@ class InvestHistory:
         if selected not in allowed:
             raise InvestError("account_not_available")
         return [allowed[selected]]
+
+    def _load_home_events(self, client, selected):
+        accounts = self._accounts(client, selected)
+        instruments = self.home.held_instruments(selected, {account.id for account in accounts})
+        now = self.clock()
+        today = now.astimezone(MOSCOW).date()
+        first, last = local_date_time(today), local_date_time(shift_month(today, 12))
+        errors = []
+        for uid in sorted(instruments):
+            if self._stop.is_set() or self.broker_paused():
+                raise InvestError("broker_pause_active")
+            try:
+                self.market.refresh_issuer_events(client, uid, first, last, now=now)
+            except InvestError as error:
+                if error.code in {"rate_limit", "broker_pause_active", "invalid_token", "access_denied"}:
+                    raise
+                errors.append(error.code)
+        return {"state":"partial" if errors else "ready", "reason":errors[0] if errors else None}
 
     def _load_operations(self, client, selected):
         accounts = self._accounts(client, selected)

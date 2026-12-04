@@ -3,7 +3,7 @@
 const demo = {
   capital: {title:"Мой капитал", value:2184600, capital:1970000, gain:214600, day:8240, return:"8,4%", payout:92640,
     kind:[["Фонды", 8, 1021400], ["Облигации", 11, 756200], ["Акции", 6, 357000], ["Деньги", 1, 50000]],
-    sector:[["Денежный рынок", 4, 1021400], ["Государство", 8, 575000], ["Промышленность", 5, 302000], ["Прочее", 9, 286200]]},
+    sector:[]},
   broker: {title:"Брокерский счёт", value:1438200, capital:1290000, gain:148200, day:6420, return:"9,2%", payout:51200,
     kind:[["Фонды", 7, 880200], ["Акции", 6, 357000], ["Облигации", 2, 165000], ["Деньги", 1, 36000]],
     sector:[["Денежный рынок", 4, 880200], ["Промышленность", 4, 302000], ["Прочее", 8, 256000]]},
@@ -11,6 +11,13 @@ const demo = {
     kind:[["Облигации", 9, 591200], ["Фонды", 1, 141200], ["Деньги", 1, 14000]],
     sector:[["Государство", 7, 575000], ["Денежный рынок", 1, 141200], ["Прочее", 3, 30200]]},
 };
+demo.capital.sector = Object.values([demo.broker,demo.iis].flatMap(scope=>scope.sector).reduce((totals,[name,count,value])=>{
+  const total = totals[name] || [name,0,0];
+  total[1] += count;
+  total[2] += value;
+  totals[name] = total;
+  return totals;
+},{})).sort((a,b)=>b[2]-a[2]);
 const rub = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB", maximumFractionDigits:0});
 const percent = new Intl.NumberFormat("ru-RU", {style:"percent", maximumFractionDigits:1});
 const root = document.getElementById("app");
@@ -209,20 +216,16 @@ function renderDetails(id) {
   const allocation = root.querySelector("#allocation-view");
   allocation.addEventListener("change", event => renderAllocation(current, event.target.value));
   root.querySelector("#actual-period").addEventListener("change", event => paintActual(current, Number(event.target.value)));
-  root.querySelector("[data-hide]").addEventListener("click", () => {
-    privateValues = !privateValues;
-    applyMask();
-  });
+  const goal = goalTargets[id];
+  root.querySelector("[data-goal]").textContent = ` / ${rub.format(goal)}`;
   renderAllocation(current, allocation.value);
   const weight = current.value / demo.capital.value;
   renderMarket(id);
   chart("future", ["дек.", ...months.slice(0, 11)], [forecast[id]], ["Объявлено"]);
   paintActual(current, 6);
-  chart("growth", months, [[8800,5400,6200,8200,9300,7000,10120,7800,16480,9330,12130,14900],
+  chart("growth", [...months.slice(0,11),"дек.*"], [[8800,5400,6200,8200,9300,7000,10120,7800,16480,9330,12130,14900],
     [7200,4900,5150,7080,8810,6890,9410,6800,11100,10500,9900,13700]]
     .map(series => series.map(value => value * weight)), ["2026","2025"]);
-  const goal = goalTargets[id];
-  root.querySelector("[data-goal]").textContent = ` / ${rub.format(goal)}`;
   const years = [2026,2028,2030,2032,2034,2036];
   chart("goal", years, [years.map(year => Math.round(current.value * 1.1 ** (year - 2026)))], ["Оценка"], goal);
 }
@@ -232,6 +235,15 @@ function render() {
   root.replaceChildren();
   if (Object.hasOwn(demo, id)) renderDetails(id);
   else root.append(document.getElementById("list").content.cloneNode(true));
+  root.querySelector("[data-hide]").addEventListener("click", () => {
+    privateValues = !privateValues;
+    applyMask();
+  });
+  for (const button of root.querySelectorAll("[data-jump]")) button.addEventListener("click", () => {
+    const heading = document.getElementById(button.dataset.jump);
+    heading.tabIndex = -1;
+    heading.focus();
+  });
   applyMask();
   if (changeFocus) {
     const heading = root.querySelector("h1");

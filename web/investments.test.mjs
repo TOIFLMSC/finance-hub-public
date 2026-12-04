@@ -182,7 +182,7 @@ test("app opens a deep portfolio link while CSV polling leaves the investments v
   const handlers = new Map();
   const timers = [];
   const get = id => {
-    if (!elements.has(id)) elements.set(id, {addEventListener(){}, focus(){}});
+    if (!elements.has(id)) elements.set(id, {addEventListener(){}, focus(){}, querySelectorAll:()=>[], contains:()=>false});
     return elements.get(id);
   };
   const window = {addEventListener:(event, handler) => handlers.set(event, handler), scrollTo(){}};
@@ -222,7 +222,7 @@ async function openInvestmentApp(hash, responses) {
   const intervals = new Map();
   const element = id => {
     if (!elements.has(id)) {
-      elements.set(id, {writes:0, addEventListener(){}, focus(){},
+      elements.set(id, {writes:0, addEventListener(){}, focus(){}, querySelectorAll:()=>[], contains:()=>false,
         get innerHTML(){ return this.content; },
         set innerHTML(value){ this.content=value; this.writes++; }});
     }

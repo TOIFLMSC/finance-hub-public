@@ -5,6 +5,7 @@ const notice = document.querySelector("#notice");
 const investments = globalThis.financeInvestments;
 const journalUI = globalThis.financeJournal;
 const analyticsUI = globalThis.financeAnalytics;
+const homeTools = globalThis.financeInvestHomeTools;
 const spendingUI = globalThis.financeSpending;
 const reviewUI = globalThis.financeSubscriptionReview;
 const statusNames = {candidate:"На проверку", confirmed:"Подтверждена", review:"К пересмотру", rejected:"Исключена"};
@@ -30,6 +31,26 @@ let analyticsStructure = "instrument";
 let payoutKind = "";
 let analyticsCache = null, analyticsNextRead = 0;
 let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
+let homeCache = null, homePending = null, renderedHomeKey = null;
+let homeRefreshError = "";
+let homeRefreshing = false;
+const homeFilters = {};
+const homeSettingsKey = "finance-hub.investment-home";
+let homeSettings = {};
+try { homeSettings = JSON.parse(localStorage.getItem(homeSettingsKey)) || {}; } catch {
+  homeSettings = {};
+}
+const currentHomeKey = route => route.account ? "account-" + route.account : "capital";
+function updateHomeSettings(update) {
+  homeSettings = {...homeSettings,...update};
+  try { localStorage.setItem(homeSettingsKey, JSON.stringify(homeSettings)); } catch {
+    /* Settings remain available in this tab. */
+  }
+}
+function updateHomeScope(update) {
+  const key = currentHomeKey(investments.readRoute(location.hash));
+  updateHomeSettings({scopes:{...homeSettings.scopes,[key]:{...homeSettings.scopes?.[key],...update}}});
+}
 let marketInstrument = null, marketPending = false;
 let liveInstrument = null, investEvents = null, streamTimer = null;
 let liveQuoteRequest = 0;
@@ -96,12 +117,41 @@ function render() {
     const saved = investState.routeKey === location.hash ? investState : {overview:investState.overview};
     const renderKey = route.analytic ? location.hash + "|" + analyticsUI.query(analyticsFilters) : null;
     const focused = document.activeElement;
+    const homeRoute = !route.analytic && !route.journal;
+    const sameDetail = homeRoute && renderedHomeKey === location.hash;
+    renderedHomeKey = homeRoute ? location.hash : null;
+    const home = homeCache?.key === location.hash && homeCache.version === saved.overview?.version ? homeCache : null;
+    const homeFocus = sameDetail && view.contains(focused) && (focused.dataset.homeFilter || focused.id.startsWith("home-")) ? focused.id : "";
+    const watchFocus = sameDetail && view.contains(focused) ? focused.dataset.watchQuote : null;
+    const openHomeDetails = sameDetail ? new Set([...view.querySelectorAll("[data-home-details][open]")]
+      .map(item=>item.dataset.homeDetails)) : new Set();
+    const currentGoal = sameDetail && openHomeDetails.has("goal") ? byId("home-goal-form") : null;
+    const goalFocus = currentGoal?.contains(focused) ? focused.name : "";
+    const goalDraft = currentGoal ? [...currentGoal.elements].filter(field=>field.name).map(field=>[field.name,field.value]) : [];
     const restoreFocus = renderKey && renderKey === renderedAnalyticsKey && view.contains(focused)
       && (["analytics-day","analytics-structure","analytics-payout-kind"].includes(focused.id) || focused.dataset.analyticsPane);
     if (renderKey !== renderedAnalyticsKey) selectedAnalyticsDate = null;
     renderedAnalyticsKey = renderKey;
     investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError, analyticsFilters,
-      analyticsError, analyticsPane, analyticsStructure, payoutKind});
+      analyticsError, analyticsPane, analyticsStructure, payoutKind, homeFilters, homeRefreshError, homeRefreshing,
+      homeActivity:home?.data, homeError:saved.error ? "Связь с локальным сервисом недоступна." : home?.error,
+      homePrefs:homeSettings, homeScope:homeSettings.scopes?.[currentHomeKey(route)]});
+    if (homeRoute) {
+      const visuals = {bar:"--bar", baseline:"--baseline", average:"--average", ring:"--composition",
+        swatch:"--swatch", target:"--target", clip:"clip-path"};
+      for(const [key,property] of Object.entries(visuals)) {
+        for(const item of view.querySelectorAll(`[data-home-${key}]`)) item.style.setProperty(property,item.getAttribute(`data-home-${key}`));
+      }
+      for(const item of view.querySelectorAll("[data-home-details]")) item.open = openHomeDetails.has(item.dataset.homeDetails);
+      const nextGoal = goalDraft.length ? byId("home-goal-form") : null;
+      if (nextGoal) {
+        for(const [name,value] of goalDraft) nextGoal.elements.namedItem(name).value = value;
+        applyHomeGoalType();
+        if (goalFocus) nextGoal.elements.namedItem(goalFocus)?.focus({preventScroll:true});
+      }
+      if (homeFocus) byId(homeFocus)?.focus({preventScroll:true});
+      if (watchFocus) [...view.querySelectorAll("[data-watch-quote]")].find(item=>item.dataset.watchQuote===watchFocus)?.focus({preventScroll:true});
+    }
     if (route.analytic && saved.analytics) analyticsUI.draw(view, saved.analytics, selectedAnalyticsDate,
       day => { selectedAnalyticsDate = day; });
     if (restoreFocus) {
@@ -110,6 +160,7 @@ function render() {
     }
     return;
   }
+  renderedHomeKey = null;
   if (route.section === "subscriptions") view.innerHTML = reviewUI && reviewModel
     ? reviewUI.render(reviewModel, reviewQueue, reviewMonth) : subscriptions();
   else if (spendingUI) {
@@ -449,6 +500,9 @@ async function updateInvestments() {
     byId("invest-job-status").textContent = investManualError ? "Не удалось запросить обновление"
       : overview.state === "loading" ? "Обновляем оценку…" : "";
     if (changed) render();
+    if (!route.analytic && !route.journal && (route.capital ? overview.total : portfolio?.state === "ready")) {
+      updateHomeActivity(routeKey,route.account,overview.version);
+    }
   } catch {
     if (request === investRequest && routeKey === location.hash && !dialog.open) {
       const summary = investState.overview;
@@ -467,6 +521,55 @@ async function updateInvestments() {
     }
   } finally {
     if (request === investRequest) investPendingRoute = null;
+  }
+}
+
+async function updateHomeActivity(key, account, version) {
+  if (!Number.isInteger(version) || homePending?.key === key && homePending.version === version) return;
+  const previous = homeCache?.key === key && homeCache.version === version ? homeCache : null;
+  if (previous?.expires > Date.now()) return;
+  const ticket = {key,version};
+  homePending = ticket;
+  let data = previous?.data, error = "";
+  try {
+    const params = account ? "?account=" + encodeURIComponent(account) : "";
+    const response = await fetch("/api/invest/home/activity" + params);
+    if (!response.ok) throw Error("payouts");
+    const incoming = await response.json();
+    if (incoming.snapshotVersion !== version) return;
+    data = incoming;
+  } catch {
+    error = "Выплаты временно недоступны.";
+  } finally {
+    if (homePending === ticket) homePending = null;
+  }
+  if (location.hash !== key || investState.overview?.version !== version || dialog.open) return;
+  const refreshPending = data?.refresh?.state === "loading";
+  homeCache = {key,version,data,error,expires:Date.now() + (refreshPending ? 1500 : error ? 12000 : 45000)};
+  if (JSON.stringify(data) !== JSON.stringify(previous?.data) || error !== previous?.error) render();
+}
+
+async function refreshHomeEvents() {
+  const key = location.hash, route = investments.readRoute(key);
+  if (homeRefreshing) return;
+  homeRefreshing = true;
+  homeRefreshError = "";
+  render();
+  try {
+    const response = await fetch("/api/invest/home/events/refresh", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({account:route.account || ""}),
+    });
+    if (!response.ok && key === location.hash) homeRefreshError = response.status === 429
+      ? "Банк ограничил запросы. Повторите позже." : "Обновление календаря сейчас недоступно.";
+  } catch {
+    if (key === location.hash) homeRefreshError = "Не удалось запросить обновление календаря.";
+  } finally {
+    homeRefreshing = false;
+    if (key === location.hash) {
+      if (homeCache?.key === key) homeCache.expires = 0;
+      render();
+      updateInvestments();
+    }
   }
 }
 
@@ -606,6 +709,7 @@ document.addEventListener("click",e=>{
   else if(b.id==="spending-refund-find")searchRefundPurchase();
   else if(d.spendOperation)showOperation(d.spendOperation, Boolean(b.closest("dialog")));
   else if(d.investAsset!==undefined){
+    if (homeSettings.masked) return;
     const position = investState.portfolio?.positions?.[Number(d.investAsset)];
     if (!position) return;
     byId("details").innerHTML = investments.assetDetails(position);
@@ -617,6 +721,15 @@ document.addEventListener("click",e=>{
   }
   else if(b.id==="invest-journal-refresh")requestJournalWork("operations");
   else if(b.id==="invest-analytics-refresh")refreshAnalytics();
+  else if(b.id==="home-refresh-events")refreshHomeEvents();
+  else if(b.id==="home-hide-money"){
+    updateHomeSettings({masked:!homeSettings.masked});
+    render();
+  }
+  else if(b.id==="home-list-mode"){
+    updateHomeSettings({table:!homeSettings.table});
+    render();
+  }
   else if(d.analyticsPane) {
     analyticsPane = d.analyticsPane;
     render();
@@ -641,6 +754,19 @@ document.addEventListener("keydown", event => {
   }
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "home-goal-form") {
+    event.preventDefault();
+    const goal = homeTools.validateGoal(Object.fromEntries(new FormData(event.target)));
+    if (!goal) {
+      byId("home-goal-status").textContent = "Проверьте сумму и ставки.";
+      return;
+    }
+    updateHomeScope({goal});
+    render();
+    byId("home-goal-status").textContent = "Условия сохранены.";
+    byId("home-goal-form").querySelector("button").focus();
+    return;
+  }
   if (event.target.id === "review-edit") {
     event.preventDefault();
     const submit = event.target.querySelector('[type="submit"]');
@@ -691,7 +817,31 @@ document.addEventListener("submit", event => {
   if (location.hash !== next) location.hash = next;
   else updateInvestments();
 });
+function applyHomeGoalType() {
+  const income = byId("home-goal-type").value === "income";
+  byId("home-goal-yield-field").hidden = !income;
+  const field = byId("home-goal-yield");
+  field.disabled = !income;
+  field.required = income;
+}
 document.addEventListener("change", event => {
+  if (event.target.dataset.watchQuote) {
+    const route = investments.readRoute(location.hash);
+    const current = new Set(homeSettings.scopes?.[currentHomeKey(route)]?.watch || []);
+    if (event.target.checked) current.add(event.target.dataset.watchQuote);
+    else current.delete(event.target.dataset.watchQuote);
+    updateHomeScope({watch:[...current]});
+    render();
+  }
+  if (event.target.id === "home-goal-type") applyHomeGoalType();
+  if (event.target.id === "home-list-sort") {
+    updateHomeSettings({sort:event.target.value});
+    render();
+  }
+  if (event.target.dataset.homeFilter) {
+    homeFilters[event.target.dataset.homeFilter] = event.target.type === "checkbox" ? event.target.checked : event.target.value;
+    render();
+  }
   if (event.target.id === "review-calendar-month") {
     reviewMonth = event.target.value;
     render();
@@ -712,6 +862,7 @@ document.addEventListener("change", event => {
   }
 });
 window.addEventListener("hashchange",()=>{
+  homeRefreshError = "";
   if(dialog.open)dialog.close();
   marketInstrument = null;
   liveInstrument = null;

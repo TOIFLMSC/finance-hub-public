@@ -50,12 +50,14 @@ globalThis.financeInvestments = (() => {
   const number = new Intl.NumberFormat("ru-RU", {maximumFractionDigits:9});
   const percentage = new Intl.NumberFormat("ru-RU", {style:"percent", maximumFractionDigits:1});
   const currencies = new Map();
+  let amountsHidden = false;
   const escape = value => String(value).replace(/[&<>"']/g, char => ({
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;",
   })[char]);
   const validNumber = value => typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value);
   const amount = money => {
     if (!money || !validNumber(money.value) || !/^[A-Z]{3}$/.test(money.currency)) return "Нет данных";
+    if (amountsHidden) return "••••";
     if (!currencies.has(money.currency)) {
       currencies.set(money.currency, new Intl.NumberFormat("ru-RU", {
         style:"currency", currency:money.currency, maximumFractionDigits:2,
@@ -119,14 +121,27 @@ globalThis.financeInvestments = (() => {
       </div></section>`;
   }
 
-  function renderCards(overview) {
+  function renderCards(overview, options = {}) {
     if (!overview.accounts?.length) {
       const empty = overview.state === "disconnected"
         ? "Добавьте ключ только для чтения через команду настройки в README."
         : label(overview.state);
       return `<p class="panel invest-empty">${empty}</p>`;
     }
-    return `<div class="invest-grid">${overview.accounts.map(account => `
+    const sort = options.sort || "source";
+    const accounts = [...overview.accounts];
+    const textSort = (a,b) => a.name.localeCompare(b.name,"ru");
+    const numberSort = key => (a,b) => (Number(b[key]?.value ?? -Infinity)-Number(a[key]?.value ?? -Infinity)) || textSort(a,b);
+    if (sort === "name") accounts.sort(textSort);
+    if (sort === "value") accounts.sort(numberSort("total"));
+    if (sort === "daily") accounts.sort((a,b)=>(Number(b.daily?.amount?.value ?? -Infinity) -
+      Number(a.daily?.amount?.value ?? -Infinity)) || textSort(a,b));
+    if (options.table) return `<div class="invest-sheet invest-table"><table><thead><tr>
+      <th scope="col">Портфель</th><th scope="col">Стоимость</th><th scope="col">За сессию</th><th scope="col">Состояние</th>
+      </tr></thead><tbody>${accounts.map(account=>`<tr><th scope="row"><a href="${accountHref(account.id)}">${escape(account.name)}</a></th>
+      <td>${amount(account.total)}</td><td>${amount(account.daily?.amount)}</td>
+      <td>${reasonText(account.reason) || label(account.state)}</td></tr>`).join("")}</tbody></table></div>`;
+    return `<div class="invest-grid">${accounts.map(account => `
       <a class="invest-card" href="${accountHref(account.id)}">
         <span>${escape(accountTypes[account.type] || "Портфель")}</span>
         <h3>${escape(account.name)}</h3>
@@ -148,13 +163,23 @@ globalThis.financeInvestments = (() => {
       ${balances.state === "loading" ? '<p class="note">Банк ещё уточняет остатки.</p>' : ""}`;
   }
 
-  function renderAllocation(snapshot) {
-    const entries = Object.entries(snapshot.classValues || {}).filter(([kind, value]) =>
-      Object.hasOwn(allocationLabels, kind) && value?.currency === "RUB" &&
+  function renderAllocation(snapshot, activity, filter) {
+    const breakdown = activity?.allocation;
+    const sectors = breakdown?.sectors;
+    const bySector = filter === "sectors" && sectors && Object.keys(sectors).length;
+    const current = bySector ? sectors : breakdown?.classes;
+    const cash = snapshot.classValues?.cash;
+    const values = bySector ? Object.fromEntries(Object.entries(sectors)
+      .map(([key,row])=>[key,{value:row.valuation,currency:"RUB"}])) : snapshot.classValues || {};
+    if (bySector && cash) values["Денежные остатки"] = cash;
+    const entries = Object.entries(values).filter(([kind, value]) =>
+      (bySector || Object.hasOwn(allocationLabels, kind)) && value?.currency === "RUB" &&
       validNumber(value.value) && Number.isFinite(Number(value.value)));
-    if (!entries.length) {
-      return '<section class="invest-sheet"><h2>Состав портфеля</h2><p class="note">Обновите оценку, чтобы получить разбивку по классам активов.</p></section>';
-    }
+    const controls = sectors && Object.keys(sectors).length ? `<label>Разрез<select id="home-allocation" data-home-filter="allocation">
+      <option value="classes"${bySector ? "" : " selected"}>По классам</option>
+      <option value="sectors"${bySector ? " selected" : ""}>По секторам</option></select></label>` : "";
+    const heading = `<header><h2>Состав портфеля</h2>${controls}</header>`;
+    if (!entries.length) return `<section class="invest-sheet">${heading}<p class="note">В этой разбивке пока нет оценок в рублях.</p></section>`;
     entries.sort((a, b) => Math.abs(Number(b[1].value)) - Math.abs(Number(a[1].value)));
     const total = snapshot.total?.currency === "RUB" ? Number(snapshot.total.value) : 0;
     const subtotal = entries.reduce((sum, [,value]) => sum + Number(value.value), 0);
@@ -163,22 +188,62 @@ globalThis.financeInvestments = (() => {
     const coverage = sharesKnown && subtotal < total * 0.99999
       ? `<p class="note">Распределено ${percentage.format(subtotal / total)} стоимости снимка.</p>`
       : sharesKnown ? "" : '<p class="note">Доли не рассчитаны для этого снимка.</p>';
-    return `<section class="invest-sheet"><h2>Состав портфеля</h2>${coverage}
-      <div class="invest-table"><table><thead><tr><th scope="col">Класс</th><th scope="col">Оценка</th><th scope="col">Доля</th></tr></thead>
-      <tbody>${entries.map(([kind,value]) => {
+    const colors = ["#255d47","#64865c","#a96a30","#587c85","#8c6482","#655e4f","#738aaa"];
+    let used = 0;
+    const segments = sharesKnown ? entries.map(([,value], index) => {
+      const before = used;
+      used += Math.max(0,Number(value.value)/total*100);
+      return `${colors[index % colors.length]} ${Math.min(100,before)}% ${Math.min(100,used)}%`;
+    }) : [];
+    if (used < 100) segments.push(`#dce4d9 ${used}% 100%`);
+    return `<section class="invest-sheet">${heading}${coverage}
+      <div class="home-allocation">
+      ${sharesKnown ? `<div class="home-ring" aria-hidden="true" data-home-ring="conic-gradient(${segments.join(",")})">
+        <span>${percentage.format(Math.min(1,subtotal/total))}<small>${bySector ? "по секторам" : "по классам активов"}</small></span></div>` : ""}
+      <div class="invest-table"><table><thead><tr><th scope="col">${bySector ? "Сектор" : "Класс"}</th>
+      <th scope="col">Оценка</th>${current ? '<th scope="col">Себестоимость</th><th scope="col">Результат по позиции</th>' : ""}
+      <th scope="col">Доля</th></tr></thead>
+      <tbody>${entries.map(([kind,value], index) => {
         const ratio = sharesKnown ? Math.min(1, Number(value.value) / total) : null;
-        return `<tr><th scope="row">${allocationLabels[kind]}</th><td>${amount(value)}</td>
+        const meta = current?.[kind];
+        const swatch = sharesKnown ? `<i class="home-swatch" data-home-swatch="${colors[index % colors.length]}" aria-hidden="true"></i>` : "";
+        const label = escape(allocationLabels[kind] || kind);
+        const group = meta?.instruments?.length ? `<details data-home-details="allocation-${escape(kind)}">
+          <summary>${swatch}${label} <small> · ${meta.instruments.length}</small></summary>
+          <ul>${meta.instruments.map(item=>`<li>${escape(item.label)}</li>`).join("")}</ul></details>` : swatch + label;
+        const rub = value => value == null ? "—" : amount({value,currency:"RUB"});
+        return `<tr><th scope="row">${group}</th><td>${amount(value)}</td>
+          ${current ? `<td>${rub(meta?.cost)}</td><td>${rub(meta?.priceGain)}</td>` : ""}
           <td>${ratio === null ? "—" : `<span class="invest-weight"><meter min="0" max="1" value="${ratio}" aria-hidden="true"></meter>${percentage.format(ratio)}</span>`}</td></tr>`;
-      }).join("")}</tbody></table></div></section>`;
+      }).join("")}</tbody></table></div></div>
+      ${current ? '<p class="note">Облигации участвуют в оценке секторов при наличии НКД. Себестоимость и результат относятся к текущим позициям в рублях.</p>' : ""}</section>`;
   }
 
-  function renderCapital(overview) {
+  const valuationState = snapshot => snapshot.snapshotState || snapshot.state;
+  function headline(snapshot, history) {
+    const past = history?.statistics;
+    const regular = history?.receivedYtd;
+    const rub = value => value == null ? "—" : amount({value,currency:"RUB"});
+    const rate = validNumber(past?.xirr) ? numberText(past.xirr) + "%" : "—";
+    return `<dl class="invest-headline">
+      <div><dt>${valuationState(snapshot) === "partial" ? "Подтверждённый подытог" : "Стоимость"}</dt><dd>${amount(snapshot.total)}</dd>${past?.netContributions != null ? `<small>Чистые взносы с начала года · ${rub(past.netContributions)}</small>` : ""}</div>
+      <div><dt>За сессию</dt><dd>${amount(snapshot.daily?.amount)}</dd>
+        ${validNumber(snapshot.daily?.percent) ? `<small>${numberText(snapshot.daily.percent)}%</small>` : ""}</div>
+      <div><dt>Прибыль с начала года</dt><dd>${rub(past?.profit)}</dd><small>${past?.profit != null && past?.from
+        ? `${past.from.split("-").reverse().join(".")} — ${past.through.split("-").reverse().join(".")}` : "Нужна подтверждённая история"}</small></div>
+      <div><dt>Доходность с начала года</dt><dd>${rate}</dd><small>Годовой XIRR</small></div>
+      <div><dt>Пассивный доход · получено с начала года</dt><dd>${rub(regular?.value)}</dd>
+        <small>Дивиденды и купоны, RUB${regular?.active && !regular.complete ? " · часть истории" : ""}</small></div></dl>`;
+  }
+
+  function renderCapital(overview, activity, allocation) {
     const asOf = formattedDate(timeFormat, overview.asOf);
-    return `<div class="invest-title"><h1>Мой капитал</h1><p>${asOf ? `Снимок Т‑Инвестиций · ${asOf} МСК` : label(overview.state)}</p></div>
-      <dl class="invest-headline"><div><dt>Стоимость</dt><dd>${amount(overview.total)}</dd></div>
-      <div><dt>Изменение за сессию</dt><dd>${amount(overview.daily?.amount)}</dd></div></dl>
+    return `<div class="invest-title"><h1>Мой капитал</h1>
+      <p>${asOf ? `Снимок Т‑Инвестиций · ${asOf} МСК · ` : ""}${label(valuationState(overview))}
+        ${overview.coverage?.known && valuationState(overview) !== "stale" ? ` · Оценено ${overview.coverage.assessed} из ${overview.coverage.known} счетов` : ""}</p></div>
+      ${headline(overview,activity)}
       <div class="invest-scope-links"><a href="#invest/analytics">Аналитика всех счетов</a><a href="#invest/payouts">Календарь выплат</a></div>
-      ${renderAllocation(overview)}
+      ${renderAllocation(overview,activity,allocation)}
       <section class="invest-section"><h2>Счета в обзоре</h2>${renderCards(overview)}</section>`;
   }
 
@@ -191,8 +256,8 @@ globalThis.financeInvestments = (() => {
     return `<div class="invest-table" role="region" aria-label="Таблица позиций" tabindex="0">
       <table><thead><tr><th>Актив</th><th>Количество</th><th>Цена</th><th>Валюта цены</th><th>Оценка</th></tr></thead>
       <tbody>${positions.map((position, index) => `<tr>
-      <td><button type="button" class="link" data-invest-asset="${index}">${escape(positionName(position))}</button></td>
-      <td>${numberText(position.quantity)}</td><td>${amount(position.currentPrice)}</td>
+      <td>${amountsHidden ? escape(positionName(position)) : `<button type="button" class="link" data-invest-asset="${index}">${escape(positionName(position))}</button>`}</td>
+      <td>${amountsHidden ? "••••" : numberText(position.quantity)}</td><td>${amount(position.currentPrice)}</td>
       <td>${escape(position.currentPrice?.currency || "Нет данных")}</td>
       <td>${position.marketValue ? amount(position.marketValue) : "Нет данных об оценке"}</td></tr>`).join("")}
       </tbody></table></div>`;
@@ -213,16 +278,14 @@ globalThis.financeInvestments = (() => {
     const asOf = formattedDate(timeFormat, portfolio.asOf);
     return `<div class="invest-portfolio-heading invest-title"><div><h1>${escape(portfolio.name)}</h1>
       <p class="note">${escape(accountTypes[portfolio.type] || "Портфель")} · ${label(portfolio.state)}
-      ${closedDate && portfolio.state === "closed" ? ` · ${closedDate}` : ""}</p></div>
-      <strong>${amount(portfolio.total)}</strong></div>
+      ${closedDate && portfolio.state === "closed" ? ` · ${closedDate}` : ""}</p></div></div>
       ${reasonText(portfolio.reason) ? `<p class="note">${reasonText(portfolio.reason)}</p>` : ""}
       ${asOf ? `<p class="note">Снимок Т‑Инвестиций · ${asOf} МСК</p>` : ""}
-      ${portfolio.state === "ready" ? `<p class="note">За день по данным брокера · ${amount(portfolio.daily?.amount)}
-        ${validNumber(portfolio.daily?.percent) ? ` (${numberText(portfolio.daily.percent)}%)` : ""}</p>` : ""}
+      ${portfolio.state === "ready" ? headline(portfolio,state.homeActivity) : portfolio.total ? `<p>${amount(portfolio.total)}</p>` : ""}
       <a class="invest-back space" href="#invest/operations/${escape(encodeURIComponent(portfolio.id))}">${portfolio.state === "closed" ? "Архив операций" : "Журнал этого счёта"}</a>
       <a class="invest-back" href="#invest/analytics/${escape(encodeURIComponent(portfolio.id))}">Аналитика этого счёта</a>
       <a class="invest-back" href="#invest/payouts/${escape(encodeURIComponent(portfolio.id))}">Календарь выплат</a>
-      ${renderAllocation(portfolio)}
+      ${renderAllocation(portfolio,state.homeActivity,state.homeFilters?.allocation)}
       <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>
       <article class="panel space"><h3>Позиции</h3>${renderPositions(portfolio.positions)}</article>`;
   }
@@ -231,6 +294,24 @@ globalThis.financeInvestments = (() => {
     const overview = state.overview || {state:state.error ? "error" : "loading"};
     const detail = state.route.account || state.route.capital || state.route.invalid;
     const isHome = !state.route.analytic && !state.route.journal;
+    const options = state.homePrefs || {};
+    amountsHidden = isHome && Boolean(options.masked);
+    const privacy = `<button class="light" type="button" id="home-hide-money" aria-pressed="${amountsHidden}">
+      ${amountsHidden ? "Показать суммы" : "Скрыть суммы"}</button>`;
+    const hasDetail = isHome && (state.route.capital ? overview.total : state.portfolio?.state === "ready");
+    const tools = globalThis.financeInvestHomeTools;
+    const home = hasDetail ? amountsHidden ? '<p class="note space">Денежные графики, котировки и цель скрыты.</p>' :
+      (tools?.market(state.homeActivity,state.homeScope?.watch,state.homeFilters?.moverCurrency,state.homeFilters?.rankBy) || "") +
+      (globalThis.financeInvestHome?.render(
+        state.homeActivity, state.route.account, state.homeFilters, state.homeError, state.homeRefreshError, state.homeRefreshing,
+      ) || "") +
+      `<div class="home-activity">${tools?.renderGoal(state.homeScope?.goal,
+        state.route.capital ? valuationState(overview) === "partial" ? null : overview.total : state.portfolio.total) || ""}</div>` : "";
+    const controls = `<div class="home-actions">${privacy}
+      ${detail ? "" : `<label>Порядок счетов<select id="home-list-sort">
+        ${Object.entries({source:"Как у брокера",name:"По названию",value:"По стоимости",daily:"За сессию"})
+          .map(([key,label])=>`<option value="${key}"${key===options.sort ? " selected" : ""}>${label}</option>`).join("")}
+        </select></label><button class="light" type="button" id="home-list-mode">${options.table ? "Карточки" : "Таблица"}</button>`}</div>`;
     const exclusions = overview.coverage?.excluded || [];
     const coverage = exclusions.length
       ? `<details class="invest-coverage"><summary>Счета вне текущей оценки</summary><ul>
@@ -246,8 +327,9 @@ globalThis.financeInvestments = (() => {
         ${state.route.analytic ? globalThis.financeAnalytics.render(state) : state.route.journal ? globalThis.financeJournal.renderJournal({
           accounts:overview.accounts || [], filters:state.filters, journal:state.journal,
           report:state.report, requestError:state.journalError,
-        }) : `${detail ? '<a class="invest-back" href="#invest">← Портфели</a>' : "<h2>Брокерские счета</h2>"}
-        ${state.route.capital ? renderCapital(overview) : detail ? renderPortfolio(state) : renderCards(overview)}`}
+        }) : `<div class="home-route-controls">${detail ? '<a class="invest-back" href="#invest">← Портфели</a>' : "<h2>Брокерские счета</h2>"}
+        ${controls}</div>
+        ${state.route.capital ? renderCapital(overview,state.homeActivity,state.homeFilters?.allocation) : detail ? renderPortfolio(state) : renderCards(overview,options)}${home}`}
       </section></div>`;
   }
 
