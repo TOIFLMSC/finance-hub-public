@@ -154,6 +154,13 @@ class Reconstruction:
         if row["state"] != EXECUTED or row["account"] not in self.accounts:
             return
         account, kind, day = row["account"], row["type"], calendar_date(row["date"])
+        gaps = self.valuation_gaps[account]
+        known_gaps = len(gaps)
+        self._apply_operation(row, account, kind, day)
+        if account in self.selected and len(gaps) > known_gaps:
+            self.flows.append({"date": day, "amount": None, "reason": "unverified_operation"})
+
+    def _apply_operation(self, row, account, kind, day):
         if kind in SECURITY_IN or kind in SECURITY_OUT:
             self._transfer(row, account, kind, day)
             return
@@ -403,4 +410,5 @@ def reconstruct(scope, period, data, observations, *, extra_days=()):
     return {"days": days, "flows": [flow for flow in state.flows if period[0] <= flow["date"] <= period[1]],
             "realized": [row for row in state.realized if row["account"] in state.selected
                          and period[0] <= row["date"] <= period[1]],
+            "pairedIisTransfers": legs.keys(),
             "incompleteBasis": sorted(pair for pair in state.fifo_gaps if pair[0] in state.selected)}

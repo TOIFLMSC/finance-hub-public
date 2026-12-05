@@ -115,6 +115,29 @@ class HistoricalEndpointsTests(unittest.TestCase):
         scoped=self.analytics.read("active","2026-06-02","2026-06-04",workspace=True)
         self.assertIsNone(scoped["assetGrowth"][0]["value"])
 
+    def test_unmatched_iis_transfer_in_closed_account_is_not_a_loss(self):
+        self.add_account({"accounts":[{"id":"archive","type":"ACCOUNT_TYPE_TINKOFF_IIS","status":"ACCOUNT_STATUS_CLOSED",
+            "openedAt":START,"closedAt":ARCHIVE_END},{"id":"active","type":"ACCOUNT_TYPE_TINKOFF",
+            "status":"ACCOUNT_STATUS_OPEN","openedAt":START}]})
+        self.add_operations("archive", ARCHIVE_END, [
+            operation("cash",kind="OPERATION_TYPE_INPUT",payment="100",timestamp="2026-06-01T10:00:00Z"),
+            operation("buy",timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
+            operation("iis-out",kind="OPERATION_TYPE_TRANS_IIS_BS",payment="-100",timestamp=ARCHIVE_END) | {"quantityDone":"1"},
+        ])
+        self.add_operations("active", END, [
+            operation("other-cash",kind="OPERATION_TYPE_INPUT",payment="100",timestamp="2026-06-01T10:00:00Z"),
+        ])
+        for day in ("2026-06-01","2026-06-02","2026-06-03"):
+            self.quote(day,"100")
+        result=self.analytics.read(None,"2026-06-02","2026-06-05",workspace=True)
+        self.assertEqual(result["series"]["opening"]["value"],"200")
+        self.assertEqual(result["series"]["points"][-1]["value"],"100")
+        self.assertIsNone(result["returns"]["profit"])
+        self.assertEqual(result["returns"]["xirr"]["reason"],"unverified_flow")
+        self.assertIsNone(result["growth"]["profit"][-1]["value"])
+        self.assertIsNone(result["growth"]["monthly"][-1]["value"])
+        self.assertIsNone(result["assetGrowth"][0]["value"])
+
     def test_currency_trade_books_two_cash_legs_and_fee_once(self):
         self.add_operations("active", END, [
             operation("input",kind="OPERATION_TYPE_INPUT",payment="1000",timestamp="2026-06-01T10:00:00Z"),

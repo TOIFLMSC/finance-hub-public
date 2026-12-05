@@ -60,7 +60,8 @@ class InvestHistorical:
                 comparison["growth"]["profit"].insert(0,{"date":samples[0]["date"],"value":"0"})
             benchmarks[symbol] = comparison
         return legacy | {"growth":growth_rows(points,flows),
-                         "assetGrowth":asset_results(data["operations"],points,observations,scope,first,last),
+                         "assetGrowth":asset_results(data["operations"],points,observations,scope,first,last,
+                                                     paired_iis_transfers=state["pairedIisTransfers"]),
                          "benchmarks":benchmarks,
                          "closingTwr":closing_twr(points,flows),
                          "risk":risk_statistics(points,flows,observations["indices"].get("MCFTR",{}),rate=rate)}

@@ -20,6 +20,7 @@ from invest_timeline import (
     REPAYMENTS,
     SECURITY_IN,
     SECURITY_OUT,
+    SECURITY_UNKNOWN,
     SELLS,
     uid,
 )
@@ -89,13 +90,13 @@ def closing_twr(points, flows):
     return tagged((factor-1)*100) if len(points)>1 else tagged(reason="incomplete_valuation")
 
 
-def asset_results(rows, points, observations, scope, first, last):
+def asset_results(rows, points, observations, scope, first, last, *, paired_iis_transfers):
     opening, end = points[0],points[-1]
     if any(point["value"] is None and "positions" not in point for point in (opening,end)):
         return []
     initial, final = opening.get("positions",{}),end.get("positions",{})
-    type_filter = BUYS | SELLS | REPAYMENTS | FEES | SECURITY_IN | SECURITY_OUT | {
-        IIS_TRANSFER,
+    transfers = SECURITY_IN | SECURITY_OUT | SECURITY_UNKNOWN
+    type_filter = BUYS | SELLS | REPAYMENTS | FEES | transfers | {
         "OPERATION_TYPE_DIVIDEND","OPERATION_TYPE_COUPON","OPERATION_TYPE_DIVIDEND_TAX","OPERATION_TYPE_COUPON_TAX",
     }
     movement, purchases = defaultdict(Decimal),defaultdict(Decimal)
@@ -107,9 +108,9 @@ def asset_results(rows, points, observations, scope, first, last):
             continue
         if (row.get("instrumentType") or observations.get("metadata",{}).get(key,{}).get("kind","")).lower()=="currency":
             continue
-        if typ==IIS_TRANSFER and scope in (None,"all"):
+        if typ==IIS_TRANSFER and scope in (None,"all") and row["key"] in paired_iis_transfers:
             continue
-        if typ in SECURITY_IN | SECURITY_OUT | {IIS_TRANSFER}:
+        if typ in transfers:
             incomplete.add(key)
             continue
         if row.get("commissionDuplicate"):
