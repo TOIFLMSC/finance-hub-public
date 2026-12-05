@@ -24,7 +24,8 @@ METHODS = {
     "OperationsService/GetOperationsByCursor", "OperationsService/GetBrokerReport",
     "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
-    "InstrumentsService/BondBy", "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
+    "InstrumentsService/ShareBy", "InstrumentsService/EtfBy", "InstrumentsService/BondBy",
+    "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
     "InstrumentsService/GetAssetFundamentals",
 }
 PORTFOLIO_CLASSES = {

@@ -358,7 +358,8 @@ def refresh_analysis_profiles(home, references, client, scope, allowed, now):
     failures, profiles, lookup = set(),{},defaultdict(list)
     day = now.date().isoformat()
     with closing(home.ledger.connect()) as db:
-        cached = {key for (key,) in db.execute("SELECT subject FROM invest_reference WHERE kind='analysis-profile' AND day=?",(day,))}
+        cached = {key for (key,) in db.execute("""SELECT subject FROM invest_reference
+            WHERE kind='analysis-profile' AND day=? AND coalesce(json_extract(payload,'$.fundamentalsPending'),0)=0""",(day,))}
     for key in home.held_instruments(scope,allowed):
         if key in cached:
             continue
@@ -374,14 +375,18 @@ def refresh_analysis_profiles(home, references, client, scope, allowed, now):
             lookup[profile["assetUid"]].append(key)
     assets = sorted(lookup)
     for offset in range(0,len(assets),100):
+        batch = assets[offset:offset+100]
         try:
-            for key, ratio in client.get_fundamentals(assets[offset:offset+100]).items():
+            for key, ratio in client.get_fundamentals(batch).items():
                 for uid in lookup[key]:
                     profiles[uid] |= {"pe":ratio,"peAsOf":day}
         except InvestError as error:
             if error.code in {"rate_limit","broker_pause_active","invalid_token"}:
                 raise
             failures.add(error.code)
+            for key in batch:
+                for uid in lookup[key]:
+                    profiles[uid]["fundamentalsPending"] = True
     for key, profile in profiles.items():
         references.store("analysis-profile",key,day,day,{day:profile})
     return failures

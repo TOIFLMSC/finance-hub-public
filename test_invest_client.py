@@ -20,6 +20,17 @@ def account(account_id="alpha", access="ACCOUNT_ACCESS_LEVEL_READ_ONLY", **extra
 
 
 class ClientTests(unittest.TestCase):
+    def test_read_only_equity_profile_uses_the_specialized_broker_methods(self):
+        client = InvestClient("synthetic", opener=Mock())
+        for kind, method in (("share","ShareBy"),("etf","EtfBy")):
+            with self.subTest(kind=kind):
+                client.opener.open.return_value = io.BytesIO(json.dumps({"instrument":{"uid":"demo","sector":"energy",
+                                                                                       "countryOfRisk":"RU"}}).encode())
+                self.assertEqual(client.get_equity_profile("demo",kind),{"sector":"energy","countryOfRisk":"RU"})
+                request = client.opener.open.call_args.args[0]
+                self.assertTrue(request.full_url.endswith(f".InstrumentsService/{method}"))
+                self.assertEqual(json.loads(request.data),{"idType":"INSTRUMENT_ID_TYPE_UID","id":"demo"})
+
     def test_extra_ca_keeps_certificate_and_host_verification(self):
         context = ssl.create_default_context()
         with (patch("invest_client.ssl.create_default_context", return_value=context),
