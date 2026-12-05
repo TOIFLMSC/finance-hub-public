@@ -81,7 +81,7 @@ globalThis.financeInvestments = (() => {
     if (hash === "#invest") return {section:"invest", account:null};
     if (path === "#invest/capital") return {section:"invest", capital:true, account:null};
     if (hash === "#invest/operations") return {section:"invest", journal:true, account:null};
-    const analytics = /^#invest\/(analytics|payouts)(?:\/([^/]+))?$/.exec(hash);
+    const analytics = /^#invest\/(analytics|payouts)(?:\/([^/]+))?$/.exec(path);
     if (analytics) {
       try {
         return {section:"invest", analytic:analytics[1], account:analytics[2] ? decodeURIComponent(analytics[2]) : null};
@@ -322,12 +322,13 @@ globalThis.financeInvestments = (() => {
           const account = overview.accounts?.find(entry => entry.id === item.id);
           return `<li>${account ? `${escape(account.name)} · ` : ""}${reasonText(item.reason)}</li>`;
         }).join("")}</ul></details>` : "";
-    view.innerHTML = `<div class="invest-view${isHome ? " invest-overview-home" : ""}">
-      ${!isHome || !detail ? renderHero(overview, isHome) : ""}
+    const workspace = state.route.analytic === "analytics" && globalThis.financeInvestAnalysis;
+    view.innerHTML = `<div class="invest-view${isHome || workspace ? " invest-overview-home" : ""}">
+      ${!workspace && (!isHome || !detail) ? renderHero(overview, isHome) : ""}
       ${overview.error ? `<p class="note invest-source-error" role="status">${reasonText(overview.error)}</p>` : ""}
       ${coverage}
       <section class="invest-section">
-        ${state.route.analytic ? globalThis.financeAnalytics.render(state) : state.route.journal ? globalThis.financeJournal.renderJournal({
+        ${state.route.analytic ? (workspace || globalThis.financeAnalytics).render(state) : state.route.journal ? globalThis.financeJournal.renderJournal({
           accounts:overview.accounts || [], filters:state.filters, journal:state.journal,
           report:state.report, requestError:state.journalError,
         }) : `<div class="home-route-controls">${detail ? '<a class="invest-back" href="#invest">← Портфели</a>' : "<h2>Брокерские счета</h2>"}

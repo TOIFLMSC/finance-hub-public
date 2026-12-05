@@ -299,5 +299,5 @@ class InvestHome:
             result.append({"date":calendar_date(event["time"]), "kind":event["kind"], "instrument":instrument,
                            "label":info.get("ticker") or info.get("name") or instrument,
                            "status":event.get("status"), "rightsDate":rights_date,
-                           "amount":amount, "snapshotEstimate":estimate})
+                           "amount":amount, "snapshotEstimate":estimate, "regular":event.get("regular")})
         return result

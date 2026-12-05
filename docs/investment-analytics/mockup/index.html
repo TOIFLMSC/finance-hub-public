@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Аналитика · макет Finance Hub</title>
+  <link rel="stylesheet" href="preview.css">
+  <script defer src="preview.js"></script>
+</head>
+<body>
+  <header class="brand"><strong>Finance Hub</strong><span>Инвестиции</span></header>
+  <main>
+    <div class="page-title"><h1>Аналитика</h1><span>Синтетические данные</span></div>
+    <nav id="tabs" aria-label="Разделы аналитики"></nav>
+    <form id="selection" class="filters">
+      <label>Портфель <select name="scope"><option value="all">Все портфели</option><option value="broker">Брокерский счёт</option><option value="iis">ИИС</option></select></label>
+      <label>Период <select name="period"><option value="4">4 месяца</option><option value="2">2 месяца</option></select></label>
+      <label>Данные <select name="coverage"><option value="ready">Подтверждены</option><option value="partial">Неполные</option><option value="empty">Пустой портфель</option></select></label>
+    </form>
+    <div id="content"></div>
+  </main>
+</body>
+</html>

@@ -12,6 +12,7 @@ from invest_historical import validate_period
 from invest_home import InvestHome, local_date_time, shift_month
 from invest_payouts import MOSCOW
 from invest_sync import SUPPORTED_TYPES
+from invest_workspace import holdings_snapshot, refresh_analysis_profiles
 
 
 class InvestHistory:
@@ -53,6 +54,19 @@ class InvestHistory:
     def request_analytics(self, account, first, last):
         validate_period(first, last)
         return self._submit(("analytics", account, first, last), self._load_analytics, account, first, last)
+
+    def request_workspace(self, account, first, last):
+        validate_period(first,last,limit=1830)
+        return self._submit(("workspace",account,first,last),self._load_workspace,account,first,last)
+
+    def workspace(self, account, first, last, today, rate):
+        history = self.analytics.read(account,first,last,workspace=True,rate=rate)
+        holdings = holdings_snapshot(self.home,account)
+        activity = self.home.activity(account,today)
+        if holdings["version"] != activity["snapshotVersion"]:
+            activity = None
+        return history | {"holdings":holdings,"activity":activity,
+                          "refresh":self.status("workspace",account,first,last)}
 
     def request_home_events(self, account):
         return self._submit(("home-events", account, None, None), self._load_home_events, account)
@@ -239,3 +253,21 @@ class InvestHistory:
     def _load_analytics(self, client, account, first, last):
         self._accounts(client, account)
         return self.analytics.refresh(client, account, first, last)
+
+    def _load_workspace(self, client, account, first, last):
+        allowed = {entry.id for entry in self._accounts(client,account)}
+        now = self.clock().astimezone(MOSCOW)
+        failures = set()
+        try:
+            history = self.analytics.refresh(client,account,first,last,workspace=True)
+            if history.get("reason"):
+                failures.add(history["reason"])
+        except InvestError as error:
+            if error.code != "journal_coverage_missing":
+                raise
+            failures.add(error.code)
+        failures.update(refresh_analysis_profiles(self.home,self.analytics.references,client,account,allowed,now))
+        events = self._load_home_events(client,account)
+        if events.get("reason"):
+            failures.add(events["reason"])
+        return {"state":"partial" if failures else "ready","reason":min(failures,default=None)}

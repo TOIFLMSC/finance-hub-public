@@ -16,7 +16,8 @@ from invest_client import InvestError, decimal_text, verified_opener
 FX_CODES = {"USD":"R01235", "EUR":"R01239", "CNY":"R01375", "HKD":"R01200", "KZT":"R01335",
             "CHF":"R01775", "GBP":"R01035", "JPY":"R01820"}
 CBR = "https://www.cbr.ru/scripts/XML_dynamic.asp"
-MOEX_INDEX = "https://iss.moex.com/iss/history/engines/stock/markets/index/securities/MCFTR.json"
+MOEX_INDEX = "https://iss.moex.com/iss/history/engines/stock/markets/index/securities/"
+BENCHMARKS = ("IMOEX","MCFTR")
 MOEX_CALENDAR = "https://iss.moex.com/iss/calendars/stock.json"
 
 
@@ -99,10 +100,12 @@ class InvestReferences:
             raise InvestError("reference_period_empty")
         self.store("fx", currency, first, last, rates)
 
-    def refresh_index(self, first, last):
+    def refresh_index(self, first, last, symbol="MCFTR"):
+        if symbol not in BENCHMARKS:
+            raise InvestError("unknown_benchmark")
         index, observed = 0, {}
         for _ in range(200):
-            result = self._json(MOEX_INDEX, {"from":first,"till":last,"start":index})
+            result = self._json(MOEX_INDEX+symbol+".json", {"from":first,"till":last,"start":index})
             for row in read_table(result, "history"):
                 if row.get("TRADEDATE") and row.get("CLOSE") is not None:
                     observed[row["TRADEDATE"]] = {"value":str(row["CLOSE"]), "source":"moex-iss"}
@@ -114,7 +117,7 @@ class InvestReferences:
                 raise InvestError("reference_cursor_invalid")
             index = start + size
             if index >= total:
-                self.store("benchmark", "MCFTR", first, last, observed)
+                self.store("benchmark", symbol, first, last, observed)
                 return
         raise InvestError("reference_page_limit")
 

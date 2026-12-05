@@ -25,6 +25,7 @@ METHODS = {
     "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
     "InstrumentsService/BondBy", "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
+    "InstrumentsService/GetAssetFundamentals",
 }
 PORTFOLIO_CLASSES = {
     "share": "totalAmountShares",
@@ -375,7 +376,7 @@ class InvestClient:
         fields = self._post("InstrumentsService/GetInstrumentBy", {"idType": "INSTRUMENT_ID_TYPE_UID", "id": uid})
         item = require_dict(fields.get("instrument"))
         result = text_fields(item, "uid", "figi", "ticker", "classCode", "name", "currency", "sector", "instrumentType",
-                             "instrumentKind", "first1dayCandleDate")
+                             "instrumentKind", "first1dayCandleDate", "assetUid", "countryOfRisk", "countryOfRiskName")
         if result.pop("uid", None) != uid:
             raise InvestError("invalid_response")
         kind = result.get("instrumentType", "").lower()
@@ -383,6 +384,14 @@ class InvestClient:
             kind = result.get("instrumentKind", "").removeprefix("INSTRUMENT_TYPE_").lower()
         return result | {"id": uid, "kind": kind, "priceUnit": "points" if kind in {"bond", "futures"} else "money",
                          "nominal": optional(item, "nominal", money)}
+
+    def get_equity_profile(self, uid, kind):
+        method = {"share":"ShareBy","etf":"EtfBy"}[kind]
+        result = self._post(f"InstrumentsService/{method}",{"idType":"INSTRUMENT_ID_TYPE_UID","id":uid})
+        item = require_dict(result.get("instrument"))
+        if item.get("uid") != uid:
+            raise InvestError("invalid_response")
+        return text_fields(item,"sector","countryOfRisk")
 
     def get_daily_candles(self, instrument, start, end):
         result = self._post("MarketDataService/GetCandles", {
@@ -419,10 +428,13 @@ class InvestClient:
             rights = row.get("recordDate") if kind == "dividend" else row.get("fixDate")
             reference = rights if kind == "dividend" else occurred
             if occurred and reference:
-                status = "canceled" if str(row.get("dividendType")).strip().lower() in {"cancelled","canceled"} else "announced"
+                dividend_type = row.get("dividendType") if kind=="dividend" else None
+                classification = str(dividend_type).strip().lower()
+                status = "canceled" if classification in {"cancelled","canceled"} else "announced"
                 events.append({"time": utc_text(occurred), "amount": optional(row, payment, money),
                                "sourceTime": utc_text(reference), "rightsTime": utc_text(rights) if rights else None,
-                               "kind": kind, "status": status, "source": "t-invest-rest"})
+                               "kind": kind, "status": status, "source": "t-invest-rest",
+                               **({"regular":classification=="regular cash"} if classification not in {"none",""} else {})})
         return events
 
     def get_bond_redemptions(self, uid, start, end):
@@ -462,6 +474,31 @@ class InvestClient:
                           "nominal": {"value": decimal_text(nominal), "currency": currency},
                           "aci": {"value": decimal_text(accrued), "currency": currency}})
         return terms
+
+    def get_bond_profile(self, uid):
+        response = self._post("InstrumentsService/BondBy", {"idType":"INSTRUMENT_ID_TYPE_UID","id":uid})
+        item = require_dict(response.get("instrument"))
+        if item.get("uid") != uid:
+            raise InvestError("invalid_response")
+        fields = text_fields(item,"maturityDate","countryOfRisk","sector")
+        return fields | {"nominal":optional(item,"nominal",money),"frequency":item.get("couponQuantityPerYear"),
+                         "fixed":item.get("floatingCouponFlag") is False and item.get("amortizationFlag") is False
+                         and item.get("perpetualFlag") is not True,
+                         "amortizing":item.get("amortizationFlag") is True}
+
+    def get_bond_offers(self, uid, start, end):
+        payload = self._post("InstrumentsService/GetBondEvents", {"instrumentId":uid,"from":start,"to":end,"type":"EVENT_TYPE_CALL"})
+        return [utc_text(row["eventDate"]) for row in rows(payload,"events")
+                if row.get("eventType")=="EVENT_TYPE_CALL" and row.get("eventDate")]
+
+    def get_fundamentals(self, assets):
+        payload = self._post("InstrumentsService/GetAssetFundamentals", {"assets":assets})
+        result = {}
+        for row in rows(payload,"fundamentals"):
+            uid, ratio = row.get("assetUid"),row.get("peRatioTtm")
+            if uid in assets and isinstance(ratio,(int,float)) and not isinstance(ratio,bool) and 0 < ratio < 1e7:
+                result[uid] = decimal_text(Decimal(str(ratio)))
+        return result
 
     def generate_report(self, account, start, end):
         data = self._post("OperationsService/GetBrokerReport", {
