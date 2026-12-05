@@ -10,7 +10,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
 from spending import coverage_for, is_charge, is_estimate
-from subscription_ai import candidate_jobs, decorate_candidate, merchant_labels_enabled
+from subscription_ai import (
+    candidate_inputs,
+    candidate_jobs,
+    decorate_candidate,
+    enqueue_pending,
+    payment_details_enabled,
+)
 
 CADENCES = {"день", "неделя", "месяц", "квартал", "год"}
 KINDS = {"subscription", "recurring", "oneoff", "unknown"}
@@ -36,17 +42,17 @@ def initialize_subscription_review(db):
 
 def linked_payments(db, key=None):
     query = """SELECT link.seq,o.id,o.occurred,o.account,o.merchant,o.category,o.cents,o.currency,o.status,
-                       e.posted,e.kind,e.original,o.in_analytics
+                       e.posted,e.kind,e.original,o.in_analytics,e.mcc
                FROM link JOIN operation o ON o.id=link.op LEFT JOIN spending_bank_evidence e ON e.operation=o.id"""
     params = (key,) if key is not None else ()
     if params:
         query += " WHERE link.seq=?"
     query += " ORDER BY o.occurred,o.id"
     payments = defaultdict(list)
-    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind, original, included in db.execute(query, params):
+    for series, identifier, when, account, merchant, category, value, currency, status, posted, kind, original, included, mcc in db.execute(query, params):
         payments[series].append({"id":identifier, "date":when[:10], "account":account, "label":merchant, "category":category,
                                  "cents":value, "currency":currency, "status":status, "posted":posted, "bankKind":kind,
-                                 "bankCategory":original, "inAnalytics":bool(included)})
+                                 "bankCategory":original, "inAnalytics":bool(included), "mcc":mcc})
     return payments
 
 
@@ -73,6 +79,8 @@ def mark_manual_decision(db, key, status):
     db.execute("""INSERT INTO subscription_review (series,version,protected,kind,edited_at) VALUES (?,2,1,?,?)
         ON CONFLICT(series) DO UPDATE SET protected=1,kind=coalesce(subscription_review.kind,excluded.kind),
         version=subscription_review.version+1,edited_at=excluded.edited_at""", (key, kind, timestamp()))
+    if payment_details_enabled(db):
+        enqueue_pending(db)
 
 
 def timestamp():
@@ -116,16 +124,15 @@ def subscription_review(db, key):
     row = _series_rows(db, key).fetchone()
     if row is None:
         raise LookupError("Серия не найдена")
-    return decorate_candidate(_view(row, linked_payments(db, key)[key]), row, candidate_jobs(db, key),
-                              allow_clean_labels=merchant_labels_enabled(db))
+    payments, options = candidate_inputs(db, key)
+    return decorate_candidate(_view(row, payments[key]), row, candidate_jobs(db, key), **options)
 
 
 def review_items(db):
-    payments = linked_payments(db)
+    payments, options = candidate_inputs(db)
     jobs = candidate_jobs(db)
-    allow_clean_labels = merchant_labels_enabled(db)
     for row in _series_rows(db):
-        yield decorate_candidate(_view(row, payments[row["id"]]), row, jobs, allow_clean_labels=allow_clean_labels)
+        yield decorate_candidate(_view(row, payments[row["id"]]), row, jobs, **options)
 
 
 def validate_date(value):
@@ -219,6 +226,8 @@ def save_subscription_review(db, data):
         fingerprint = evidence_fingerprint(linked_payments(db, key)[key], descriptor)
         db.execute(f"""UPDATE subscription_review SET protected=1,version=version+1,fingerprint=?,edited_at=?
             {',' + changes if changes else ''} WHERE series=?""", (fingerprint, timestamp(), *fields.values(), key))
+        if (decide or action in {"link", "unlink"}) and payment_details_enabled(db):
+            enqueue_pending(db)
         response = subscription_review(db, key)
     return response
 
