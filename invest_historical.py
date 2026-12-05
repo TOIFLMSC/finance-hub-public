@@ -35,24 +35,41 @@ class InvestHistorical:
         self.references = references
 
     def read(self, scope, first, last):
-        data, observations, events = self._read(scope, first, last)
-        prior = previous_day(first)
-        state = reconstruct(scope, (prior, last), data, observations, extra_days=rights_days(events, last))
-        series = build_valuation_series(scope, (first, last), observations | state)
-        opening = build_valuation_series(scope, (prior, prior), observations | state)["points"][0]
-        if opening["reason"] == "no_account_in_period" and first_account_day(data["accounts"], scope) == first:
-            opening = {"date": prior, "value": "0"}
-        return_series = series | {"points": [opening, *series["points"]]}
-        flows = [row for row in state["flows"] if row["date"] >= first]
+        data, observations, events, state, series, flows, result = self._returns(scope, first, last)
         latest = series["points"][-1] if series["points"] else {}
         composition = position_breakdown(latest, observations["metadata"])
-        return {"series": series, "returns": calculate_returns(return_series, flows),
+        return {"series": series, "returns": result,
                 "composition": composition, "realized": [row for row in state["realized"] if row["date"] >= first],
                 "incompleteBasis": state["incompleteBasis"],
                 "instruments": observations["labels"],
                 "flows": flows,
                 "benchmark": benchmark(series, flows, observations["benchmark"]),
                 "payouts": payout_result(data, events, scope, first, last, state["days"])}
+
+    def home_returns(self, scope, today):
+        first, last = today.replace(month=1, day=1), today - timedelta(days=1)
+        if first > last:
+            return {}
+        _, _, _, _, series, flows, result = self._returns(scope, first.isoformat(), last.isoformat(), clip_open=True)
+        net = sum((Decimal(row["amount"]) for row in flows), ZERO) if result["profit"] is not None else None
+        return {"from":series["points"][0]["date"], "through":last.isoformat(),
+                "profit":result["profit"], "xirr":result["xirr"]["value"],
+                "netContributions":decimal_text(net) if net is not None else None}
+
+    def _returns(self, scope, first, last, *, clip_open=False):
+        data, observations, events = self._read(scope, first, last)
+        opened = first_account_day(data["accounts"], scope)
+        if clip_open and opened and first < opened <= last:
+            first = opened
+        prior = previous_day(first)
+        state = reconstruct(scope, (prior, last), data, observations, extra_days=rights_days(events, last))
+        series = build_valuation_series(scope, (first, last), observations | state)
+        opening = build_valuation_series(scope, (prior, prior), observations | state)["points"][0]
+        if opening["reason"] == "no_account_in_period" and opened == first:
+            opening = {"date": prior, "value": "0"}
+        return_series = series | {"points": [opening, *series["points"]]}
+        flows = [row for row in state["flows"] if row["date"] >= first]
+        return data, observations, events, state, series, flows, calculate_returns(return_series, flows)
 
     def payouts(self, scope, first, last):
         data, observations, events = self._read(scope, first, last)

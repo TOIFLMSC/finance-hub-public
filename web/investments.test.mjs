@@ -32,15 +32,19 @@ function render(route, extra = {}) {
   return view.innerHTML;
 }
 
-test("portfolio route keeps aggregate header and changes the detail rows", () => {
+test("overview links to separately scoped capital and portfolio screens", () => {
   const initial = render("#invest");
   const detail = render("#invest/second", {portfolio: {
     id:"second", name:"ИИС <demo>", state:"ready", asOf:point,
     positions:[{instrumentUid:"asset", ticker:"DEMO", quantity:"2", currentPrice:price("20", "USD")}],
     balances:{money:[price("50")]},
   }});
-  const header = html => html.match(/<section class="invest-hero"[^>]*>[\s\S]*?<\/section>/)[0];
-  assert.equal(header(initial), header(detail));
+  const combined = render("#invest/capital");
+  assert.match(initial, /<h1[^>]*>Портфели<\/h1>/);
+  assert.match(initial, /href="#invest\/capital"/);
+  assert.match(combined, /<h1[^>]*>Мой капитал<\/h1>/);
+  assert.match(combined, /href="#invest\/payouts"/);
+  assert.doesNotMatch(detail, /300[^<]+000/);
   assert.match(initial, /href="#invest\/second"/);
   assert.match(initial, /За день · 13[^<]*₽/);
   assert.match(detail, /ИИС &lt;demo&gt;/);
@@ -48,6 +52,16 @@ test("portfolio route keeps aggregate header and changes the detail rows", () =>
   assert.match(detail, /USD|\$/);
   assert.match(detail, /Нет данных об оценке/);
   assert.doesNotMatch(detail, /ИИС <demo>/);
+});
+
+test("allocation uses the scoped snapshot and does not turn its missing remainder into a class", () => {
+  const scoped = { ...overview, classValues:{share:price("210000"), etf:price("30000"), bond:price("0")} };
+  const markup = render("#invest/capital", {overview:scoped});
+  assert.match(markup, /Состав портфеля/);
+  assert.match(markup, /Акции/);
+  assert.match(markup, /70[^<]*%/);
+  assert.match(markup, /Распределено 80[^<]*% стоимости снимка/);
+  assert.doesNotMatch(markup, /Прочие активы/);
 });
 
 test("direct links and unknown account keep an explicit route", () => {
@@ -168,7 +182,7 @@ test("app opens a deep portfolio link while CSV polling leaves the investments v
   const handlers = new Map();
   const timers = [];
   const get = id => {
-    if (!elements.has(id)) elements.set(id, {addEventListener(){}, focus(){}});
+    if (!elements.has(id)) elements.set(id, {addEventListener(){}, focus(){}, querySelectorAll:()=>[], contains:()=>false});
     return elements.get(id);
   };
   const window = {addEventListener:(event, handler) => handlers.set(event, handler), scrollTo(){}};
@@ -208,7 +222,7 @@ async function openInvestmentApp(hash, responses) {
   const intervals = new Map();
   const element = id => {
     if (!elements.has(id)) {
-      elements.set(id, {writes:0, addEventListener(){}, focus(){},
+      elements.set(id, {writes:0, addEventListener(){}, focus(){}, querySelectorAll:()=>[], contains:()=>false,
         get innerHTML(){ return this.content; },
         set innerHTML(value){ this.content=value; this.writes++; }});
     }

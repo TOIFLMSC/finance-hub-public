@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Инвестиции · макет Finance Hub</title>
+  <link rel="stylesheet" href="preview.css">
+  <script src="preview.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <a class="brand" href="#portfolios">Finance Hub</a>
+    <span class="active-tab">Инвестиции</span>
+    <span class="demo-label">Демонстрационные данные</span>
+  </header>
+  <main id="app"></main>
+  <template id="list">
+    <section class="list-heading">
+      <h1>Портфели</h1>
+      <div><p>Оценка на 4 декабря, 18:40</p><button class="quiet" data-hide type="button" aria-pressed="false">Скрыть суммы</button></div>
+    </section>
+    <a class="capital-panel" href="#capital">
+      <div><span>Мой капитал</span><strong data-money>2 184 600 ₽</strong></div>
+      <div><span>За торговую сессию</span><strong class="capital-gain" data-money>+8 240 ₽</strong></div>
+      <span class="open-capital">Смотреть все счета <span aria-hidden="true">→</span></span>
+    </a>
+    <h2 class="accounts-title">Брокерские счета</h2>
+    <div class="accounts">
+      <a class="account" href="#broker"><div><h3>Брокерский счёт</h3><p>Акции, облигации и фонды</p></div><div><strong data-money>1 438 200 ₽</strong><span class="up" data-money>+6 420 ₽ за сессию</span></div><span class="open-account" aria-hidden="true">→</span></a>
+      <a class="account" href="#iis"><div><h3>ИИС</h3><p>Облигации и фонды</p></div><div><strong data-money>746 400 ₽</strong><span class="up" data-money>+1 820 ₽ за сессию</span></div><span class="open-account" aria-hidden="true">→</span></a>
+    </div>
+  </template>
+  <template id="detail">
+    <nav class="breadcrumbs" aria-label="Путь"><a href="#portfolios">Портфели</a><span aria-hidden="true">/</span><span data-title aria-current="page"></span></nav>
+    <div class="detail-title"><h1 data-title></h1><button class="quiet" data-hide type="button" aria-pressed="false">Скрыть суммы</button></div>
+    <p class="valuation">Оценка на 4 декабря, 18:40 · RUB</p>
+    <div class="scope-jumps"><button type="button" class="quiet" data-jump="market-title">К котировкам и позициям</button>
+      <button type="button" class="quiet" data-jump="events-title">К событиям и выплатам</button></div>
+    <dl class="metrics">
+      <div><dt>Стоимость</dt><dd data-money data-value="value"></dd><dd class="secondary" data-money data-value="capital"></dd></div>
+      <div><dt>Прибыль · 1 янв. — 4 дек.</dt><dd class="up" data-money data-value="gain"></dd><dd class="secondary" data-money data-value="day"></dd></div>
+      <div><dt>Годовая доходность</dt><dd data-value="return"></dd><dd class="secondary">XIRR · вся доступная история</dd></div>
+      <div><dt>Объявлено выплат</dt><dd data-money data-value="payout"></dd><dd class="secondary">На следующие 12 месяцев</dd></div>
+    </dl>
+    <section class="section" aria-labelledby="allocation-title">
+      <div class="section-heading"><div><h2 id="allocation-title">Структура капитала</h2><p>Как распределена текущая оценка</p></div><label class="control">Разрез <select id="allocation-view"><option value="kind">По классам</option><option value="sector">По секторам</option></select></label></div>
+      <div class="allocation-body">
+        <div class="allocation-map" data-allocation-map></div>
+        <div class="table-wrap"><table><thead><tr><th scope="col">Группа</th><th scope="col">Позиций</th><th scope="col">Оценка</th><th scope="col">Доля</th></tr></thead><tbody data-allocation-table></tbody></table></div>
+      </div>
+    </section>
+    <section class="section" aria-labelledby="market-title">
+      <div class="section-heading"><div><h2 id="market-title">Рынок и позиции</h2><p>Изменение за последнюю торговую сессию</p></div></div>
+      <dl class="quotes"><div><dt>USD / RUB</dt><dd data-money>91,40 ₽</dd></div><div><dt>EUR / RUB</dt><dd data-money>98,72 ₽</dd></div><div><dt>CNY / RUB</dt><dd data-money>12,86 ₽</dd></div></dl>
+      <div class="split"><div><h3>Выросли</h3><ul class="market-list" data-movers="up"></ul></div><div><h3>Снизились</h3><ul class="market-list" data-movers="down"></ul></div></div>
+    </section>
+    <section class="section" aria-labelledby="events-title">
+      <div class="section-heading"><h2 id="events-title">Ближайшие события</h2></div>
+      <ul class="events" data-events></ul>
+    </section>
+    <div class="chart-grid">
+      <section class="section" aria-labelledby="forecast-title"><div class="section-heading"><div><h2 id="forecast-title">Предстоящие выплаты</h2><p data-money data-value="payout"></p></div></div><div data-chart="future"></div></section>
+      <section class="section" aria-labelledby="actual-title"><div class="section-heading"><div><h2 id="actual-title">Полученные выплаты</h2><p>Дивиденды и купоны</p></div><label class="control">Период <select id="actual-period"><option value="3">3 месяца</option><option value="6" selected>6 месяцев</option><option value="12">Год</option></select></label></div><div data-chart="actual"></div></section>
+      <section class="section" aria-labelledby="growth-title"><div class="section-heading"><div><h2 id="growth-title">Выплаты год к году</h2><p>* Декабрь 2026 показан по 4 декабря</p></div></div><div data-chart="growth"></div></section>
+      <section class="section" aria-labelledby="goal-title"><div class="section-heading"><div><h2 id="goal-title">Инвестиционная цель</h2><p>10% в год, без дополнительных взносов</p></div></div><div class="goal-summary"><strong data-money data-value="value"></strong><span data-money data-goal></span></div><div data-chart="goal"></div></section>
+    </div>
+  </template>
+</body>
+</html>

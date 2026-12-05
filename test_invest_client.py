@@ -134,3 +134,17 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(balances["money"], [{"value": "5", "currency": "RUB"}])
         self.assertEqual(json.loads(client.opener.open.call_args_list[0].args[0].data),
                          {"accountId": "alpha", "currency": "RUB"})
+
+    def test_class_totals_keep_reported_zero_and_reject_mixed_currencies(self):
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(json.dumps({
+            "accountId": "alpha", "totalAmountPortfolio": {"units": "101", "currency": "rub"},
+            "totalAmountShares": {"units": "80", "currency": "rub"},
+            "totalAmountBonds": {"units": "0", "currency": "rub"},
+            "totalAmountEtf": {"units": "21", "currency": "usd"},
+            "totalAmountCurrencies": {"units": "invalid", "currency": "rub"},
+        }).encode())
+        portfolio = InvestClient("synthetic", opener=opener).get_portfolio("alpha")
+        self.assertEqual(portfolio.class_values, {
+            "share": {"value": "80", "currency": "RUB"}, "bond": {"value": "0", "currency": "RUB"},
+        })

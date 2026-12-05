@@ -32,6 +32,14 @@ def money_total(values):
                 "currency": "RUB"}
 
 
+def aggregate_class_values(portfolios):
+    if not portfolios:
+        return {}
+    groups = [portfolio.get("classValues", {}) for portfolio in portfolios]
+    shared = set.intersection(*(set(group) for group in groups))
+    return {kind: money_total([group[kind] for group in groups]) for kind in sorted(shared)}
+
+
 def daily_result(portfolios):
     amounts = [portfolio["daily"]["amount"] for portfolio in portfolios]
     amount = (money_total(amounts) if amounts and
@@ -54,7 +62,7 @@ def account_summary(account):
 def empty_result():
     return {"accounts": [], "details": {}, "coverage": {"known": 0, "assessed": 0, "excluded": [],
              "scope": "accounts_visible_to_token"}, "total": None, "asOf": None, "attemptedAt": None,
-            "daily": daily_result([]), "state": "disconnected", "lastOutcome": None, "error": None}
+             "daily": daily_result([]), "classValues": {}, "state": "disconnected", "lastOutcome": None, "error": None}
 
 
 def stable_details(detail):
@@ -179,6 +187,7 @@ class InvestSync:
                 result["lastOutcome"] = "error"
             if result["state"] in {"partial", "error"} and complete and complete["state"] == "ready":
                 result |= {key: complete[key] for key in ("total", "daily", "asOf")}
+                result["classValues"] = complete.get("classValues", {})
                 result["state"] = "stale"
                 result["lastOutcome"] = "stale"
             success = result["state"] in {"ready", "empty"}
@@ -260,6 +269,7 @@ class InvestSync:
                                  "total": money_total([detail["total"] for detail in assessed]) if assessed else None,
                                  "asOf": max((detail["asOf"] for detail in assessed), default=None),
                                  "daily": daily_result(assessed),
+                                 "classValues": aggregate_class_values(assessed),
                                  "coverage": {"known": len(summaries), "assessed": len(assessed),
                                               "excluded": excluded, "scope": "accounts_visible_to_token"}}
 
@@ -306,6 +316,7 @@ class InvestSync:
             balances_reason = error.code
         return detail | {"state": "ready", "total": portfolio.total, "asOf": observation.isoformat(),
                          "positions": portfolio.positions, "balances": balances, "balancesReason": balances_reason,
+                         "classValues": portfolio.class_values,
                          "expectedYield": (decimal_text(portfolio.expected_yield)
                                            if portfolio.expected_yield is not None else None),
                          "daily": {"amount": portfolio.daily_amount,

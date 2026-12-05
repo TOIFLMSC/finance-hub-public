@@ -3,6 +3,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -81,6 +82,25 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(reopened.overview(), overview)
         with connect(self.path) as db:
             self.assertEqual(db.execute("SELECT status FROM decision").fetchone()[0], "confirmed")
+
+    def test_class_valuation_follows_the_same_scope_and_snapshot_as_the_total(self):
+        def rub(value):
+            return {"value": str(value), "currency": "RUB"}
+
+        self.data["alpha"] = replace(portfolio(100), class_values={"share": rub(80), "etf": rub(20)})
+        self.data["beta"] = replace(portfolio(200), class_values={"share": rub(170)})
+        self.assertEqual(self.sync.refresh_snapshot(), "updated")
+        overview = self.sync.overview()
+        self.assertEqual(overview["classValues"], {"share": rub(250)})
+        self.assertEqual(self.sync.portfolio("alpha")["classValues"], {"share": rub(80), "etf": rub(20)})
+        self.client.get_portfolio.side_effect = [
+            replace(portfolio(110), class_values={"share": rub(90)}), InvestError("rate_limit"),
+        ]
+        self.clock += timedelta(minutes=2)
+        self.assertEqual(self.sync.refresh_snapshot(), "stale")
+        stale = self.sync.overview()
+        self.assertEqual((stale["asOf"], stale["total"], stale["classValues"]),
+                         (overview["asOf"], rub(300), {"share": rub(250)}))
 
     def test_partial_empty_and_excluded_accounts(self):
         self.client.get_accounts.return_value += [

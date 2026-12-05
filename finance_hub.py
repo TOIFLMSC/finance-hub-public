@@ -64,6 +64,8 @@ BRIDGE_ORIGIN = "chrome-extension://okhhdacjcbflagpdpgdplaolnnafbopo"
 STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
+          "/invest-home.js": ("web/invest-home.js", "text/javascript; charset=utf-8"),
+          "/invest-home-tools.js": ("web/invest-home-tools.js", "text/javascript; charset=utf-8"),
           "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
           "/invest-analytics.js": ("web/invest-analytics.js", "text/javascript; charset=utf-8"),
           "/spending.js": ("web/spending.js", "text/javascript; charset=utf-8"),
@@ -359,6 +361,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"quote":self.server.invest_streams.quote(query["instrument"])})
             if target.path in {"/api/invest/analytics", "/api/invest/payouts"}:
                 return self.read_investment_analytics(target.path, invest_query(target.query))
+            if target.path == "/api/invest/home/activity":
+                query = invest_query(target.query)
+                if query.keys() - {"account"}:
+                    raise ValueError("Неверные параметры обзора")
+                today = datetime.now(MOSCOW).date()
+                account = query.get("account") or None
+                history = self.server.invest_history
+                activity = history.home.activity(account, today)
+                try:
+                    statistics = history.home_statistics(account, today)
+                except (InvestError, sqlite3.Error):
+                    statistics = {}
+                return self.reply(200, activity | {"refresh":history.status("home-events", account),
+                                                  "statistics":statistics})
             if target.path in {"/api/invest/operations", "/api/invest/operations.csv",
                                "/api/invest/market", "/api/invest/report"}:
                 return self.read_investment_history(target.path, invest_query(target.query))
@@ -472,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": "Обновление временно недоступно"})
             return self.reply(202 if job["jobId"] else 409, job)
         if self.path in {"/api/invest/operations/refresh", "/api/invest/analytics/refresh",
-                         "/api/invest/market", "/api/invest/report"}:
+                         "/api/invest/market", "/api/invest/report", "/api/invest/home/events/refresh"}:
             return self.request_investment_history()
         if self.path != "/api/decision":
             return self.reply(404, {})
@@ -527,6 +543,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Проверьте параметры истории")
             history = self.server.invest_history
             account = data.get("account") or None
+            if self.path == "/api/invest/home/events/refresh" and not data.keys() - {"account"}:
+                job = history.request_home_events(account)
+                return self.reply(202 if job["state"] == "loading" else 409, job)
             if self.path == "/api/invest/operations/refresh":
                 job = history.request_operations(account)
                 return self.reply(202 if job["state"] == "loading" else 409, job)

@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 
 from invest_client import InvestError, utc_text
 
@@ -27,6 +28,7 @@ def to_payload(value):
 class InvestMarket:
     def __init__(self, database):
         self.database = database
+        self._instrument_locks = tuple(Lock() for _ in range(37))
         with closing(self._connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS invest_instrument (
@@ -39,6 +41,9 @@ class InvestMarket:
                 CREATE TABLE IF NOT EXISTS invest_issuer_event (
                     uid TEXT NOT NULL, occurred TEXT NOT NULL, source_time TEXT, payload TEXT NOT NULL,
                     PRIMARY KEY(uid, occurred, payload)
+                );
+                CREATE TABLE IF NOT EXISTS invest_issuer_check (
+                    uid TEXT PRIMARY KEY, start TEXT NOT NULL, end TEXT NOT NULL, checked TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS invest_report (
                     account TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
@@ -57,15 +62,30 @@ class InvestMarket:
         return db
 
     def refresh(self, client, uid, start, end, *, redemptions=False):
+        with self._instrument_locks[hash(uid) % len(self._instrument_locks)]:
+            return self._refresh(client, uid, start, end, redemptions=redemptions, prices=True)
+
+    def refresh_issuer_events(self, client, uid, start, end, *, now):
+        start, end = utc_text(start), utc_text(end)
+        cutoff = utc_text((now - timedelta(hours=1)).isoformat())
+        with self._instrument_locks[hash(uid) % len(self._instrument_locks)]:
+            with closing(self._connect()) as db:
+                fresh = db.execute("""SELECT 1 FROM invest_issuer_check
+                    WHERE uid=? AND start<=? AND end>=? AND checked>=?""", (uid, start, end, cutoff)).fetchone()
+            if not fresh:
+                self._refresh(client, uid, start, end, redemptions=True, prices=False, checked=utc_text(now.isoformat()))
+
+    def _refresh(self, client, uid, start, end, *, redemptions, prices, checked=None):
         start, end = utc_text(start), utc_text(end)
         if start > end:
             raise InvestError("invalid_window")
         instrument = client.get_instrument(uid)
         candles, events = {}, []
-        for first, last in time_windows(start, end):
-            for candle in client.get_daily_candles(instrument, first, last):
-                if first <= candle["time"] <= last:
-                    candles[candle["time"]] = candle
+        if prices:
+            for first, last in time_windows(start, end):
+                for candle in client.get_daily_candles(instrument, first, last):
+                    if first <= candle["time"] <= last:
+                        candles[candle["time"]] = candle
         events_start = start
         if instrument["kind"] == "share":
             events_start = (datetime.fromisoformat(start) - timedelta(days=60)).isoformat(timespec="microseconds")
@@ -90,7 +110,11 @@ class InvestMarket:
                            ((uid, item["time"], item["kind"]) for item in events))
             db.executemany("""INSERT OR IGNORE INTO invest_issuer_event (uid,occurred,source_time,payload)
                 VALUES (?,?,?,?)""", ((uid, item["time"], item["sourceTime"], to_payload(item)) for item in events))
-        return self.get_market_data(uid, start, end)
+            if checked:
+                db.execute("""INSERT INTO invest_issuer_check VALUES (?,?,?,?)
+                    ON CONFLICT(uid) DO UPDATE SET start=excluded.start,end=excluded.end,checked=excluded.checked""",
+                           (uid, start, end, checked))
+        return self.get_market_data(uid, start, end) if prices else None
 
     def get_market_data(self, uid, start, end):
         conditions = (uid, utc_text(start), utc_text(end))
