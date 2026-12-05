@@ -21,6 +21,7 @@ globalThis.financeAnalytics = (() => {
     benchmark_unavailable:"Нет сопоставимых данных индекса", benchmark_flow_unpriced:"Нет значения индекса в день движения капитала",
     opening_date_unknown:"Банк не указал дату открытия счёта", disconnected:"Подключите ключ Т‑Инвестиций",
     account_not_available:"Счёт недоступен для чтения", rate_limit:"Источник ограничил число запросов",
+    currency_trade_unverified:"Нужна вторая валюта сделки из справочника", unsupported_trade_units:"В истории есть неподдерживаемая сделка",
   })[code] || "Недостаточно подтверждённых данных";
   const kinds = {dividend:"Дивиденды", coupon:"Купоны", amortization:"Амортизация", redemption:"Погашение", tax:"Налог"};
   const jobLabels = {loading:"Подготавливаем историю…", ready:"Данные источников обновлены", partial:"Получена часть данных",
@@ -37,8 +38,10 @@ globalThis.financeAnalytics = (() => {
   }
 
   function paymentRows(rows, accounts, announced = false) {
+    const regular = {dividend:"Дивидендная бумага",coupon:"Облигация",amortization:"Облигация",redemption:"Облигация"};
     return rows.map(row => `<tr><td>${dayText(row.date)}</td><td>${escape(kinds[row.kind] || "Выплата")}</td>
-      <td>${escape(row.label || row.ticker || row.instrument || "—")}</td><td>${announced
+      <td>${escape(row.label || row.ticker || regular[row.kind] || "Инструмент")}${!row.label&&!row.ticker&&row.instrument?
+        ` <details><summary>Код бумаги</summary><code>${escape(row.instrument)}</code></details>`:""}</td><td>${announced
         ? `${row.status === "canceled" ? "Отменено" : row.status === "default" ? "Дефолт" : "Объявлено"}${
           row.rightsDate || (row.kind === "dividend" && row.sourceTime)
             ? `<br><small>Дата реестра ${dayText(row.rightsDate || row.sourceTime)}</small>` : ""}`
@@ -51,18 +54,31 @@ globalThis.financeAnalytics = (() => {
   function payouts(data, accounts, kind) {
     const posted = kind ? data.posted.filter(row => row.kind === kind) : data.posted;
     const announced = kind ? data.announced.filter(row => row.kind === kind) : data.announced;
+    const future=(data.activity?.upcoming||[]).filter(row=>!kind||row.kind===kind)
+      .map(row=>({...row,estimate:row.snapshotEstimate}));
+    const coverage=data.activity?.issuerCoverage;
+    const filteredTotals=Map.groupBy(posted.filter(row=>row.amount),row=>row.amount.currency);
     return `<label>Вид выплаты <select id="analytics-payout-kind"><option value="">Все виды</option>${Object.entries(kinds).map(([key, label]) =>
       `<option value="${key}"${key === kind ? " selected" : ""}>${label}</option>`).join("")}</select></label>
       <article class="panel space"><h3>Фактически зачислено</h3>
       ${data.postedCoverage !== "complete" ? `<p class="note">${data.postedCoverage === "partial"
         ? "Журнал покрывает часть периода. Показаны найденные зачисления." : "Покрытие журнала за период не подтверждено."}</p>` : ""}
-      <div class="analytics-totals">${Object.entries(data.regularTotals).map(([currency, value]) =>
+      <div class="analytics-totals">${kind?[...filteredTotals].map(([currency,rows])=>
+        `<span>${escape(kinds[kind])} <strong>${number(rows.reduce((sum,row)=>sum+Number(row.amount.value),0),currency)}</strong></span>`).join(""):
+      Object.entries(data.regularTotals).map(([currency, value]) =>
         `<span>Дивиденды и купоны <strong>${number(value, currency)}</strong></span>`).join("")}
-      ${Object.entries(data.taxTotals).map(([currency, value]) =>
-        `<span>Удержанные налоги <strong>${number(value, currency)}</strong></span>`).join("")}</div>
+      ${!kind?Object.entries(data.taxTotals).map(([currency, value]) =>
+        `<span>Удержанные налоги <strong>${number(value, currency)}</strong></span>`).join(""):""}</div>
       ${posted.length || data.postedCoverage === "complete" ? paymentTable(posted, accounts, false) : ""}</article>
-      <article class="panel space"><h3>Объявления эмитентов</h3><p class="note">Оценка по счёту учитывает количество бумаг по журналу на дату реестра. Налог по объявлению не рассчитан.</p>
-      ${paymentTable(announced, accounts, true)}</article>`;
+      <article class="panel space"><h3>Объявления за выбранный период</h3><p class="note">Оценка по счёту учитывает количество бумаг по журналу на дату реестра. Налог по объявлению не рассчитан.</p>
+      ${data.historicalRefresh?`<button type="button" class="light" id="invest-payout-history-refresh"
+        ${data.historicalRefresh.state==="loading"?"disabled":""}>Загрузить объявления за период</button>
+        ${jobLabels[data.historicalRefresh.state]?`<p class="note" role="status">${escape(jobLabels[data.historicalRefresh.state])}${data.historicalRefresh.reason?" · "+escape(reason(data.historicalRefresh.reason)):""}</p>`:""}`:""}
+      ${paymentTable(announced, accounts, true)}</article>
+      ${data.activity?`<article class="panel space"><h3>Предстоящие выплаты</h3>
+      <p class="note">${coverage?.checked?`Проверено ${coverage.checked} из ${coverage.total} инструментов · до ${dayText(data.activity.futureThrough)}`:
+        "Календарь ещё не загружен. Нажмите «Обновить выплаты»."} Оценка будущих зачислений использует текущие позиции.</p>
+      ${future.length?paymentTable(future, accounts, true):coverage?.checked?'<p class="empty">В выбранном виде пока нет объявлений.</p>':""}</article>`:""}`;
   }
 
   function paymentTable(rows, accounts, announced) {
@@ -153,20 +169,24 @@ globalThis.financeAnalytics = (() => {
     const payoutPage = route.analytic === "payouts";
     const scope = route.account ? "/" + escape(encodeURIComponent(route.account)) : "";
     const refresh = analytics?.refresh;
+    const preset=state.payoutPeriod||"range";
     return `<h2>${payoutPage ? "Календарь выплат" : "Историческая аналитика"}</h2>
       <form id="invest-analytics-filters" class="filters invest-journal-filters">
-        <label>Портфель<select name="account"><option value="">Все портфели</option>${accounts.map(account =>
+        <label>Портфель<select name="account"${payoutPage?' id="payout-account"':""}><option value="">Все портфели</option>${accounts.map(account =>
           `<option value="${escape(account.id)}"${account.id === route.account ? " selected" : ""}>${escape(account.name)}</option>`).join("")}</select></label>
+        ${payoutPage?`<label>Период<select id="payout-period">${Object.entries({range:"Выбранный диапазон",month:"Текущий месяц",quarter:"3 месяца",year:"С начала года",custom:"Свой период…"}).map(([key,label])=>
+          `<option value="${key}"${key===preset?" selected":""}>${label}</option>`).join("")}</select></label>`:""}
+        ${!payoutPage||preset==="custom"?`
         <label>От<input type="date" name="from" value="${escape(filters.from)}" required></label>
         <label>До<input type="date" name="to" value="${escape(filters.to)}" required></label>
-        <button class="light" type="submit">Применить</button></form>
-      <div class="actions"><button class="light" type="button" id="invest-analytics-refresh"${refresh?.state === "loading" ? " disabled" : ""}>Обновить данные периода</button>
+        <button class="light" type="submit">Применить</button>`:""}</form>
+      <div class="actions"><button class="light" type="button" id="invest-analytics-refresh"${refresh?.state === "loading" ? " disabled" : ""}>${payoutPage?"Обновить выплаты":"Обновить данные периода"}</button>
         <a class="invest-back" href="#invest/operations${scope}">Открыть журнал</a>
         <a class="invest-back" href="#invest/${payoutPage ? "analytics" : "payouts"}${scope}">${payoutPage ? "Аналитика" : "Календарь выплат"}</a></div>
-      <div class="actions space" role="group" aria-label="Быстрый выбор периода">
+      ${payoutPage?`<p class="note">История ${dayText(filters.from)} — ${dayText(filters.to)}</p>`:`<div class="actions space" role="group" aria-label="Быстрый выбор периода">
         <button class="light" type="button" data-analytics-period="month">Месяц</button>
         <button class="light" type="button" data-analytics-period="quarter">Три месяца</button>
-        <button class="light" type="button" data-analytics-period="year">С начала года</button></div>
+        <button class="light" type="button" data-analytics-period="year">С начала года</button></div>`}
       ${analyticsError || jobLabels[refresh?.state] ? `<p class="note" role="status">${escape(analyticsError || jobLabels[refresh.state])}
         ${refresh?.reason ? ` · ${escape(reason(refresh.reason))}` : ""}</p>` : ""}
       ${analytics ? payoutPage ? payouts(analytics, accounts, payoutKind) : performance(analytics, accounts, analyticsPane, analyticsStructure)
@@ -231,5 +251,5 @@ globalThis.financeAnalytics = (() => {
     update();
   }
 
-  return {defaultFilters, query, render, draw};
+  return {defaultFilters, query, render, draw, reason};
 })();

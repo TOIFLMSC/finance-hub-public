@@ -171,7 +171,7 @@ class InvestHome:
             positions, _ = current_quantities(source, [item for item in accounts if item["id"] in allowed])
         return positions
 
-    def activity(self, scope, today):
+    def activity(self, scope, today, *, market=True):
         last = today - timedelta(days=1)
         horizon = shift_month(today, 12)
         with closing(self.ledger.connect()) as db:
@@ -191,7 +191,7 @@ class InvestHome:
             checks = db.execute("SELECT uid,checked FROM invest_issuer_check WHERE start<=? AND end>=?",
                                 (local_date_time(today), local_date_time(horizon))).fetchall()
             checked = [at for uid, at in checks if uid in quantities]
-            markets = self._market(db, snapshot_source, accounts)
+            markets = self._market(db, snapshot_source, accounts) if market else {}
         months = monthly_activity(accounts, coverage, first, last, posted)
         active_ytd = [month for month in months if month["month"].startswith(str(today.year))
                       and month["coverage"] != "inactive"]
@@ -297,7 +297,7 @@ class InvestHome:
                 units is not None and amount and event.get("status") == "announced"
                 and (rights_date is None or rights_date >= today.isoformat())) else None
             result.append({"date":calendar_date(event["time"]), "kind":event["kind"], "instrument":instrument,
-                           "label":info.get("ticker") or info.get("name") or instrument,
+                           "label":info.get("name") or info.get("ticker"),
                            "status":event.get("status"), "rightsDate":rights_date,
                            "amount":amount, "snapshotEstimate":estimate, "regular":event.get("regular")})
         return result

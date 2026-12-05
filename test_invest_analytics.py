@@ -9,6 +9,23 @@ LAST = "2027-01-01"
 
 
 class PortfolioAnalyticsTests(unittest.TestCase):
+    def test_profit_and_xirr_need_endpoints_but_not_every_daily_value(self):
+        series = {"points":[{"date":FIRST,"value":"100"}, {"date":MID,"value":None},
+                            {"date":LAST,"value":"125"}]}
+        result = calculate_returns(series, [])
+        self.assertEqual(result["profit"], "25")
+        self.assertIsNotNone(result["xirr"]["value"])
+        self.assertEqual(result["twr"]["reason"],"incomplete_valuation")
+
+    def test_unpriced_position_retains_identified_subtotal_without_confirming_total(self):
+        series=build_valuation_series(None,(FIRST,FIRST),{"days":{FIRST:{"cash":{"RUB":"10"},
+            "holdings":{"paper":"2","no-quote":"1"}}},"quotes":{("paper",FIRST):{"close":"40","currency":"RUB","unit":"money"}}})
+        point=series["points"][0]
+        self.assertIsNone(point["value"])
+        self.assertEqual(point["confirmedSubtotal"],"90")
+        self.assertEqual(point["positions"],{"paper":"80"})
+        self.assertEqual(point["unpriced"],{"no-quote":"missing_quote"})
+
     def test_reference_returns(self):
         series = {"points":[{"date":FIRST,"value":"0"}, {"date":MID,"value":"1300"}]}
         self.assertEqual(calculate_returns(series, [{"date":FIRST,"amount":"1200"}])["profit"], "100")

@@ -45,6 +45,14 @@ class InvestMarket:
                 CREATE TABLE IF NOT EXISTS invest_issuer_check (
                     uid TEXT PRIMARY KEY, start TEXT NOT NULL, end TEXT NOT NULL, checked TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS invest_price_check (
+                    uid TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, checked TEXT NOT NULL,
+                    PRIMARY KEY(uid,start,end)
+                );
+                CREATE TABLE IF NOT EXISTS invest_issuer_history_check (
+                    uid TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, checked TEXT NOT NULL,
+                    PRIMARY KEY(uid,start,end)
+                );
                 CREATE TABLE IF NOT EXISTS invest_report (
                     account TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
                     task TEXT, state TEXT NOT NULL, reason TEXT, payload TEXT NOT NULL,
@@ -65,6 +73,46 @@ class InvestMarket:
         with self._instrument_locks[hash(uid) % len(self._instrument_locks)]:
             return self._refresh(client, uid, start, end, redemptions=redemptions, prices=True)
 
+    def instrument(self, client, uid, *, currency_figi=None):
+        with closing(self._connect()) as db:
+            cached = db.execute("SELECT payload FROM invest_instrument WHERE uid=?",(uid,)).fetchone()
+        instrument = (json.loads(cached["payload"]) if cached else client.get_currency_terms(uid,figi=currency_figi)
+                      if currency_figi else client.get_instrument(uid))
+        if instrument.get("kind")=="currency" and not instrument.get("isoCurrencyName"):
+            instrument |= client.get_currency_terms(uid,figi=currency_figi)
+        with closing(self._connect()) as db, db:
+            db.execute("""INSERT INTO invest_instrument VALUES (?,?)
+                ON CONFLICT(uid) DO UPDATE SET payload=excluded.payload""",(uid,to_payload(instrument)))
+        return instrument
+
+    def refresh_prices(self, client, uid, start, end, *, now,currency_figi=None):
+        start, end = utc_text(start),utc_text(end)
+        with self._instrument_locks[hash(uid) % len(self._instrument_locks)]:
+            instrument=self.instrument(client,uid,currency_figi=currency_figi)
+            if instrument.get("kind")=="currency":
+                return {"instrument":instrument,"candles":[]}
+            checked=utc_text(now.isoformat())
+            cutoff=utc_text((now-timedelta(hours=6)).isoformat())
+            for lower,upper in time_windows(start,end):
+                with closing(self._connect()) as db:
+                    cached=db.execute("""SELECT 1 FROM invest_price_check
+                        WHERE uid=? AND start<=? AND end>=? AND checked>=?""",(uid,lower,upper,cutoff)).fetchone()
+                if cached:
+                    continue
+                prices=client.get_daily_candles(instrument,lower,upper)
+                with closing(self._connect()) as db, db:
+                    db.executemany("""INSERT INTO invest_candle VALUES (?,?,?)
+                        ON CONFLICT(uid,occurred) DO UPDATE SET payload=excluded.payload""",
+                                   ((uid,item["time"],to_payload(item)) for item in prices if lower<=item["time"]<=upper))
+                    db.execute("""INSERT INTO invest_price_check VALUES (?,?,?,?)
+                        ON CONFLICT(uid,start,end) DO UPDATE SET checked=excluded.checked""",(uid,lower,upper,checked))
+            return self.get_market_data(uid,start,end)
+
+    def cache_reference_prices(self,uid,prices):
+        with closing(self._connect()) as db, db:
+            db.executemany("INSERT OR IGNORE INTO invest_candle VALUES (?,?,?)",
+                           ((uid,day+"T16:00:00.000000+00:00",to_payload(point)) for day,point in prices.items()))
+
     def refresh_issuer_events(self, client, uid, start, end, *, now):
         start, end = utc_text(start), utc_text(end)
         cutoff = utc_text((now - timedelta(hours=1)).isoformat())
@@ -75,11 +123,25 @@ class InvestMarket:
             if not fresh:
                 self._refresh(client, uid, start, end, redemptions=True, prices=False, checked=utc_text(now.isoformat()))
 
+    def refresh_historical_events(self, client, uid, start, end, *, now):
+        start,end=utc_text(start),utc_text(end)
+        cutoff=utc_text((now-timedelta(hours=6)).isoformat())
+        with self._instrument_locks[hash(uid)%len(self._instrument_locks)]:
+            with closing(self._connect()) as db:
+                cached=db.execute("""SELECT 1 FROM invest_issuer_history_check
+                    WHERE uid=? AND start<=? AND end>=? AND checked>=?""",(uid,start,end,cutoff)).fetchone()
+            if cached:
+                return
+            self._refresh(client,uid,start,end,redemptions=True,prices=False)
+            with closing(self._connect()) as db, db:
+                db.execute("""INSERT INTO invest_issuer_history_check VALUES(?,?,?,?)
+                    ON CONFLICT(uid,start,end) DO UPDATE SET checked=excluded.checked""",(uid,start,end,utc_text(now.isoformat())))
+
     def _refresh(self, client, uid, start, end, *, redemptions, prices, checked=None):
         start, end = utc_text(start), utc_text(end)
         if start > end:
             raise InvestError("invalid_window")
-        instrument = client.get_instrument(uid)
+        instrument = self.instrument(client,uid)
         candles, events = {}, []
         if prices:
             for first, last in time_windows(start, end):

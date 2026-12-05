@@ -11,7 +11,7 @@ from invest_analytics import (
     rates_at,
     value_position,
 )
-from invest_client import decimal_text, utc_text
+from invest_client import CURRENCY, decimal_text, utc_text
 from invest_payouts import MOSCOW, calendar_date
 
 EXECUTED = "OPERATION_STATE_EXECUTED"
@@ -21,6 +21,7 @@ INPUTS = {"OPERATION_TYPE_INPUT", "OPERATION_TYPE_INP_MULTI", "OPERATION_TYPE_IN
 OUTPUTS = {"OPERATION_TYPE_OUTPUT", "OPERATION_TYPE_OUT_MULTI", "OPERATION_TYPE_OUTPUT_SWIFT"}
 SECURITY_IN = {"OPERATION_TYPE_INPUT_SECURITIES"}
 SECURITY_OUT = {"OPERATION_TYPE_OUTPUT_SECURITIES"}
+IIS_TRANSFER = "OPERATION_TYPE_TRANS_IIS_BS"
 SECURITY_UNKNOWN = {"OPERATION_TYPE_TRANS_IIS_BS", "OPERATION_TYPE_TRANS_BS_BS", "OPERATION_TYPE_CONVERSION"}
 FEES = {"OPERATION_TYPE_BROKER_FEE", "OPERATION_TYPE_SERVICE_FEE", "OPERATION_TYPE_MARGIN_FEE",
         "OPERATION_TYPE_SUCCESS_FEE", "OPERATION_TYPE_TRACK_MFEE", "OPERATION_TYPE_TRACK_PFEE"}
@@ -38,6 +39,27 @@ def day_end(day):
 
 def quantity(row):
     return abs(Decimal(row.get("quantityDone") or row.get("quantity") or 0))
+
+
+def transfer_legs(rows, accounts):
+    """Normalize only reciprocal broker entries with an unambiguous date and book value."""
+    groups, legs = defaultdict(list), {}
+    for row in rows:
+        if row["type"]!=IIS_TRANSFER or row["state"]!=EXECUTED or not security_terms(row) or not cash_terms(row):
+            continue
+        groups[(calendar_date(row["date"]),security_terms(row),cash_terms(row))].append(row)
+    for group in groups.values():
+        if len(group)!=2:
+            continue
+        origin, target = sorted(group,key=lambda row:Decimal(row["payment"]["value"]))
+        if (accounts.get(origin["account"])!="ACCOUNT_TYPE_TINKOFF_IIS" or accounts.get(target["account"])!="ACCOUNT_TYPE_TINKOFF"
+                or origin["date"]>target["date"]
+                or not Decimal(origin["payment"]["value"])<0<Decimal(target["payment"]["value"])):
+            continue
+        parent = f"iis-transfer:{origin['key']}"
+        legs[origin["key"]] = origin | {"type":"OPERATION_TYPE_OUTPUT_SECURITIES","parentOperationId":parent}
+        legs[target["key"]] = target | {"type":"OPERATION_TYPE_INPUT_SECURITIES","parentOperationId":parent}
+    return legs
 
 
 def uid(row):
@@ -178,7 +200,12 @@ class Reconstruction:
         if not instrument or not total:
             self.valuation_gaps[account].add("missing_trade_quantity")
             return
-        if row.get("instrumentType", "").lower() in {"currency", "futures", "futures_contract"}:
+        metadata = self.observations.get("metadata",{}).get(instrument,{})
+        instrument_type = row.get("instrumentType") or metadata.get("kind","")
+        if instrument_type.lower()=="currency":
+            self._currency_trade(row,account,kind,metadata)
+            return
+        if instrument_type.lower() in {"futures", "futures_contract"}:
             self.valuation_gaps[account].add("unsupported_trade_units")
             return
         buy = kind in BUYS
@@ -202,6 +229,21 @@ class Reconstruction:
                 self.realized.append({"account": account, "instrument": instrument, "date": day, "value": decimal_text(result)})
         except IncompleteValuation:
             self.fifo_gaps.add((account, instrument))
+
+    def _currency_trade(self,row,account,kind,metadata):
+        base = metadata.get("isoCurrencyName", "")
+        settlement = metadata.get("currency")
+        payment, fee = row.get("payment"),row.get("commission")
+        raw = row.get("quantityDone")
+        executed = Decimal(raw) if raw is not None else sum((Decimal(trade.get("quantity",0)) for trade in row.get("trades",[])),ZERO)
+        direction = 1 if kind in BUYS else -1
+        if (not CURRENCY.fullmatch(base) or not payment or payment["currency"]!=settlement or base==settlement
+                or executed<=0 or Decimal(payment["value"])*direction>=0):
+            self.valuation_gaps[account].add("currency_trade_unverified")
+            return
+        self.cash[account][base] += direction*executed
+        if fee:
+            self.cash[account][fee["currency"]] -= abs(Decimal(fee["value"]))
 
     def _repayment(self, row, account, kind, day):
         instrument = uid(row)
@@ -344,7 +386,8 @@ def confirmed_to(account, target, ranges):
 
 
 def reconstruct(scope, period, data, observations, *, extra_days=()):
-    rows = data["operations"]
+    legs = transfer_legs(data["operations"],{account["id"]:account["type"] for account in data["accounts"]})
+    rows = [legs.get(row["key"],row) for row in data["operations"]]
     state = Reconstruction(data["accounts"], scope, rows, observations, data["coverage"])
     first, last = map(date.fromisoformat, period)
     requested_days = {(first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1)}

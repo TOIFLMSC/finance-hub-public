@@ -3,7 +3,7 @@
 import json
 from collections import defaultdict
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from invest_analytics import ZERO, build_valuation_series, calculate_returns
@@ -14,6 +14,7 @@ from invest_payouts import build_payout_calendar, calendar_date
 from invest_references import BENCHMARKS
 from invest_sync import SUPPORTED_TYPES
 from invest_timeline import (
+    IIS_TRANSFER,
     INPUTS,
     OUTPUTS,
     SECURITY_IN,
@@ -27,7 +28,7 @@ from invest_timeline import (
 from invest_workspace import asset_results, closing_twr, growth_rows, risk_statistics
 
 MOEX_CLASSES = {"TQBR", "TQTF", "TQOB", "TQCB", "TQIF", "TQPI", "TQDE", "TQOD"}
-RELATED_OPERATIONS = sorted(INPUTS | OUTPUTS | SECURITY_IN | SECURITY_OUT | FEE_TYPES)
+RELATED_OPERATIONS = sorted(INPUTS | OUTPUTS | SECURITY_IN | SECURITY_OUT | FEE_TYPES | {IIS_TRANSFER})
 
 
 class InvestHistorical:
@@ -39,7 +40,7 @@ class InvestHistorical:
     def read(self, scope, first, last, *, workspace=False, rate=None):
         data, observations, events, state, series, flows, result = self._returns(scope, first, last,limit=1830 if workspace else 366)
         latest = series["points"][-1] if series["points"] else {}
-        composition = position_breakdown(latest, observations["metadata"])
+        composition = position_breakdown(latest, observations["metadata"]) if latest.get("value") is not None else []
         legacy = {"series": series, "returns": result,
                 "composition": composition, "realized": [row for row in state["realized"] if row["date"] >= first],
                 "incompleteBasis": state["incompleteBasis"],
@@ -70,8 +71,11 @@ class InvestHistorical:
             return {}
         _, _, _, _, series, flows, result = self._returns(scope, first.isoformat(), last.isoformat(), clip_open=True)
         net = sum((Decimal(row["amount"]) for row in flows), ZERO) if result["profit"] is not None else None
+        gap=series["opening"].get("reason") or series["points"][-1].get("reason") or result["profitReason"]
         return {"from":series["points"][0]["date"], "through":last.isoformat(),
                 "profit":result["profit"], "xirr":result["xirr"]["value"],
+                "profitReason":gap if result["profit"] is None else None,
+                "xirrReason":result["xirr"]["reason"],
                 "netContributions":decimal_text(net) if net is not None else None}
 
     def _returns(self, scope, first, last, *, clip_open=False, limit=366):
@@ -83,7 +87,7 @@ class InvestHistorical:
         state = reconstruct(scope, (prior, last), data, observations, extra_days=rights_days(events, last))
         series = build_valuation_series(scope, (first, last), observations | state)
         opening = build_valuation_series(scope, (prior, prior), observations | state)["points"][0]
-        if opening["reason"] == "no_account_in_period" and opened == first:
+        if opening["reason"] == "no_account_in_period" and opened and first<=opened<=last:
             opening = {"date": prior, "value": "0"}
         series["opening"] = opening
         return_series = series | {"points": [opening, *series["points"]]}
@@ -94,6 +98,24 @@ class InvestHistorical:
         data, observations, events = self._read(scope, first, last)
         state = reconstruct(scope, (first, last), data, observations, extra_days=rights_days(events, last))
         return payout_result(data, events, scope, first, last, state["days"])
+
+    def refresh_payouts(self,client,scope,first,last):
+        data,observations,_=self._read(scope,first,last)
+        keys={uid(row) for row in data["operations"] if uid(row) and scope in (None,row["account"])
+              and row.get("instrumentType") not in {"currency","futures","futures_contract","etf"}}
+        failures=set()
+        now=datetime.now(UTC)
+        for asset in sorted(keys):
+            info=observations["metadata"].get(asset,{})
+            if info.get("kind") not in (None,"share","bond"):
+                continue
+            try:
+                self.market.refresh_historical_events(client,asset,first+"T00:00:00+03:00",day_end(last),now=now)
+            except InvestError as error:
+                if error.code in {"rate_limit","broker_pause_active","invalid_token","access_denied"}:
+                    raise
+                failures.add(error.code)
+        return {"state":"partial" if failures else "ready","reason":min(failures,default=None)}
 
     def _read(self, scope, first, last, *, limit=366):
         validate_period(first, last,limit=limit)
@@ -132,12 +154,16 @@ class InvestHistorical:
                                                   (day_end(last),)):
             day = calendar_date(occurred)
             if asset in wanted and quote_start <= day <= last:
-                quotes[asset, day] = json.loads(content)
+                quote = json.loads(content)
+                previous = quotes.get((asset,day))
+                if quote.get("source")!="moex-iss" or not previous:
+                    quotes[asset,day] = quote
         events = []
         for asset, occurred, content in db.execute("SELECT uid,occurred,payload FROM invest_issuer_event WHERE occurred<=?",
                                                   (day_end(last),)):
             if asset in wanted and first <= calendar_date(occurred) <= last:
-                events.append(json.loads(content) | {"instrument": asset})
+                    events.append(json.loads(content) | {"instrument":asset,
+                                  "label":instruments.get(asset,{}).get("name") or instruments.get(asset,{}).get("ticker")})
         fx_history, calendar, indices, bonds = defaultdict(list), {}, defaultdict(dict), {}
         for kind, subject, day, raw in db.execute("""SELECT kind,subject,day,payload FROM invest_reference
             WHERE day <= ? ORDER BY kind,subject,day""", (rate_end,)):
@@ -159,54 +185,77 @@ class InvestHistorical:
         return {"quotes": quotes, "bonds": bonds, "fx": fx, "calendar": calendar, "indices": indices, "labels": labels,
                 "metadata": instruments, "moexAssets": moex_assets}, events
 
-    def refresh(self, client, scope, first, last, *, workspace=False):
+    def refresh(self, client, scope, first, last, *, workspace=False,progress=lambda _done,_total:None):
         data, _, _ = self._read(scope, first, last,limit=1830 if workspace else 366)
         until = day_end(last)
         rows = [row for row in data["operations"] if row["date"] <= until and scope in ("all", None, row["account"])]
         if not data["coverage"] or (scope and not data["coverage"].get(scope)):
             raise InvestError("journal_coverage_missing")
         assets = sorted({row["instrumentUid"] for row in rows if row.get("instrumentUid")})
+        aliases=defaultdict(set)
+        for row in rows:
+            if row.get("instrumentType")=="currency" and row.get("figi") and uid(row):
+                aliases[uid(row)].add(row["figi"])
         currencies = {row[money]["currency"] for row in rows for money in ("payment", "commission") if row.get(money)}
         quote_start = (date.fromisoformat(first) - timedelta(days=10)).isoformat()
         since = quote_start + "T00:00:00+03:00"
         failures = set()
-        for asset in assets:
+        now=datetime.now(UTC)
+        for i,asset in enumerate(assets):
+            progress(i,len(assets))
             try:
-                market = self.market.refresh(client, asset, since, until, redemptions=True)
+                figi=next(iter(aliases[asset])) if len(aliases[asset])==1 else None
+                market = (self.market.refresh_prices(client,asset,since,until,now=now,currency_figi=figi) if workspace
+                          else self.market.refresh(client, asset, since, until, redemptions=True))
                 instrument = market["instrument"]
                 currencies.update(candle["currency"] for candle in market["candles"] if candle.get("currency"))
-                if instrument and instrument["kind"] == "bond":
-                    self._refresh_bonds(client, asset, first, last, since, until)
+                if instrument and instrument.get("isoCurrencyName"):
+                    currencies.add(instrument["isoCurrencyName"])
+                if (workspace and instrument and not market["candles"] and instrument["kind"] in {"share","etf"}
+                        and instrument.get("classCode") in MOEX_CLASSES):
+                    verified=instrument if instrument.get("isin") else instrument|client.get_equity_profile(asset,instrument["kind"])
+                    self.market.cache_reference_prices(asset,self.references.equity_closes(verified,quote_start,last))
+                if instrument and instrument["kind"] == "bond" and not (
+                        workspace and self.references.covers("bond",asset,quote_start,last)):
+                    self._refresh_bonds(client, asset, quote_start, last, since, until)
             except InvestError as error:
-                if error.code == "rate_limit":
+                if error.code in {"rate_limit","broker_pause_active","invalid_token","access_denied"}:
                     raise
                 failures.add(error.code)
+        progress(len(assets),len(assets))
         fx_start = min((calendar_date(row["date"]) for row in rows), default=first)
         for currency in sorted(currencies - {"RUB"}):
             try:
-                self.references.refresh_fx(currency, min(previous_day(first), fx_start), last)
+                start=min(previous_day(first),fx_start)
+                if not self.references.covers("fx",currency,start,last):
+                    self.references.refresh_fx(currency,start,last)
             except InvestError:
                 try:
                     self.references.refresh_fx(currency, previous_day(first), last)
                 except InvestError as error:
                     failures.add(error.code)
-        for update, start in ((self.references.refresh_calendar, quote_start), (self.references.refresh_index, first)):
-            try:
-                update(start, last)
-            except InvestError as error:
-                failures.add(error.code)
+        references=[("calendar","MOEX_STOCK",quote_start),("benchmark","MCFTR",first)]
         if workspace:
+            references.append(("benchmark","IMOEX",first))
+        for kind,symbol,start in references:
             try:
-                self.references.refresh_index(first,last,"IMOEX")
+                if workspace and self.references.covers(kind,symbol,start,last):
+                    continue
+                if kind=="calendar":
+                    self.references.refresh_calendar(start,last)
+                else:
+                    self.references.refresh_index(start,last,symbol)
             except InvestError as error:
                 failures.add(error.code)
-        return {"state": "partial" if failures else "ready", "reason": min(failures, default=None)}
+        return {"state":"partial" if failures else "ready","reason":min(failures,default=None),"failures":sorted(failures)}
 
     def _refresh_bonds(self, client, asset, first, last, since, until):
         dated = {}
         for start, end in time_windows(since, until):
             for value in client.get_bond_terms(asset, start, end):
                 dated[calendar_date(value["time"])] = value
+        if not dated:
+            raise InvestError("missing_bond_terms")
         self.references.store("bond", asset, first, last, dated)
 
 
@@ -281,7 +330,10 @@ def benchmark(series, flows, index, *, label="MCFTR"):
     common = next((point for point in points if point["date"] in index and point["value"] is not None
                    and Decimal(point["value"]) > ZERO), None)
     if common is None:
-        return {"label": label, "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
+        reason = ("benchmark_index_unavailable" if not any(point["date"] in index for point in points)
+                  else "benchmark_portfolio_unavailable" if not any(point["value"] is not None for point in points)
+                  else "benchmark_no_overlap")
+        return {"label": label, "source": "Московская биржа", "points": [], "reason": reason}
     first = common["date"]
     reference = Decimal(index[first]["value"])
     if reference <= ZERO:

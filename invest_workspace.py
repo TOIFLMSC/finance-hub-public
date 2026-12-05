@@ -16,6 +16,7 @@ from invest_timeline import (
     BUYS,
     EXECUTED,
     FEES,
+    IIS_TRANSFER,
     REPAYMENTS,
     SECURITY_IN,
     SECURITY_OUT,
@@ -90,20 +91,25 @@ def closing_twr(points, flows):
 
 def asset_results(rows, points, observations, scope, first, last):
     opening, end = points[0],points[-1]
-    if opening["value"] is None or end["value"] is None:
+    if any(point["value"] is None and "positions" not in point for point in (opening,end)):
         return []
     initial, final = opening.get("positions",{}),end.get("positions",{})
     type_filter = BUYS | SELLS | REPAYMENTS | FEES | SECURITY_IN | SECURITY_OUT | {
+        IIS_TRANSFER,
         "OPERATION_TYPE_DIVIDEND","OPERATION_TYPE_COUPON","OPERATION_TYPE_DIVIDEND_TAX","OPERATION_TYPE_COUPON_TAX",
     }
     movement, purchases = defaultdict(Decimal),defaultdict(Decimal)
-    incomplete = set()
+    incomplete = set(opening.get("unpriced",{}))|set(end.get("unpriced",{}))
     for row in rows:
         day, key = calendar_date(row["date"]),uid(row)
         typ = row["type"]
         if not key or typ not in type_filter or row["state"]!=EXECUTED or not first<=day<=last or scope not in (None,"all",row["account"]):
             continue
-        if typ in SECURITY_IN | SECURITY_OUT:
+        if (row.get("instrumentType") or observations.get("metadata",{}).get(key,{}).get("kind","")).lower()=="currency":
+            continue
+        if typ==IIS_TRANSFER and scope in (None,"all"):
+            continue
+        if typ in SECURITY_IN | SECURITY_OUT | {IIS_TRANSFER}:
             incomplete.add(key)
             continue
         if row.get("commissionDuplicate"):
@@ -308,8 +314,7 @@ def bond_results(bond, today, price):
     return {"current":current} | bond_metrics(price,today,flows,complete=complete)
 
 
-def analyst_profile(client, key, now):
-    instrument = client.get_instrument(key)
+def analyst_profile(client, key, now, instrument):
     profile = {name:instrument[name] for name in ("name","kind","ticker","countryOfRisk","sector","assetUid") if instrument.get(name)}
     today = now.date()
     if instrument["kind"]=="bond":
@@ -354,17 +359,25 @@ def analyst_profile(client, key, now):
     return profile
 
 
-def refresh_analysis_profiles(home, references, client, scope, allowed, now):
+def refresh_analysis_profiles(home, references, client, scope, allowed, now, *, progress=lambda _done,_total:None, instrument=None):
     failures, profiles, lookup = set(),{},defaultdict(list)
     day = now.date().isoformat()
     with closing(home.ledger.connect()) as db:
-        cached = {key for (key,) in db.execute("""SELECT subject FROM invest_reference
-            WHERE kind='analysis-profile' AND day=? AND coalesce(json_extract(payload,'$.fundamentalsPending'),0)=0""",(day,))}
-    for key in home.held_instruments(scope,allowed):
-        if key in cached:
+        cached = {key:json.loads(raw) for key,raw in db.execute("""SELECT subject,payload FROM invest_reference
+            WHERE kind='analysis-profile' AND day=?""",(day,))}
+    keys=list(home.held_instruments(scope,allowed))
+    for i,key in enumerate(keys):
+        progress(i,len(keys))
+        profile=cached.get(key)
+        if profile is not None and not profile.get("fundamentalsPending"):
             continue
         try:
-            profile = analyst_profile(client,key,now)
+            if profile is None:
+                info=(instrument or client.get_instrument)(key)
+                profile=analyst_profile(client,key,now,info)
+                if profile.get("assetUid") and profile.get("kind")=="share":
+                    profile["fundamentalsPending"]=True
+                references.store("analysis-profile",key,day,day,{day:profile})
         except InvestError as error:
             if error.code in {"rate_limit","broker_pause_active","invalid_token"}:
                 raise
@@ -373,6 +386,7 @@ def refresh_analysis_profiles(home, references, client, scope, allowed, now):
         profiles[key] = profile
         if profile.get("assetUid") and profile.get("kind")=="share":
             lookup[profile["assetUid"]].append(key)
+    progress(len(keys),len(keys))
     assets = sorted(lookup)
     for offset in range(0,len(assets),100):
         batch = assets[offset:offset+100]
@@ -380,6 +394,9 @@ def refresh_analysis_profiles(home, references, client, scope, allowed, now):
             for key, ratio in client.get_fundamentals(batch).items():
                 for uid in lookup[key]:
                     profiles[uid] |= {"pe":ratio,"peAsOf":day}
+            for key in batch:
+                for uid in lookup[key]:
+                    profiles[uid].pop("fundamentalsPending",None)
         except InvestError as error:
             if error.code in {"rate_limit","broker_pause_active","invalid_token"}:
                 raise

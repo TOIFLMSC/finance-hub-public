@@ -33,8 +33,8 @@ globalThis.financeInvestHome = (() => {
     const labelText = row => row.values.map((value, index) => labels[index] + " · " + (
       value == null ? (row.missing || "Нет покрытия") : money(value, currency)
     )).join(". ");
-    return `<div class="home-plot-wrap"><div class="home-plot" role="img" aria-label="${escape(caption)}">
-      ${rows.map(row => `<div class="home-plot-group" title="${escape(key(row) + " · " + labelText(row))}">
+    return `<div class="home-plot-wrap"><div class="home-plot" role="group" aria-label="${escape(caption)}">
+      ${rows.map(row => `<div class="home-plot-group" tabindex="0" aria-label="${escape(key(row)+" · "+labelText(row))}" data-invest-tip="${escape(key(row) + " · " + labelText(row))}">
         <div class="home-plot-bars" data-home-baseline="${(top/range*100).toFixed(2)}%">
           ${average != null ? `<i class="home-average" data-home-average="${((top-average)/range*100).toFixed(2)}%"></i>` : ""}
           ${row.values.map((value, index) => `<div class="home-bar-slot"><i class="home-bar series-${index}

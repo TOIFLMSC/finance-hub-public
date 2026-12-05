@@ -30,6 +30,7 @@ class InvestHistory:
         self._home_returns = OrderedDict()
         self._stop = threading.Event()
         self.broker_paused = lambda: False
+        self.broker_retry_at = lambda: None
 
     def close(self):
         self.stop()
@@ -62,11 +63,25 @@ class InvestHistory:
     def workspace(self, account, first, last, today, rate):
         history = self.analytics.read(account,first,last,workspace=True,rate=rate)
         holdings = holdings_snapshot(self.home,account)
-        activity = self.home.activity(account,today)
+        activity = self.home.activity(account,today,market=False)
         if holdings["version"] != activity["snapshotVersion"]:
             activity = None
         return history | {"holdings":holdings,"activity":activity,
                           "refresh":self.status("workspace",account,first,last)}
+
+    def payouts(self, account, first, last, today):
+        result=self.analytics.payouts(account,first,last)
+        activity=self.home.activity(account,today,market=False)
+        return result | {"activity":activity,"refresh":self.status("home-events",account),
+                         "historicalRefresh":self.status("payout-history",account,first,last)}
+
+    def request_payout_history(self,account,first,last):
+        validate_period(first,last)
+        return self._submit(("payout-history",account,first,last),self._load_payout_history,account,first,last)
+
+    def _load_payout_history(self,client,account,first,last):
+        self._accounts(client,account)
+        return self.analytics.refresh_payouts(client,account,first,last)
 
     def request_home_events(self, account):
         return self._submit(("home-events", account, None, None), self._load_home_events, account)
@@ -92,6 +107,8 @@ class InvestHistory:
             current = self._work.get(key)
             if current and current["state"] == "loading":
                 return current.copy()
+            if key[0]=="workspace" and any(other[0]=="workspace" and job["state"]=="loading" for other,job in self._work.items()):
+                return {"state":"busy","reason":"analytics_already_running"}
             if self._stop.is_set():
                 return {"state": "error", "reason": "service_stopping"}
             if sum(item["state"] == "loading" for item in self._work.values()) >= 8:
@@ -119,7 +136,7 @@ class InvestHistory:
             if client is None:
                 raise InvestError("disconnected")
             result = action(client, *args)
-            if kind == "operations":
+            if kind in {"operations","workspace"}:
                 status = result
             else:
                 status = {"state": result.get("state", "ready"), "reason": result.get("reason")}
@@ -143,14 +160,16 @@ class InvestHistory:
             raise InvestError("account_not_available")
         return [allowed[selected]]
 
-    def _load_home_events(self, client, selected):
-        accounts = self._accounts(client, selected)
-        instruments = self.home.held_instruments(selected, {account.id for account in accounts})
+    def _load_home_events(self, client, selected, *, allowed=None, progress=lambda _done,_total:None):
+        if allowed is None:
+            allowed={account.id for account in self._accounts(client,selected)}
+        instruments = self.home.held_instruments(selected,allowed)
         now = self.clock()
         today = now.astimezone(MOSCOW).date()
         first, last = local_date_time(today), local_date_time(shift_month(today, 12))
         errors = []
-        for uid in sorted(instruments):
+        for i,uid in enumerate(sorted(instruments)):
+            progress(i,len(instruments))
             if self._stop.is_set() or self.broker_paused():
                 raise InvestError("broker_pause_active")
             try:
@@ -159,6 +178,7 @@ class InvestHistory:
                 if error.code in {"rate_limit", "broker_pause_active", "invalid_token", "access_denied"}:
                     raise
                 errors.append(error.code)
+        progress(len(instruments),len(instruments))
         return {"state":"partial" if errors else "ready", "reason":errors[0] if errors else None}
 
     def _load_operations(self, client, selected):
@@ -257,17 +277,44 @@ class InvestHistory:
     def _load_workspace(self, client, account, first, last):
         allowed = {entry.id for entry in self._accounts(client,account)}
         now = self.clock().astimezone(MOSCOW)
-        failures = set()
-        try:
-            history = self.analytics.refresh(client,account,first,last,workspace=True)
-            if history.get("reason"):
-                failures.add(history["reason"])
-        except InvestError as error:
-            if error.code != "journal_coverage_missing":
-                raise
-            failures.add(error.code)
-        failures.update(refresh_analysis_profiles(self.home,self.analytics.references,client,account,allowed,now))
-        events = self._load_home_events(client,account)
-        if events.get("reason"):
-            failures.add(events["reason"])
-        return {"state":"partial" if failures else "ready","reason":min(failures,default=None)}
+        key=("workspace",account,first,last)
+        phases, retries = {},1
+
+        def publish(phase,done=0,total=0,retry=None):
+            with self._lock:
+                self._work[key].update(phase=phase,done=done,total=total,phases=phases.copy(),retryAt=retry)
+
+        def profiles(step):
+            failures=refresh_analysis_profiles(self.home,self.analytics.references,client,account,allowed,now,
+                                               progress=step, instrument=lambda uid:self.market.instrument(client,uid))
+            return {"state":"partial" if failures else "ready","reason":min(failures,default=None)}
+
+        stages=(
+            ("payouts",lambda step:self._load_home_events(client,account,allowed=allowed,progress=step)),
+            ("history",lambda step:self.analytics.refresh(client,account,first,last,workspace=True,progress=step)),
+            ("profiles",profiles),
+        )
+        for phase,action in stages:
+            publish(phase)
+            while not self._stop.is_set():
+                try:
+                    phases[phase]=action(lambda done,total,active=phase:publish(active,done,total))
+                    break
+                except InvestError as error:
+                    phases[phase]={"state":"partial","reason":error.code}
+                    if error.code not in {"rate_limit","broker_pause_active"} or not retries:
+                        break
+                    retry=self.broker_retry_at()
+                    if not retry:
+                        break
+                    seconds=(datetime.fromisoformat(retry)-self.clock()).total_seconds()
+                    if not 0<=seconds<=75:
+                        break
+                    retries-=1
+                    publish(phase,retry=retry)
+                    self._stop.wait(seconds+.25)
+            if self._stop.is_set() or self.broker_paused():
+                break
+        errors=[stage["reason"] for stage in phases.values() if stage.get("reason")]
+        return {"state":"partial" if errors or len(phases)<len(stages) else "ready","reason":next(iter(errors),None),
+                "phases":phases,"retryAt":self.broker_retry_at()}

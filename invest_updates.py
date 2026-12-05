@@ -185,6 +185,7 @@ class InvestUpdater:
             state = "fresh"
         return {"state": state, "mode": "stream" if self._stream else "polling",
                 "reason": self._reason or self._transport, "market": self._market,
+                "retryAt": self._pause.isoformat() if state=="paused" else None,
                 "lastAttemptAt": self._attempt.isoformat() if self._attempt else None,
                 "lastSuccessAt": self._success.isoformat() if self._success else None,
                 "snapshotVersion": self._snapshot_version}

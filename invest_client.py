@@ -6,6 +6,7 @@ import ssl
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
@@ -24,7 +25,7 @@ METHODS = {
     "OperationsService/GetOperationsByCursor", "OperationsService/GetBrokerReport",
     "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
-    "InstrumentsService/ShareBy", "InstrumentsService/EtfBy", "InstrumentsService/BondBy",
+    "InstrumentsService/ShareBy", "InstrumentsService/EtfBy", "InstrumentsService/BondBy", "InstrumentsService/CurrencyBy",
     "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
     "InstrumentsService/GetAssetFundamentals",
 }
@@ -246,12 +247,21 @@ def verified_opener(ca_file=None):
     return build_opener(HTTPSHandler(context=verified_context(ca_file)), NoRedirect())
 
 
-def retry_after_seconds(header):
-    return min(int(header), 7 * 86400) if header.isascii() and header.isdecimal() and len(header) <= 9 else 60
+def retry_after_seconds(header, *, fallback=60):
+    if header.isascii() and header.isdecimal() and len(header)<=9:
+        return min(int(header),7*86400)
+    try:
+        when = parsedate_to_datetime(header)
+        if when.tzinfo:
+            return min(7*86400,max(0,int((when-datetime.now(UTC)).total_seconds())+1))
+    except (TypeError,ValueError,OverflowError):
+        pass
+    return fallback
 
 
 class InvestClient:
-    def __init__(self, token, *, timeout=10, opener=None, ca_file=None, paused=lambda: False, on_rate_limit=lambda _: None):
+    def __init__(self, token, *, timeout=10, opener=None, ca_file=None, paused=lambda: False, on_rate_limit=lambda _: None,
+                 before_request=lambda _:None):
         if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise InvestError("invalid_token")
         self._token = token
@@ -259,11 +269,15 @@ class InvestClient:
         self.ca_file = ca_file
         self.paused = paused
         self.on_rate_limit = on_rate_limit
+        self.before_request = before_request
         self.opener = verified_opener(ca_file) if opener is None else opener
 
     def _post(self, method, payload):
         if method not in METHODS:
             raise InvestError("unsupported_method")
+        if self.paused():
+            raise InvestError("broker_pause_active")
+        self.before_request(method)
         if self.paused():
             raise InvestError("broker_pause_active")
         request = Request(BASE_URL + method, data=json.dumps(payload).encode(), method="POST",
@@ -278,7 +292,9 @@ class InvestClient:
         except HTTPError as error:
             if error.code == 429:
                 retry = error.headers.get("Retry-After", "") if error.headers else ""
-                self.on_rate_limit(retry_after_seconds(retry))
+                reset = error.headers.get("x-ratelimit-reset", "") if error.headers else ""
+                hints = [delay for header in (retry,reset) if (delay := retry_after_seconds(header, fallback=None)) is not None]
+                self.on_rate_limit(max(hints,default=60))
             domain_error = report_error(error) if method == "OperationsService/GetBrokerReport" else None
             error.close()
             raise InvestError(domain_error or HTTP_FAILURES.get(error.code, "unavailable")) from None
@@ -376,7 +392,7 @@ class InvestClient:
     def get_instrument(self, uid):
         fields = self._post("InstrumentsService/GetInstrumentBy", {"idType": "INSTRUMENT_ID_TYPE_UID", "id": uid})
         item = require_dict(fields.get("instrument"))
-        result = text_fields(item, "uid", "figi", "ticker", "classCode", "name", "currency", "sector", "instrumentType",
+        result = text_fields(item, "uid", "figi", "isin", "ticker", "classCode", "name", "currency", "sector", "instrumentType",
                              "instrumentKind", "first1dayCandleDate", "assetUid", "countryOfRisk", "countryOfRiskName")
         if result.pop("uid", None) != uid:
             raise InvestError("invalid_response")
@@ -392,7 +408,18 @@ class InvestClient:
         item = require_dict(result.get("instrument"))
         if item.get("uid") != uid:
             raise InvestError("invalid_response")
-        return text_fields(item,"sector","countryOfRisk")
+        return text_fields(item,"sector","countryOfRisk","isin")
+
+    def get_currency_terms(self, uid, *, figi=None):
+        key,kind=(figi,"FIGI") if figi else (uid,"UID")
+        result = self._post("InstrumentsService/CurrencyBy",{"idType":"INSTRUMENT_ID_TYPE_"+kind,"id":key})
+        item = require_dict(result.get("instrument"))
+        code, settlement = item.get("isoCurrencyName"),item.get("currency")
+        if (item.get(kind.lower())!=key or not all(isinstance(value,str) and CURRENCY.fullmatch(value) for value in (code,settlement))
+                or code.casefold()==settlement.casefold()):
+            raise InvestError("currency_trade_unverified")
+        return text_fields(item,"figi","ticker","classCode","name") | {
+            "id":uid,"kind":"currency","isoCurrencyName":code.upper(),"currency":settlement.upper()}
 
     def get_daily_candles(self, instrument, start, end):
         result = self._post("MarketDataService/GetCandles", {

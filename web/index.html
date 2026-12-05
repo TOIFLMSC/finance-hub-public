@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Finance Hub · Личный кабинет</title><link rel="stylesheet" href="/styles.css"><script src="/invest-journal.js" defer></script><script src="/invest-analytics.js" defer></script><script src="/invest-analysis.js" defer></script><script src="/invest-home.js" defer></script><script src="/invest-home-tools.js" defer></script><script src="/investments.js" defer></script><script src="/spending.js" defer></script><script src="/subscription-review.js" defer></script><script src="/app.js" defer></script></head>
+<title>Finance Hub · Личный кабинет</title><link rel="stylesheet" href="/styles.css"><script src="/invest-journal.js" defer></script><script src="/invest-analytics.js" defer></script><script src="/invest-analysis.js" defer></script><script src="/invest-home.js" defer></script><script src="/invest-home-tools.js" defer></script><script src="/invest-chart-details.js" defer></script><script src="/investments.js" defer></script><script src="/spending.js" defer></script><script src="/subscription-review.js" defer></script><script src="/app.js" defer></script></head>
 <body><a class="skip-link" href="#page-main">К содержимому</a>
 <header class="topbar"><strong class="brand"><i aria-hidden="true">◩</i> Finance Hub</strong>
 <nav aria-label="Разделы"><a href="#invest">Инвестиции</a><a href="#spend">Траты</a></nav></header>
@@ -10,7 +10,8 @@
 <small class="local">На этом компьютере</small></aside>
 <main id="page-main" tabindex="-1"><header id="spend-controls"><span id="coverage"></span><div class="sync-controls"><span id="sync-state" role="status"></span><button class="light" id="refresh">Обновить сейчас</button></div></header>
 <header id="invest-controls" hidden><span>Т‑Инвестиции</span><div class="sync-controls">
-<span id="invest-job-status" role="status"></span><span id="invest-update-status" role="status"></span><button class="light" id="invest-refresh">Обновить оценку</button></div></header>
+<span id="invest-job-status" role="status"></span><span id="invest-update-status" role="status"></span><button class="light" id="invest-refresh">Обновить оценку</button>
+<details class="invest-settings"><summary>Настройки</summary><label><input type="checkbox" id="invest-show-inactive"> Показывать неактивные счета</label><small>Закрытые и неподдерживаемые счета</small></details></div></header>
 <div id="view" aria-live="off"><h1>Загружаем историю…</h1></div>
 <p id="notice" role="status"></p></main>
 <dialog aria-labelledby="dialog-title"><button id="close" aria-label="Закрыть">×</button><div id="details"></div></dialog>

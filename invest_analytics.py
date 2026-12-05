@@ -64,26 +64,35 @@ def build_valuation_series(scope, period, observations):
             points.append({"date": day, "value": None, "reason": source.get("reason") if source else "missing_history"})
             continue
         carried = False
-        try:
-            cash = {currency: Decimal(value) * rates_at(observations, currency, day)
-                    for currency, value in source["cash"].items() if Decimal(value)}
-            holdings = {}
-            for uid, value in source["holdings"].items():
-                if not Decimal(value):
-                    continue
+        cash, holdings, unknown_cash, unpriced = {},{},{},{}
+        for currency,value in source["cash"].items():
+            if not Decimal(value):
+                continue
+            try:
+                cash[currency]=Decimal(value)*rates_at(observations,currency,day)
+            except IncompleteValuation as error:
+                unknown_cash[currency]=str(error)
+        for uid,value in source["holdings"].items():
+            if not Decimal(value):
+                continue
+            try:
                 quote, prior = closing_quote(observations, uid, day)
                 if quote is None:
                     raise IncompleteValuation("missing_quote")
                 carried |= prior
                 holdings[uid] = value_position(observations, uid, value, day, quote=quote)
-        except IncompleteValuation as error:
-            points.append({"date": day, "value": None, "reason": str(error)})
-        else:
-            total_cash = sum(cash.values(), ZERO)
-            points.append({"date": day, "value": decimal_text(total_cash + sum(holdings.values(), ZERO)),
-                           "cash": decimal_text(total_cash), "cashByCurrency": {key: decimal_text(v) for key, v in cash.items()},
-                           "positions": {uid: decimal_text(v) for uid, v in holdings.items()},
-                           "reason": None, "state": "closed_session" if carried else "observed"})
+            except IncompleteValuation as error:
+                unpriced[uid]=str(error)
+        total_cash = sum(cash.values(), ZERO)
+        total=decimal_text(total_cash+sum(holdings.values(),ZERO))
+        first_gap=next(iter([*unknown_cash.values(),*unpriced.values()]),None)
+        point={"date":day,"value":None if first_gap else total,"cash":decimal_text(total_cash),
+               "cashByCurrency":{key:decimal_text(v) for key,v in cash.items()},
+               "positions":{uid:decimal_text(v) for uid,v in holdings.items()},"reason":first_gap,
+               "state":"partial" if first_gap else "closed_session" if carried else "observed"}
+        if first_gap:
+            point.update(confirmedSubtotal=total if cash or holdings else None,unpriced=unpriced,unknownCash=unknown_cash)
+        points.append(point)
     first = next((point["date"] for point in points if point["value"] is not None), None)
     return {"scope": scope, "points": points, "firstReliable": first}
 
@@ -177,7 +186,7 @@ def xirr(flows):
 
 def calculate_returns(series, flows):
     points = series["points"]
-    if len(points) < 2 or any(point["value"] is None for point in points):
+    if len(points) < 2 or points[0]["value"] is None or points[-1]["value"] is None:
         unavailable = tagged(reason="incomplete_valuation")
         return {"profit": None, "profitReason": "incomplete_valuation", "xirr": unavailable, "twr": unavailable}
     if any(flow.get("amount") is None for flow in flows):
@@ -189,8 +198,9 @@ def calculate_returns(series, flows):
     net = sum((Decimal(flow["amount"]) for flow in ordered), ZERO)
     irr = xirr([(first["date"], -opening), *[(flow["date"], -Decimal(flow["amount"])) for flow in ordered],
                 (last["date"], closing)])
-    return {"profit": decimal_text(closing - opening - net), "profitReason": None, "xirr": irr,
-            "twr": time_weighted(opening, closing, ordered)}
+    twr = (time_weighted(opening, closing, ordered) if all(point["value"] is not None for point in points)
+           else tagged(reason="incomplete_valuation"))
+    return {"profit": decimal_text(closing - opening - net), "profitReason": None, "xirr": irr, "twr": twr}
 
 
 def time_weighted(opening, closing, flows):

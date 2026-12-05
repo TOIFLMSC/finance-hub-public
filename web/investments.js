@@ -190,15 +190,17 @@ globalThis.financeInvestments = (() => {
       : sharesKnown ? "" : '<p class="note">Доли не рассчитаны для этого снимка.</p>';
     const colors = ["#255d47","#64865c","#a96a30","#587c85","#8c6482","#655e4f","#738aaa"];
     let used = 0;
-    const segments = sharesKnown ? entries.map(([,value], index) => {
+    const tips=[];
+    const segments = sharesKnown ? entries.map(([kind,value], index) => {
       const before = used;
       used += Math.max(0,Number(value.value)/total*100);
+      tips.push([Math.min(100,used),`${allocationLabels[kind]||kind} · ${amount(value)} · ${percentage.format(Number(value.value)/total)}`]);
       return `${colors[index % colors.length]} ${Math.min(100,before)}% ${Math.min(100,used)}%`;
     }) : [];
-    if (used < 100) segments.push(`#dce4d9 ${used}% 100%`);
+    if (used < 100){segments.push(`#dce4d9 ${used}% 100%`);tips.push([100,"Без разбивки по группам"]);}
     return `<section class="invest-sheet">${heading}${coverage}
       <div class="home-allocation">
-      ${sharesKnown ? `<div class="home-ring" aria-hidden="true" data-home-ring="conic-gradient(${segments.join(",")})">
+      ${sharesKnown ? `<div class="home-ring" aria-hidden="true" data-home-ring="conic-gradient(${segments.join(",")})" data-invest-ring="${escape(JSON.stringify(tips))}">
         <span>${percentage.format(Math.min(1,subtotal/total))}<small>${bySector ? "по секторам" : "по классам активов"}</small></span></div>` : ""}
       <div class="invest-table"><table><thead><tr><th scope="col">${bySector ? "Сектор" : "Класс"}</th>
       <th scope="col">Оценка</th>${current ? '<th scope="col">Себестоимость</th><th scope="col">Результат по позиции</th>' : ""}
@@ -225,13 +227,14 @@ globalThis.financeInvestments = (() => {
     const regular = history?.receivedYtd;
     const rub = value => value == null ? "—" : amount({value,currency:"RUB"});
     const rate = validNumber(past?.xirr) ? numberText(past.xirr) + "%" : "—";
+    const explain = code => escape(globalThis.financeAnalytics?.reason(code) || "Нужна подтверждённая история");
     return `<dl class="invest-headline">
       <div><dt>${valuationState(snapshot) === "partial" ? "Подтверждённый подытог" : "Стоимость"}</dt><dd>${amount(snapshot.total)}</dd>${past?.netContributions != null ? `<small>Чистые взносы с начала года · ${rub(past.netContributions)}</small>` : ""}</div>
       <div><dt>За сессию</dt><dd>${amount(snapshot.daily?.amount)}</dd>
         ${validNumber(snapshot.daily?.percent) ? `<small>${numberText(snapshot.daily.percent)}%</small>` : ""}</div>
       <div><dt>Прибыль с начала года</dt><dd>${rub(past?.profit)}</dd><small>${past?.profit != null && past?.from
-        ? `${past.from.split("-").reverse().join(".")} — ${past.through.split("-").reverse().join(".")}` : "Нужна подтверждённая история"}</small></div>
-      <div><dt>Доходность с начала года</dt><dd>${rate}</dd><small>Годовой XIRR</small></div>
+        ? `${past.from.split("-").reverse().join(".")} — ${past.through.split("-").reverse().join(".")}` : explain(past?.profitReason)}</small></div>
+      <div><dt>Годовой XIRR с начала года</dt><dd>${rate}</dd><small>${past?.xirr==null?explain(past?.profitReason||past?.xirrReason):"С учётом внешних потоков"}</small></div>
       <div><dt>Пассивный доход · получено с начала года</dt><dd>${rub(regular?.value)}</dd>
         <small>Дивиденды и купоны, RUB${regular?.active && !regular.complete ? " · часть истории" : ""}</small></div></dl>`;
   }
@@ -290,11 +293,24 @@ globalThis.financeInvestments = (() => {
       <article class="panel space"><h3>Позиции</h3>${renderPositions(portfolio.positions)}</article>`;
   }
 
+  const visibleAccount = (account,showInactive) => showInactive || (
+    account.status!=="ACCOUNT_STATUS_CLOSED" && !["closed","unsupported"].includes(account.state));
+
   function renderInvestments(view, state) {
-    const overview = state.overview || {state:state.error ? "error" : "loading"};
+    const full = state.overview || {state:state.error ? "error" : "loading"};
+    const options = state.homePrefs || {};
+    const accounts = (full.accounts||[]).filter(account=>visibleAccount(account,options.showInactive));
+    const visible = new Set(accounts.map(account=>account.id));
+    if(state.route.account && !visible.has(state.route.account) && full.accounts?.some(a=>a.id===state.route.account)){
+      view.innerHTML='<p class="panel">Этот счёт скрыт настройками. <a href="#invest">К активным портфелям</a></p>';
+      return;
+    }
+    const overview=full.coverage&&accounts.length<full.accounts?.length?{...full,accounts,coverage:{...full.coverage,known:accounts.length,
+      assessed:Math.min(full.coverage.assessed??accounts.length,accounts.length),
+      excluded:(full.coverage.excluded||[]).filter(item=>visible.has(item.id))}}:{...full,accounts};
+    state={...state,overview};
     const detail = state.route.account || state.route.capital || state.route.invalid;
     const isHome = !state.route.analytic && !state.route.journal;
-    const options = state.homePrefs || {};
     amountsHidden = isHome && Boolean(options.masked);
     const privacy = `<button class="light" type="button" id="home-hide-money" aria-pressed="${amountsHidden}">
       ${amountsHidden ? "Показать суммы" : "Скрыть суммы"}</button>`;
@@ -346,5 +362,5 @@ globalThis.financeInvestments = (() => {
       ${position.instrumentUid ? '<button type="button" class="light space" id="invest-market-request">Загрузить котировки и события</button><section id="invest-asset-market" class="space"></section>' : ""}`;
   }
 
-  return {readRoute, renderInvestments, assetDetails};
+  return {readRoute, renderInvestments, assetDetails, visibleAccount};
 })();
