@@ -5,6 +5,7 @@ const notice = document.querySelector("#notice");
 const investments = globalThis.financeInvestments;
 const journalUI = globalThis.financeJournal;
 const analyticsUI = globalThis.financeAnalytics;
+const analysisUI = globalThis.financeInvestAnalysis;
 const homeTools = globalThis.financeInvestHomeTools;
 const spendingUI = globalThis.financeSpending;
 const reviewUI = globalThis.financeSubscriptionReview;
@@ -31,6 +32,7 @@ let analyticsStructure = "instrument";
 let payoutKind = "";
 let analyticsCache = null, analyticsNextRead = 0;
 let renderedAnalyticsKey = null, selectedAnalyticsDate = null;
+const analysisOptions = {};
 let homeCache = null, homePending = null, renderedHomeKey = null;
 let homeRefreshError = "";
 let homeRefreshing = false;
@@ -114,7 +116,10 @@ function render() {
   const route = investments.readRoute(location.hash);
   renderNavigation(route.section);
   if (route.section === "invest") {
-    const saved = investState.routeKey === location.hash ? investState : {overview:investState.overview};
+    const workspace = isWorkspace(route);
+    const analysisFilters = workspace ? analysisUI.routeSettings(location.hash,analyticsFilters) : null;
+    const reusable = workspace && analyticsCache?.key === workspaceKey(route,analysisFilters) ? analyticsCache.data : null;
+    const saved = investState.routeKey === location.hash ? investState : {overview:investState.overview,analytics:reusable};
     const renderKey = route.analytic ? location.hash + "|" + analyticsUI.query(analyticsFilters) : null;
     const focused = document.activeElement;
     const homeRoute = !route.analytic && !route.journal;
@@ -132,7 +137,9 @@ function render() {
       && (["analytics-day","analytics-structure","analytics-payout-kind"].includes(focused.id) || focused.dataset.analyticsPane);
     if (renderKey !== renderedAnalyticsKey) selectedAnalyticsDate = null;
     renderedAnalyticsKey = renderKey;
-    investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError, analyticsFilters,
+    const workspaceFocus = workspace && view.contains(focused) && focused.id.startsWith("lab-") ? focused.id : "";
+    const workspaceSelection = workspaceFocus && /^lab-point-/.test(workspaceFocus) ? focused.value : null;
+    investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError, analyticsFilters,analysisOptions,analysisFilters,
       analyticsError, analyticsPane, analyticsStructure, payoutKind, homeFilters, homeRefreshError, homeRefreshing,
       homeActivity:home?.data, homeError:saved.error ? "Связь с локальным сервисом недоступна." : home?.error,
       homePrefs:homeSettings, homeScope:homeSettings.scopes?.[currentHomeKey(route)]});
@@ -152,7 +159,11 @@ function render() {
       if (homeFocus) byId(homeFocus)?.focus({preventScroll:true});
       if (watchFocus) [...view.querySelectorAll("[data-watch-quote]")].find(item=>item.dataset.watchQuote===watchFocus)?.focus({preventScroll:true});
     }
-    if (route.analytic && saved.analytics) analyticsUI.draw(view, saved.analytics, selectedAnalyticsDate,
+    if (workspace && saved.analytics?.holdings) {
+      if(workspaceSelection!=null && byId(workspaceFocus)) byId(workspaceFocus).value=workspaceSelection;
+      analysisUI.draw(view,saved.analytics,analysisOptions,analysisFilters);
+      if(workspaceFocus) byId(workspaceFocus)?.focus({preventScroll:true});
+    } else if (route.analytic && saved.analytics) analyticsUI.draw(view, saved.analytics, selectedAnalyticsDate,
       day => { selectedAnalyticsDate = day; });
     if (restoreFocus) {
       const target = focused.id ? byId(focused.id) : view.querySelector(`[data-analytics-pane="${focused.dataset.analyticsPane}"]`);
@@ -439,11 +450,18 @@ async function readJournalReport(filters) {
   return response.ok ? response.json() : null;
 }
 
+const isWorkspace = route=>Boolean(analysisUI && route.analytic==="analytics");
+function workspaceQuery(route, filters) {
+  return new URLSearchParams({account:route.account||"",from:filters.from,to:filters.to,rate:filters.rate||""}).toString();
+}
+const workspaceKey = (route,filters)=>"workspace|"+workspaceQuery(route,filters);
+
 async function readAnalytics(route, filters, cacheKey) {
   if (analyticsCache?.key === cacheKey && Date.now() < analyticsNextRead) return analyticsCache.data;
-  const response = await fetch("/api/invest/" + route.analytic + "?" + analyticsUI.query(filters));
+  const workspace = isWorkspace(route);
+  const response = await fetch("/api/invest/" + (workspace ? "analysis?"+workspaceQuery(route,filters) : route.analytic + "?" + analyticsUI.query(filters)));
   if (!response.ok) {
-    if (response.status === 400) throw Error("Проверьте счёт и период до 366 дней.");
+    if (response.status === 400) throw Error(workspace ? "Проверьте счёт, даты и диапазон до пяти лет." : "Проверьте счёт и период до 366 дней.");
     throw Error("История временно недоступна.");
   }
   return response.json();
@@ -452,8 +470,10 @@ async function readAnalytics(route, filters, cacheKey) {
 async function updateInvestments() {
   const routeKey = location.hash;
   const route = investments.readRoute(routeKey);
-  const filters = route.journal ? {...journalFilters} : route.analytic ? {...analyticsFilters, account:route.account || ""} : null;
-  const requestKey = filters ? routeKey + "|" + (route.analytic ? analyticsUI : journalUI).query(filters) : routeKey;
+  const workspace=isWorkspace(route);
+  const filters = workspace ? analysisUI.routeSettings(routeKey,analyticsFilters)
+    : route.journal ? {...journalFilters} : route.analytic ? {...analyticsFilters, account:route.account || ""} : null;
+  const requestKey = workspace ? workspaceKey(route,filters) : filters ? routeKey + "|" + (route.analytic ? analyticsUI : journalUI).query(filters) : routeKey;
   if (route.section !== "invest" || investPendingRoute === requestKey || dialog.open) return;
   const request = ++investRequest;
   investPendingRoute = requestKey;
@@ -575,14 +595,16 @@ async function refreshHomeEvents() {
 
 async function refreshAnalytics() {
   const route = investments.readRoute(location.hash);
-  const payload = {...analyticsFilters, account:route.account || ""};
+  const workspace=isWorkspace(route);
+  const selected=workspace?analysisUI.routeSettings(location.hash,analyticsFilters):analyticsFilters;
+  const payload = {from:selected.from,to:selected.to,account:route.account || ""};
   const button = byId("invest-analytics-refresh");
   if (button) button.disabled = true;
   analyticsError = "";
   try {
-    const response = await fetch("/api/invest/analytics/refresh", {method:"POST", headers:{"Content-Type":"application/json"},
+    const response = await fetch(workspace?"/api/invest/analysis/refresh":"/api/invest/analytics/refresh", {method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(payload)});
-    if (response.status === 400) throw Error("Проверьте счёт и период до 366 дней.");
+    if (response.status === 400) throw Error(workspace?"Проверьте счёт и диапазон до пяти лет.":"Проверьте счёт и период до 366 дней.");
     if (!response.ok) throw Error("Не удалось запустить обновление периода.");
   } catch (error) {
     analyticsError = error.message || "Не удалось запустить обновление периода.";
@@ -754,6 +776,18 @@ document.addEventListener("keydown", event => {
   }
 });
 document.addEventListener("submit", event => {
+  if (event.target.id === "lab-filters" || event.target.id === "lab-risk-form") {
+    event.preventDefault();
+    const route=investments.readRoute(location.hash);
+    const values=Object.fromEntries(new FormData(event.target));
+    const previous=analysisUI.routeSettings(location.hash,analyticsFilters);
+    const scope=values.account??route.account;
+    const filters={...previous,...values};
+    if (scope !== (route.account||"") && event.target.id === "lab-filters") filters.asset="";
+    const next=analysisUI.link(scope,filters);
+    if(location.hash!==next)location.hash=next;
+    return;
+  }
   if (event.target.id === "home-goal-form") {
     event.preventDefault();
     const goal = homeTools.validateGoal(Object.fromEntries(new FormData(event.target)));
@@ -825,6 +859,17 @@ function applyHomeGoalType() {
   field.required = income;
 }
 document.addEventListener("change", event => {
+  if(event.target.dataset.lab){
+    const key=event.target.dataset.lab;
+    analysisOptions[key]=event.target.type==="checkbox"?event.target.checked:event.target.value;
+    render();
+  }
+  if(event.target.dataset.labPreset && event.target.value!=="custom"){
+    const route=investments.readRoute(location.hash);
+    const accounts=(investState.overview?.accounts||[]).filter(a=>!route.account||a.id===route.account);
+    location.hash=analysisUI.link(route.account,{...analysisUI.routeSettings(location.hash,analyticsFilters),
+      ...analysisUI.period(event.target.value,new Date(),accounts)});
+  }
   if (event.target.dataset.watchQuote) {
     const route = investments.readRoute(location.hash);
     const current = new Set(homeSettings.scopes?.[currentHomeKey(route)]?.watch || []);

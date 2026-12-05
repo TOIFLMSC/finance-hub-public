@@ -1,0 +1,19 @@
+:root{color:#1e3229;background:#f6f5ef;font:16px/1.5 "Segoe UI",sans-serif;--line:#ccd5c8;--paper:#fffdf7;--green:#255b46;--muted:#4d6053}
+*{box-sizing:border-box}body{margin:0}.brand{background:#173d32;color:#fff;padding:.8rem max(1.2rem,calc((100vw - 76rem)/2));display:flex;gap:1.6rem}
+main{max-width:78rem;margin:auto;padding:1rem clamp(.9rem,3vw,2.5rem) 3rem}
+.page-title{display:flex;align-items:baseline;justify-content:space-between;gap:1rem;flex-wrap:wrap}
+h1{font:500 clamp(2.5rem,6vw,4.2rem)/1 Georgia,serif;margin:.7em 0 .35em}h2{font-size:1.25rem;margin:0 0 .7rem}
+nav,.filters{display:flex;flex-wrap:wrap;gap:.5rem 1rem;border-bottom:1px solid var(--line);padding:.5rem 0}nav a{color:#285641;padding:.35rem .7rem;text-underline-offset:.2rem}
+nav [aria-current]{background:#dce9d5;color:#173d32;text-decoration:none;font-weight:700}
+.filters{padding:1rem 0}.filters label{display:grid;gap:.2rem;color:var(--muted);font-size:.86rem}
+select{font:inherit;background:var(--paper);color:inherit;border:1px solid #829184;border-radius:4px;padding:.35rem .5rem}
+section,.metric{background:var(--paper);border:1px solid var(--line);border-radius:5px;padding:1rem;margin:1rem 0;min-width:0}
+.split,.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+.metric{margin:0;display:grid;gap:.3rem}.metric strong{font-size:1.6rem}.muted,small{color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:.65rem;border-bottom:1px solid var(--line);text-align:right}th:first-child{text-align:left}
+.scroll{overflow:auto}.scroll:focus-visible,button:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #8b4e22;outline-offset:3px}
+.bars{display:grid;gap:.5rem}.bar-row{display:grid;grid-template-columns:minmax(6rem,1.5fr) 2fr auto;gap:.6rem;align-items:center}
+meter{width:100%;accent-color:var(--green)}figure{margin:0}canvas{width:100%;height:auto;display:block}.chart-data{margin-top:.6rem}summary{cursor:pointer}
+.term{position:relative;min-width:7rem}.term span{position:absolute;top:50%;width:.48rem;height:.48rem;background:#9f5b25;transform:translate(-50%,-50%) rotate(45deg)}
+.chart-legend{display:inline-block;margin-inline-end:1rem}.chart-legend::before{content:"";display:inline-block;width:.8em;height:.6em;background:var(--series);margin-inline-end:.35em}
+@media(max-width:680px){.split,.metrics{grid-template-columns:1fr}.brand{padding:.7rem 1rem}th,td{padding:.5rem}}

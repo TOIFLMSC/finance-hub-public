@@ -68,6 +68,7 @@ STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/invest-home-tools.js": ("web/invest-home-tools.js", "text/javascript; charset=utf-8"),
           "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
           "/invest-analytics.js": ("web/invest-analytics.js", "text/javascript; charset=utf-8"),
+          "/invest-analysis.js": ("web/invest-analysis.js", "text/javascript; charset=utf-8"),
           "/spending.js": ("web/spending.js", "text/javascript; charset=utf-8"),
           "/subscription-review.js": ("web/subscription-review.js", "text/javascript; charset=utf-8"),
           "/styles.css": ("web/styles.css", "text/css; charset=utf-8")}
@@ -361,6 +362,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"quote":self.server.invest_streams.quote(query["instrument"])})
             if target.path in {"/api/invest/analytics", "/api/invest/payouts"}:
                 return self.read_investment_analytics(target.path, invest_query(target.query))
+            if target.path == "/api/invest/analysis":
+                query = invest_query(target.query)
+                if query.keys() - {"account","from","to","rate"}:
+                    raise ValueError("Неверные параметры аналитики")
+                first,last = (day.isoformat() for day in invest_dates(query))
+                raw = query.get("rate")
+                if raw and (not re.fullmatch(r"-?\d{1,3}(\.\d{1,4})?",raw) or not -100 < Decimal(raw) <= 100):
+                    raise ValueError("Неверная ставка")
+                result = self.server.invest_history.workspace(query.get("account") or None,first,last,datetime.now(MOSCOW).date(),raw or None)
+                return self.reply(200,result)
             if target.path == "/api/invest/home/activity":
                 query = invest_query(target.query)
                 if query.keys() - {"account"}:
@@ -488,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": "Обновление временно недоступно"})
             return self.reply(202 if job["jobId"] else 409, job)
         if self.path in {"/api/invest/operations/refresh", "/api/invest/analytics/refresh",
-                         "/api/invest/market", "/api/invest/report", "/api/invest/home/events/refresh"}:
+                         "/api/invest/market", "/api/invest/report", "/api/invest/home/events/refresh", "/api/invest/analysis/refresh"}:
             return self.request_investment_history()
         if self.path != "/api/decision":
             return self.reply(404, {})
@@ -549,9 +560,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/invest/operations/refresh":
                 job = history.request_operations(account)
                 return self.reply(202 if job["state"] == "loading" else 409, job)
-            if self.path == "/api/invest/analytics/refresh" and not data.keys() - {"account", "from", "to"}:
+            if self.path in {"/api/invest/analytics/refresh","/api/invest/analysis/refresh"} and not data.keys() - {"account", "from", "to"}:
                 first, last = (day.isoformat() for day in invest_dates(data))
-                job = history.request_analytics(account, first, last)
+                command = history.request_workspace if self.path.endswith("/analysis/refresh") else history.request_analytics
+                job = command(account, first, last)
                 return self.reply(202 if job["state"] == "loading" else 409, job)
             start, end = invest_period(data, UTC if self.path == "/api/invest/report" else MOSCOW)
             window = datetime.fromisoformat(end) - datetime.fromisoformat(start)

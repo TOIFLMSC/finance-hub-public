@@ -11,6 +11,7 @@ from invest_client import InvestError, decimal_text
 from invest_ledger import FEE_TYPES
 from invest_market import time_windows
 from invest_payouts import build_payout_calendar, calendar_date
+from invest_references import BENCHMARKS
 from invest_sync import SUPPORTED_TYPES
 from invest_timeline import (
     INPUTS,
@@ -23,6 +24,7 @@ from invest_timeline import (
     reconstruct,
     uid,
 )
+from invest_workspace import asset_results, closing_twr, growth_rows, risk_statistics
 
 MOEX_CLASSES = {"TQBR", "TQTF", "TQOB", "TQCB", "TQIF", "TQPI", "TQDE", "TQOD"}
 RELATED_OPERATIONS = sorted(INPUTS | OUTPUTS | SECURITY_IN | SECURITY_OUT | FEE_TYPES)
@@ -34,17 +36,33 @@ class InvestHistorical:
         self.market = market
         self.references = references
 
-    def read(self, scope, first, last):
-        data, observations, events, state, series, flows, result = self._returns(scope, first, last)
+    def read(self, scope, first, last, *, workspace=False, rate=None):
+        data, observations, events, state, series, flows, result = self._returns(scope, first, last,limit=1830 if workspace else 366)
         latest = series["points"][-1] if series["points"] else {}
         composition = position_breakdown(latest, observations["metadata"])
-        return {"series": series, "returns": result,
+        legacy = {"series": series, "returns": result,
                 "composition": composition, "realized": [row for row in state["realized"] if row["date"] >= first],
                 "incompleteBasis": state["incompleteBasis"],
                 "instruments": observations["labels"],
                 "flows": flows,
-                "benchmark": benchmark(series, flows, observations["benchmark"]),
+                "benchmark": benchmark(series, flows, observations["indices"].get("MCFTR",{})),
                 "payouts": payout_result(data, events, scope, first, last, state["days"])}
+        if not workspace:
+            return legacy
+        points = [series["opening"], *series["points"]]
+        benchmarks = {}
+        for symbol in BENCHMARKS:
+            comparison = benchmark(series,flows,observations["indices"].get(symbol,{}),label=symbol)
+            samples = comparison["points"]
+            comparison["growth"] = growth_rows(samples,flows)
+            if samples:
+                comparison["growth"]["profit"].insert(0,{"date":samples[0]["date"],"value":"0"})
+            benchmarks[symbol] = comparison
+        return legacy | {"growth":growth_rows(points,flows),
+                         "assetGrowth":asset_results(data["operations"],points,observations,scope,first,last),
+                         "benchmarks":benchmarks,
+                         "closingTwr":closing_twr(points,flows),
+                         "risk":risk_statistics(points,flows,observations["indices"].get("MCFTR",{}),rate=rate)}
 
     def home_returns(self, scope, today):
         first, last = today.replace(month=1, day=1), today - timedelta(days=1)
@@ -56,8 +74,8 @@ class InvestHistorical:
                 "profit":result["profit"], "xirr":result["xirr"]["value"],
                 "netContributions":decimal_text(net) if net is not None else None}
 
-    def _returns(self, scope, first, last, *, clip_open=False):
-        data, observations, events = self._read(scope, first, last)
+    def _returns(self, scope, first, last, *, clip_open=False, limit=366):
+        data, observations, events = self._read(scope, first, last,limit=limit)
         opened = first_account_day(data["accounts"], scope)
         if clip_open and opened and first < opened <= last:
             first = opened
@@ -67,6 +85,7 @@ class InvestHistorical:
         opening = build_valuation_series(scope, (prior, prior), observations | state)["points"][0]
         if opening["reason"] == "no_account_in_period" and opened == first:
             opening = {"date": prior, "value": "0"}
+        series["opening"] = opening
         return_series = series | {"points": [opening, *series["points"]]}
         flows = [row for row in state["flows"] if row["date"] >= first]
         return data, observations, events, state, series, flows, calculate_returns(return_series, flows)
@@ -76,8 +95,8 @@ class InvestHistorical:
         state = reconstruct(scope, (first, last), data, observations, extra_days=rights_days(events, last))
         return payout_result(data, events, scope, first, last, state["days"])
 
-    def _read(self, scope, first, last):
-        validate_period(first, last)
+    def _read(self, scope, first, last, *, limit=366):
+        validate_period(first, last,limit=limit)
         end = day_end(last)
         with closing(self.ledger.connect()) as db:
             db.execute("BEGIN")
@@ -119,7 +138,7 @@ class InvestHistorical:
                                                   (day_end(last),)):
             if asset in wanted and first <= calendar_date(occurred) <= last:
                 events.append(json.loads(content) | {"instrument": asset})
-        fx_history, calendar, index, bonds = defaultdict(list), {}, {}, {}
+        fx_history, calendar, indices, bonds = defaultdict(list), {}, defaultdict(dict), {}
         for kind, subject, day, raw in db.execute("""SELECT kind,subject,day,payload FROM invest_reference
             WHERE day <= ? ORDER BY kind,subject,day""", (rate_end,)):
             payload = json.loads(raw)
@@ -128,7 +147,7 @@ class InvestHistorical:
             elif kind == "calendar":
                 calendar[day] = payload
             elif kind == "benchmark":
-                index[day] = payload
+                indices[subject][day] = payload
             elif kind == "bond" and subject in wanted:
                 bonds[subject, day] = payload
         fx_coverage = defaultdict(list)
@@ -137,11 +156,11 @@ class InvestHistorical:
             fx_coverage[subject].append((start, end))
         fx = align_fx(fx_history, fx_coverage, previous_day(first), rate_end)
         labels = {asset: info.get("ticker") or info.get("name") or asset for asset, info in instruments.items()}
-        return {"quotes": quotes, "bonds": bonds, "fx": fx, "calendar": calendar, "benchmark": index, "labels": labels,
+        return {"quotes": quotes, "bonds": bonds, "fx": fx, "calendar": calendar, "indices": indices, "labels": labels,
                 "metadata": instruments, "moexAssets": moex_assets}, events
 
-    def refresh(self, client, scope, first, last):
-        data, _, _ = self._read(scope, first, last)
+    def refresh(self, client, scope, first, last, *, workspace=False):
+        data, _, _ = self._read(scope, first, last,limit=1830 if workspace else 366)
         until = day_end(last)
         rows = [row for row in data["operations"] if row["date"] <= until and scope in ("all", None, row["account"])]
         if not data["coverage"] or (scope and not data["coverage"].get(scope)):
@@ -174,6 +193,11 @@ class InvestHistorical:
         for update, start in ((self.references.refresh_calendar, quote_start), (self.references.refresh_index, first)):
             try:
                 update(start, last)
+            except InvestError as error:
+                failures.add(error.code)
+        if workspace:
+            try:
+                self.references.refresh_index(first,last,"IMOEX")
             except InvestError as error:
                 failures.add(error.code)
         return {"state": "partial" if failures else "ready", "reason": min(failures, default=None)}
@@ -230,9 +254,9 @@ def payout_result(data, events, scope, first, last, holdings):
     return result | {"postedCoverage": coverage}
 
 
-def validate_period(first, last):
+def validate_period(first, last, *, limit=366):
     delta = date.fromisoformat(last) - date.fromisoformat(first)
-    if not timedelta(0) <= delta < timedelta(days=366):
+    if not timedelta(0) <= delta < timedelta(days=limit):
         raise InvestError("invalid_analytics_period")
 
 
@@ -252,16 +276,16 @@ def align_fx(rates, coverage, first, last):
     return result
 
 
-def benchmark(series, flows, index):
+def benchmark(series, flows, index, *, label="MCFTR"):
     points = series["points"]
     common = next((point for point in points if point["date"] in index and point["value"] is not None
                    and Decimal(point["value"]) > ZERO), None)
     if common is None:
-        return {"label": "MCFTR", "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
+        return {"label": label, "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
     first = common["date"]
     reference = Decimal(index[first]["value"])
     if reference <= ZERO:
-        return {"label": "MCFTR", "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
+        return {"label": label, "source": "Московская биржа", "points": [], "reason": "benchmark_unavailable"}
     shares = Decimal(common["value"]) / reference
     cashflows = defaultdict(Decimal)
     missing_flow_dates = set()
@@ -286,4 +310,4 @@ def benchmark(series, flows, index):
                 shares += cashflows[day] / close
         result.append({"date": day, "value": None if unknown or close is None else decimal_text(shares * close)})
     reason = "benchmark_flow_unpriced" if unknown else None
-    return {"label": "MCFTR", "source": "Московская биржа", "points": result, "reason": reason}
+    return {"label": label, "source": "Московская биржа", "points": result, "reason": reason}
