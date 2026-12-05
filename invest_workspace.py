@@ -90,7 +90,7 @@ def closing_twr(points, flows):
     return tagged((factor-1)*100) if len(points)>1 else tagged(reason="incomplete_valuation")
 
 
-def asset_results(rows, points, observations, scope, first, last, *, paired_iis_transfers):
+def asset_results(rows, points, observations, scope, first, last, *, paired_iis_transfers=()):
     opening, end = points[0],points[-1]
     if any(point["value"] is None and "positions" not in point for point in (opening,end)):
         return []
