@@ -93,6 +93,102 @@ class HistoricalEndpointsTests(unittest.TestCase):
         self.assertEqual([row["value"] for row in result["realized"]], ["45"])
         self.assertEqual(result["incompleteBasis"], [])
 
+    def test_iis_transfer_pairs_by_broker_book_value_without_moving_cash(self):
+        self.add_account({"accounts":[{"id":"archive","type":"ACCOUNT_TYPE_TINKOFF_IIS","status":"ACCOUNT_STATUS_CLOSED",
+            "openedAt":START,"closedAt":ARCHIVE_END},{"id":"active","type":"ACCOUNT_TYPE_TINKOFF",
+            "status":"ACCOUNT_STATUS_OPEN","openedAt":START}]})
+        self.add_operations("archive", ARCHIVE_END, [
+            operation("cash",kind="OPERATION_TYPE_INPUT",payment="100",timestamp="2026-06-01T10:00:00Z"),
+            operation("buy",timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
+            operation("iis-out",kind="OPERATION_TYPE_TRANS_IIS_BS",payment="-120",timestamp=ARCHIVE_END) | {"quantityDone":"1"},
+        ])
+        self.add_operations("active", END, [
+            operation("iis-in",kind="OPERATION_TYPE_TRANS_IIS_BS",payment="120",timestamp=ARCHIVE_END) | {"quantityDone":"1"},
+            operation("sale",kind="OPERATION_TYPE_SELL",payment="150",timestamp="2026-06-05T10:00:00Z") | {"quantityDone":"1"},
+        ])
+        for day in ("2026-06-01","2026-06-02","2026-06-03","2026-06-04"):
+            self.quote(day,"110")
+        combined=self.analytics.read(None,"2026-06-02","2026-06-05")
+        self.assertEqual(combined["series"]["points"][-1]["value"],"150")
+        self.assertEqual(combined["flows"],[])
+        self.assertEqual(combined["realized"][0]["value"],"50")
+        scoped=self.analytics.read("active","2026-06-02","2026-06-04",workspace=True)
+        self.assertIsNone(scoped["assetGrowth"][0]["value"])
+
+    def test_unmatched_iis_transfer_in_closed_account_is_not_a_loss(self):
+        self.add_account({"accounts":[{"id":"archive","type":"ACCOUNT_TYPE_TINKOFF_IIS","status":"ACCOUNT_STATUS_CLOSED",
+            "openedAt":START,"closedAt":ARCHIVE_END},{"id":"active","type":"ACCOUNT_TYPE_TINKOFF",
+            "status":"ACCOUNT_STATUS_OPEN","openedAt":START}]})
+        self.add_operations("archive", ARCHIVE_END, [
+            operation("cash",kind="OPERATION_TYPE_INPUT",payment="100",timestamp="2026-06-01T10:00:00Z"),
+            operation("buy",timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
+            operation("iis-out",kind="OPERATION_TYPE_TRANS_IIS_BS",payment="-100",timestamp=ARCHIVE_END) | {"quantityDone":"1"},
+        ])
+        self.add_operations("active", END, [
+            operation("other-cash",kind="OPERATION_TYPE_INPUT",payment="100",timestamp="2026-06-01T10:00:00Z"),
+        ])
+        for day in ("2026-06-01","2026-06-02","2026-06-03"):
+            self.quote(day,"100")
+        result=self.analytics.read(None,"2026-06-02","2026-06-05",workspace=True)
+        self.assertEqual(result["series"]["opening"]["value"],"200")
+        self.assertEqual(result["series"]["points"][-1]["value"],"100")
+        self.assertIsNone(result["returns"]["profit"])
+        self.assertEqual(result["returns"]["xirr"]["reason"],"unverified_flow")
+        self.assertIsNone(result["growth"]["profit"][-1]["value"])
+        self.assertIsNone(result["growth"]["monthly"][-1]["value"])
+        self.assertIsNone(result["assetGrowth"][0]["value"])
+
+    def test_currency_trade_books_two_cash_legs_and_fee_once(self):
+        self.add_operations("active", END, [
+            operation("input",kind="OPERATION_TYPE_INPUT",payment="1000",timestamp="2026-06-01T10:00:00Z"),
+            operation("fx",payment="-900",commission="-2",timestamp="2026-06-02T10:00:00Z")
+                | {"instrumentType":"currency","quantityDone":"10"},
+            operation("fee",kind="OPERATION_TYPE_BROKER_FEE",payment="-2",parent="fx",timestamp="2026-06-02T10:00:01Z"),
+        ])
+        first,last="2026-06-01","2026-06-03"
+        self.references.store("fx","USD",first,last,{first:{"value":"90","nominal":"1"}})
+        with closing(self.ledger.connect()) as db, db:
+            db.execute("INSERT INTO invest_instrument VALUES (?,?)",("asset",json.dumps({"kind":"currency","currency":"RUB","isoCurrencyName":"USD"})))
+        result=self.analytics.read("active","2026-06-02",last,workspace=True)
+        self.assertEqual(result["series"]["points"][-1]["value"],"998")
+        self.assertEqual(result["assetGrowth"],[])
+
+    def test_benchmark_reports_missing_portfolio_separately_from_index(self):
+        day="2026-06-02"
+        self.assertEqual(benchmark({"points":[{"date":day,"value":None}]},[],{day:{"value":"1000"}})["reason"],
+                         "benchmark_portfolio_unavailable")
+
+    def test_calendar_coverage_requires_actual_days_even_with_an_old_marker(self):
+        first,last="2026-06-01","2026-06-02"
+        self.references.store("calendar","MOEX_STOCK",first,last,{first:{"open":True}})
+        self.assertFalse(self.references.covers("calendar","MOEX_STOCK",first,last))
+        self.references._json=Mock(side_effect=[{"off_days":{"columns":["tradedate","is_traded"],"data":[[first,1]]}},
+                                                  {"off_days":{"columns":["tradedate","is_traded"],"data":[[last,0]]}}])
+        self.references.refresh_calendar(first,last)
+        self.assertTrue(self.references.covers("calendar","MOEX_STOCK",first,last))
+        self.assertEqual(self.references._json.call_args.args[1]["start"],1)
+
+    def test_moex_equity_closes_require_same_public_instrument_board_and_currency(self):
+        def table(columns,rows):
+            return {"columns":columns,"data":rows}
+        info={"ticker":"FUND","classCode":"TQTF","isin":"RUTEST000001","currency":"RUB"}
+        first,last="2026-06-01","2026-06-02"
+        descriptor={"description":table(["name","value"],[["ISIN","RUTEST000001"]]),
+                    "boards":table(["boardid","currencyid"],[["TQTF","SUR"]])}
+        history={"history":table(["BOARDID","SECID","TRADEDATE","CLOSE"],[["TQTF","FUND",first,24.5]]),
+                 "history.cursor":table(["INDEX","PAGESIZE","TOTAL"],[[0,100,1]])}
+        self.references._json=Mock(side_effect=[descriptor,history])
+        closes=self.references.equity_closes(info,first,last)
+        self.assertEqual(closes[first]["close"],"24.5")
+        self.references._json=Mock(return_value=descriptor)
+        self.assertEqual(self.references.equity_closes(info|{"isin":"OTHER"},first,last),{})
+        descriptor["boards"]=table(["boardid","currencyid","is_primary","is_traded"],
+                                   [["TQTF","RUB",0,0],["TQBR","RUB",1,1]])
+        history["history"]["data"][0][0]="TQBR"
+        self.references._json=Mock(side_effect=[descriptor,history])
+        self.assertEqual(self.references.equity_closes(info,first,last)[first]["close"],"24.5")
+        self.assertIn("/boards/TQBR/",self.references._json.call_args.args[0])
+
     def test_first_selected_day_includes_activity_since_previous_close(self):
         self.add_operations("active", END, [
             operation("cash", kind="OPERATION_TYPE_INPUT", payment="1200", timestamp="2026-06-02T09:00:00Z"),

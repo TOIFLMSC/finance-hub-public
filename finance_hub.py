@@ -18,7 +18,7 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
@@ -65,6 +65,7 @@ STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
           "/invest-home.js": ("web/invest-home.js", "text/javascript; charset=utf-8"),
+          "/invest-chart-details.js": ("web/invest-chart-details.js", "text/javascript; charset=utf-8"),
           "/invest-home-tools.js": ("web/invest-home-tools.js", "text/javascript; charset=utf-8"),
           "/invest-journal.js": ("web/invest-journal.js", "text/javascript; charset=utf-8"),
           "/invest-analytics.js": ("web/invest-analytics.js", "text/javascript; charset=utf-8"),
@@ -439,8 +440,9 @@ class Handler(BaseHTTPRequestHandler):
         first, last = (day.isoformat() for day in invest_dates(query))
         account = query.get("account") or None
         history = self.server.invest_history
-        action = history.analytics.read if path.endswith("/analytics") else history.analytics.payouts
-        result = action(account, first, last)
+        if path.endswith("/payouts"):
+            return self.reply(200,history.payouts(account,first,last,datetime.now(MOSCOW).date()))
+        result = history.analytics.read(account, first, last)
         return self.reply(200, result | {"refresh": history.status("analytics", account, first, last)})
 
     def read_investment_history(self, path, query):
@@ -498,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError:
                 return self.reply(503, {"error": "Обновление временно недоступно"})
             return self.reply(202 if job["jobId"] else 409, job)
-        if self.path in {"/api/invest/operations/refresh", "/api/invest/analytics/refresh",
+        if self.path in {"/api/invest/operations/refresh", "/api/invest/analytics/refresh", "/api/invest/payouts/refresh",
                          "/api/invest/market", "/api/invest/report", "/api/invest/home/events/refresh", "/api/invest/analysis/refresh"}:
             return self.request_investment_history()
         if self.path != "/api/decision":
@@ -565,6 +567,10 @@ class Handler(BaseHTTPRequestHandler):
                 command = history.request_workspace if self.path.endswith("/analysis/refresh") else history.request_analytics
                 job = command(account, first, last)
                 return self.reply(202 if job["state"] == "loading" else 409, job)
+            if self.path=="/api/invest/payouts/refresh" and not data.keys()-{"account","from","to"}:
+                first,last=(day.isoformat() for day in invest_dates(data))
+                job=history.request_payout_history(account,first,last)
+                return self.reply(202 if job["state"]=="loading" else 409,job)
             start, end = invest_period(data, UTC if self.path == "/api/invest/report" else MOSCOW)
             window = datetime.fromisoformat(end) - datetime.fromisoformat(start)
             if self.path == "/api/invest/report" and account and window < timedelta(days=31):
@@ -703,10 +709,23 @@ def main():
         server.database = args.database
         server.sync = SyncService(args.database, downloads=args.downloads, subscription_ai=ai is not None)
 
+        instrument_lock=threading.Lock()
+        free_at=0.0
+
+        def pace_instrument_requests(method):
+            nonlocal free_at
+            if method.startswith("InstrumentsService/"):
+                with instrument_lock:
+                    current=monotonic()
+                    scheduled=max(current,free_at)
+                    free_at=scheduled+.35
+                if scheduled>current:
+                    sleep(scheduled-current)
+
         def client_factory():
             token = load_token(token_path)
             return InvestClient(token, ca_file=args.invest_ca_file, paused=updates.broker_paused,
-                                on_rate_limit=updates.rate_limited) if token else None
+                                on_rate_limit=updates.rate_limited,before_request=pace_instrument_requests) if token else None
 
         server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
         ledger, market = InvestLedger(args.database), InvestMarket(args.database)
@@ -731,6 +750,7 @@ def main():
         server.invest_streams = streams
         server.invest.broker_paused = updates.broker_paused
         server.invest_history.broker_paused = updates.broker_paused
+        server.invest_history.broker_retry_at = lambda: updates.status()["retryAt"]
 
         def notify_snapshot():
             try:

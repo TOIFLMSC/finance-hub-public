@@ -6,6 +6,7 @@ import vm from "node:vm";
 
 const context = vm.createContext({URLSearchParams});
 vm.runInContext(readFileSync(new URL("./invest-analysis.js", import.meta.url), "utf8"), context);
+vm.runInContext(readFileSync(new URL("./invest-chart-details.js", import.meta.url), "utf8"), context);
 const {render,routeSettings,link,draw}=context.financeInvestAnalysis;
 const range={from:"2026-02-01",to:"2026-05-01"};
 const points=[{date:"2026-02-01",value:"9000",positions:{share:"700"}},
@@ -48,4 +49,23 @@ test("asset chart uses only that asset's plotted values and excludes benchmarks"
   draw({querySelectorAll:key=>key==="[data-analysis-line]"?[canvas]:[]},data,{},selected.analysisFilters);
   assert.match(output.textContent,/Демо 800,00\s₽/);
   assert.doesNotMatch(output.textContent,/9\s500|Портфель/);
+});
+
+test("a foreign instrument never becomes a selectable option in a scoped portfolio",()=>{
+  const show=tab=>render({...state(tab),analysisFilters:{tab,asset:"foreigner",...range}});
+  assert.doesNotMatch(show("general"),/value="foreigner"/);
+  assert.match(show("general"),/Инструмент недоступен в этой выборке/);
+  assert.doesNotMatch(show("metrics"),/id="lab-asset"/);
+  assert.doesNotMatch(show("bonds"),/id="lab-asset"/);
+  assert.doesNotMatch(show("general"),/id="lab-from"/);
+  assert.match(render({...state("general"),analysisFilters:{tab:"general",preset:"custom",...range}}),/id="lab-from"/);
+});
+
+test("donut details follow the hovered sector, while the hole has no data",()=>{
+  const ring={dataset:{investRing:JSON.stringify([[50,"Акции"],[100,"Фонды"]])},
+    getBoundingClientRect:()=>({left:0,top:0,width:100,height:100})};
+  const detail=context.financeInvestChartDetails.segment;
+  assert.equal(detail(ring,{clientX:95,clientY:50}),"Акции");
+  assert.equal(detail(ring,{clientX:7,clientY:50}),"Фонды");
+  assert.equal(detail(ring,{clientX:50,clientY:50}),"");
 });

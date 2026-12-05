@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException
 from functools import cached_property
 from urllib.error import URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request
 from xml.etree import ElementTree as ET
 
@@ -19,6 +19,7 @@ CBR = "https://www.cbr.ru/scripts/XML_dynamic.asp"
 MOEX_INDEX = "https://iss.moex.com/iss/history/engines/stock/markets/index/securities/"
 BENCHMARKS = ("IMOEX","MCFTR")
 MOEX_CALENDAR = "https://iss.moex.com/iss/calendars/stock.json"
+MOEX_DATA = "https://iss.moex.com/iss/"
 
 
 def read_table(data, key):
@@ -126,20 +127,86 @@ class InvestReferences:
         observed = {}
         for year in range(start.year, finish.year + 1):
             begin, end = max(start, date(year, 1, 1)), min(finish, date(year, 12, 31))
-            result = self._json(MOEX_CALENDAR, {"from":begin.isoformat(),"till":end.isoformat(),
-                                               "show_all_days":1,"iss.only":"off_days"})
-            for row in read_table(result, "off_days"):
-                if row.get("tradedate") and row.get("is_traded") in (0, 1):
-                    observed[row["tradedate"]] = {"open":bool(row["is_traded"]), "source":"moex-iss",
-                                                 "sessionDate":row.get("trade_session_date")}
+            offset=0
+            seen=set()
+            for _ in range(366):
+                result = self._json(MOEX_CALENDAR, {"from":begin.isoformat(),"till":end.isoformat(),
+                                                   "show_all_days":1,"iss.only":"off_days","start":offset})
+                page=list(read_table(result,"off_days"))
+                new_days={row["tradedate"] for row in page if isinstance(row.get("tradedate"),str)}
+                if not page or not new_days-seen:
+                    break
+                seen.update(new_days)
+                for row in page:
+                    if row.get("tradedate") and row.get("is_traded") in (0,1):
+                        observed[row["tradedate"]] = {"open":bool(row["is_traded"]),"source":"moex-iss",
+                                                     "sessionDate":row.get("trade_session_date")}
+                if max(new_days)>=end.isoformat():
+                    break
+                offset+=len(page)
         if not observed:
             raise InvestError("reference_period_empty")
-        self.store("calendar", "MOEX_STOCK", first, last, observed)
+        expected=(finish-start).days+1
+        self.store("calendar","MOEX_STOCK",first,last,observed,record_coverage=len(observed)==expected)
+        if not self.covers("calendar","MOEX_STOCK",first,last):
+            raise InvestError("reference_calendar_partial")
 
-    def store(self, kind, scope, first, last, items):
+    def equity_closes(self, instrument, first, last):
+        ticker=instrument.get("ticker")
+        board=instrument.get("classCode")
+        isin=instrument.get("isin")
+        if not ticker or not board or not isin or instrument.get("currency","").upper()!="RUB":
+            return {}
+        security=quote(ticker,safe="")+".json"
+        identity=self._json(MOEX_DATA+"securities/"+security,{"iss.only":"description,boards"})
+        info={row["name"]:row.get("value") for row in read_table(identity,"description")}
+        boards={row["boardid"]:row for row in read_table(identity,"boards") if row.get("boardid")
+                and row.get("currencyid") in {"RUB","SUR"}}
+        if info.get("ISIN")!=isin or board not in boards:
+            return {}
+        if boards[board].get("is_traded")==0:
+            primary=[code for code,row in boards.items() if row.get("is_primary")==1 and row.get("is_traded")==1]
+            if len(primary)==1:
+                board=primary[0]
+        url=MOEX_DATA+"history/engines/stock/markets/shares/boards/"+quote(board,safe="")+"/securities/"+security
+        start, prices=0,{}
+        for _ in range(100):
+            result=self._json(url,{"from":first,"till":last,"start":start,"iss.only":"history,history.cursor"})
+            for row in read_table(result,"history"):
+                day=row.get("TRADEDATE")
+                if row.get("BOARDID")!=board or row.get("SECID")!=ticker or not day or not first<=day<=last or row.get("CLOSE") is None:
+                    continue
+                try:
+                    price=Decimal(str(row["CLOSE"]))
+                except DecimalException:
+                    raise InvestError("reference_schema_unavailable") from None
+                if price.is_finite() and price>0:
+                    prices[day]={"close":decimal_text(price),"currency":"RUB","unit":"money","source":"moex-iss"}
+            cursor=next(read_table(result,"history.cursor"),None)
+            if not cursor:
+                return prices
+            size,total=cursor.get("PAGESIZE"),cursor.get("TOTAL")
+            if type(size) is not int or type(total) is not int or cursor.get("INDEX")!=start or size<=0:
+                raise InvestError("reference_cursor_invalid")
+            start+=size
+            if start>=total:
+                return prices
+        raise InvestError("reference_page_limit")
+
+    def covers(self,kind,scope,first,last):
+        with closing(sqlite3.connect(self.database,timeout=10)) as db:
+            if kind=="calendar":
+                count=db.execute("""SELECT count(*) FROM invest_reference WHERE kind=? AND subject=?
+                    AND day BETWEEN ? AND ?""",(kind,scope,first,last)).fetchone()[0]
+                return count==(date.fromisoformat(last)-date.fromisoformat(first)).days+1
+            return bool(db.execute("""SELECT 1 FROM invest_reference_coverage
+                WHERE kind=? AND subject=? AND start<=? AND end>=?""",(kind,scope,first,last)).fetchone())
+
+    def store(self, kind, scope, first, last, items, *, record_coverage=True):
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.executemany("""INSERT INTO invest_reference VALUES (?,?,?,?)
                 ON CONFLICT(kind, subject, day) DO UPDATE SET payload=excluded.payload""",
                            ((kind, scope, day, json.dumps(detail)) for day, detail in items.items()))
-            db.execute("INSERT OR IGNORE INTO invest_reference_coverage VALUES (?,?,?,?)", (kind, scope, first, last))
+            if record_coverage:
+                db.execute("INSERT OR IGNORE INTO invest_reference_coverage VALUES (?,?,?,?)", (kind, scope, first, last))

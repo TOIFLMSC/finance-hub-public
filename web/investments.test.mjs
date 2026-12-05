@@ -13,7 +13,7 @@ const context = vm.createContext({});
 vm.runInContext(source, context);
 vm.runInContext(journalSource, context);
 vm.runInContext(analyticsSource, context);
-const {readRoute, renderInvestments} = context.financeInvestments;
+const {readRoute, renderInvestments, visibleAccount} = context.financeInvestments;
 
 const price = (value, currency = "RUB") => ({value, currency});
 const point = "2026-05-01T12:15:00Z";
@@ -175,6 +175,13 @@ test("partial and stale states distinguish unavailable amounts and preserved tot
   assert.match(stale, /15:15/);
   const zero = render("#invest", {overview:{...overview, total:price("0")}});
   assert.match(zero, /0[^<]*₽/);
+});
+
+test("scope settings hide closed and unsupported accounts but keep active failures",()=>{
+  assert.equal(visibleAccount({state:"closed",status:"ACCOUNT_STATUS_CLOSED"},false),false);
+  assert.equal(visibleAccount({state:"unsupported",status:"ACCOUNT_STATUS_OPEN"},false),false);
+  assert.equal(visibleAccount({state:"unavailable",status:"ACCOUNT_STATUS_OPEN"},false),true);
+  assert.equal(visibleAccount({state:"closed",status:"ACCOUNT_STATUS_CLOSED"},true),true);
 });
 
 test("app opens a deep portfolio link while CSV polling leaves the investments view in place", async () => {

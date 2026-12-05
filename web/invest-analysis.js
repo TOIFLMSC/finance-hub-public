@@ -26,13 +26,13 @@ globalThis.financeInvestAnalysis = (() => {
     const tab = params.get("tab") || "";
     const rate = params.get("rate") || "";
     return {tab:Object.hasOwn(tabs,tab)?tab:"general", from:formDate(params.get("from"))||defaults.from,
-      to:formDate(params.get("to"))||defaults.to, asset:params.get("asset")||"",
+      to:formDate(params.get("to"))||defaults.to, asset:params.get("asset")||"",preset:params.get("preset")||"",
       rate:/^-?\d{1,3}(\.\d{1,4})?$/.test(rate)&&Number(rate)>-100&&Number(rate)<=100?rate:""};
   }
   function link(account, filters) {
     const path = "#invest/analytics"+(account?"/"+encodeURIComponent(account):"");
     const query = new URLSearchParams();
-    for (const key of ["tab","from","to","asset","rate"]) {
+    for (const key of ["tab","from","to","asset","rate","preset"]) {
       if (filters[key] && !(key==="tab" && filters[key]==="general")) query.set(key,filters[key]);
     }
     return path+(query.size?"?"+query:"");
@@ -67,7 +67,7 @@ globalThis.financeInvestAnalysis = (() => {
   function bars(rows,unit) {
     if(!rows.length) return hide("Нет подтверждённых наблюдений для этого разреза.");
     const max = Math.max(1,...rows.map(([,n])=>Math.abs(n||0)));
-    return `<ol class="lab-bars">${rows.map(([label,n])=>`<li><span>${escape(label)}</span>
+    return `<ol class="lab-bars">${rows.map(([label,n])=>`<li tabindex="0" data-invest-tip="${escape(label+" · "+(n==null?known(n):fmt(n,unit)))}"><span>${escape(label)}</span>
       ${n==null?`<small>${known(n)}</small>`:`<meter min="0" max="${max}" value="${Math.abs(n)}" aria-label="${escape(label)}"></meter>`}
       <strong>${valueCell(n,unit)}</strong></li>`).join("")}</ol>`;
   }
@@ -76,7 +76,8 @@ globalThis.financeInvestAnalysis = (() => {
     const ceiling=Math.max(1,...months.flatMap(([,values])=>values.map(value=>Math.abs(value??0))));
     return `<div class="lab-years" aria-hidden="true">${months.map(([label,values])=>`<div class="lab-month">
       <div>${values.map((value,i)=>value==null?'<span class="lab-month-gap"></span>':
-        `<span class="lab-month-bar lab-month-year-${i}" data-lab-offset="${Math.abs(value)/ceiling*100}"></span>`).join("")}</div>
+        `<span class="lab-month-bar lab-month-year-${i}" data-lab-offset="${Math.abs(value)/ceiling*100}"
+          data-invest-tip="${escape(`${label} ${years[i]} · ${fmt(value,unit)}`)}"></span>`).join("")}</div>
       <small>${label.slice(0,3)}.</small></div>`).join("")}</div><div class="lab-years-legend" aria-hidden="true">${years.map((year,i)=>
       `<span class="lab-month-year-${i}">${year}</span>`).join("")}</div>` +
       `<details><summary>Значения по месяцам</summary>${table([["month","Месяц"],...years.map(year=>[year,year])],
@@ -109,8 +110,9 @@ globalThis.financeInvestAnalysis = (() => {
       bonds:[["units","Количество"],["value","Стоимость"],["maturity","Погашение"],["effective","Эффективная доходность"]]}[s.generalMode];
     return kpis([["Текущая стоимость",fmt(total,"₽"),!snapshot.complete&&!filters.asset?"Оценены не все счета":
       snapshot.asOf?time.format(new Date(snapshot.asOf))+" МСК":"Нет снимка оценки"],
-      ["Себестоимость позиций",fmt(cost,"₽"),known(cost)],["Прибыль за период",fmt(filters.asset?null:data.returns.profit,"₽"),"Весь денежный контекст счёта"],
-      ["Годовой XIRR",fmt(filters.asset?null:data.returns.xirr.value,"%"),"С учётом внешних потоков"],
+      ["Себестоимость позиций",fmt(cost,"₽"),known(cost)],...(!filters.asset?[
+        ["Прибыль за период",fmt(data.returns.profit,"₽"),data.returns.profit==null?returnGap(data,data.returns.profitReason):"После вычета пополнений и выводов"],
+        ["Годовой XIRR",fmt(data.returns.xirr.value,"%"),data.returns.xirr.value==null?returnGap(data,data.returns.xirr.reason):"С учётом внешних потоков"]]:[]),
       ["Изменение за сессию",signed(daily,"₽"),"Брокерская оценка"],
       ["Регулярные выплаты",fmt(expected,"₽"),"Объявлено на ближайшие 12 месяцев"]])+
       heading("Остатки по валютам",`<details><summary>Показать денежные остатки</summary>${table([["currency","Валюта"],["value","Номинал"],["account","Счёт"]],
@@ -142,13 +144,15 @@ globalThis.financeInvestAnalysis = (() => {
       ? [...parts.slice(0,6),["Другие",parts.slice(6).reduce((sum,[,n])=>sum+Math.abs(n),0)]]
       : parts;
     let start=0;
-    const colors=slices.map(([,value],i)=>{
+    const tips=[];
+    const colors=slices.map(([label,value],i)=>{
       const stop=Math.min(100,start+Math.abs(value)/total*100);
       const slice=`${palette[i]} ${start}% ${stop}%`;
+      tips.push([stop,`${label} · ${fmt(value,"₽")} · ${fmt(Math.abs(value)/total*100,"%")}`]);
       start=stop;
       return slice;
     });
-    return `<div class="lab-concentration"><div class="lab-ring" aria-hidden="true" data-lab-ring="${colors.join(",")}"><span>${fmt(total,"₽")}<small>${escape(title)}</small></span></div>
+    return `<div class="lab-concentration"><div class="lab-ring" aria-hidden="true" data-lab-ring="${colors.join(",")}" data-invest-ring="${escape(JSON.stringify(tips))}"><span>${fmt(total,"₽")}<small>${escape(title)}</small></span></div>
       ${table([["group","Группа"],["amount","Сумма"],["share","Доля"]],
         rows.map(([label,n])=>[escape(label),fmt(n,"₽"),n==null?"—":fmt(Math.abs(n)/total*100,"%")]),title)}</div>`;
   }
@@ -183,9 +187,10 @@ globalThis.financeInvestAnalysis = (() => {
     const amounts = history.filter(row=>row.amount).map(row=>Number(row.amount.value));
     const earned=amounts.length ? amounts.reduce((a,b)=>a+b,0)
       : data.payouts?.postedCoverage==="complete"&&!history.some(row=>!row.amount)?0:null;
-    const payments = (data.activity?.upcoming||[]).filter(row=>(row.kind==="dividend"||row.kind==="coupon")
+    const announcements = (data.activity?.upcoming||[]).filter(row=>(row.kind==="dividend"||row.kind==="coupon")
       && (s.payout==="regular"||row.kind===s.payout) && (!filters.asset||row.instrument===filters.asset)
-      && row.snapshotEstimate?.currency===s.currency);
+      && (row.amount?.currency===s.currency||!row.amount));
+    const payments=announcements.filter(row=>row.snapshotEstimate?.currency===s.currency);
     const announced = knownSum(payments.map(row=>row.snapshotEstimate.value));
     const regular = payments.filter(regularAnnouncement);
     const announcedRegular=knownSum(regular.map(row=>row.snapshotEstimate.value));
@@ -197,8 +202,11 @@ globalThis.financeInvestAnalysis = (() => {
     const announcedRows = groupRows(quantities(payments.map(row=>[eligible(row),row.snapshotEstimate.value])));
     const paidByMonth = groupRows(quantities(history.map(row=>[row.date.slice(0,7),row.amount?.value]))).sort(([a],[b])=>a.localeCompare(b));
     const issuerCoverage=data.activity?.issuerCoverage;
+    const calendarNote=issuerCoverage?.checked===0?"Календарь ещё не загружен. Нажмите «Обновить данные».":
+      issuerCoverage?.checked<issuerCoverage?.total?"Календарь загружен частично.":"В выбранном разрезе нет оценённых объявлений.";
+    const incomeBasis = announcedRows.length ? announcedRows : groupRows(quantities(history.map(row=>[eligible(row),row.amount?.value])));
     const controls = toolbar(select("payout","Вид",{regular:"Дивиденды и купоны",dividend:"Дивиденды",coupon:"Купоны"},s.payout)+
-      select("currency","Валюта",Object.fromEntries(availableCurrencies.map(code=>[code,code])),s.currency)+
+      (availableCurrencies.length>1?select("currency","Валюта",Object.fromEntries(availableCurrencies.map(code=>[code,code])),s.currency):"")+
       select("groupIncome","Разрез",{asset:"По активам",sector:"По секторам"},s.groupIncome)+
       select("incomeMode","Показать",{amount:"Суммы",yield:"Доходность к стоимости"},s.incomeMode));
     const payoutUnit=s.currency==="RUB"?"₽":s.currency;
@@ -225,13 +233,19 @@ globalThis.financeInvestAnalysis = (() => {
     return controls+kpis([["Фактически получено",fmt(earned,payoutUnit),history.some(row=>!row.amount)||data.payouts?.postedCoverage!=="complete"?"Показаны известные зачисления":""],
       ["Оценка объявленных выплат",fmt(announced,payoutUnit),issuerCoverage?`Проверено ${issuerCoverage.checked} из ${issuerCoverage.total} инструментов`:"Календарь ещё не загружен"],
       ["К текущей стоимости",amountRatio(total),"Известные регулярные выплаты"],["К себестоимости",amountRatio(cost),"Только рублёвая база"]])+
-      `<div class="lab-pair">${heading("Доходность и размер выплат",s.incomeMode==="yield"?bars(rates,"%"):bars(announcedRows,payoutUnit))}
-      ${heading("Диверсификация дохода",s.currency==="RUB"?concentration(announcedRows,"известные объявления"):bars(announcedRows,payoutUnit))}</div>`+
+      `<div class="lab-pair">${heading("Доходность и размер выплат",s.incomeMode==="yield"?
+        (rates.some(([,value])=>value!=null)?bars(rates,"%"):hide(calendarNote)):
+        (announcedRows.length?bars(announcedRows,payoutUnit):aside("Зачисления за выбранный период")+bars(incomeBasis,payoutUnit)))}
+      ${heading("Диверсификация дохода",aside(announcedRows.length?"По объявленным выплатам":"По зачислениям за период")+
+        (s.currency==="RUB"?concentration(incomeBasis,"выплаты"):bars(incomeBasis,payoutUnit)))}</div>`+
       heading("Устойчивость дивидендов",aside("Оценка безопасности требует отдельного фундаментального рейтинга. В таблице доступны наблюдаемые выплаты и рост эмитента.")+
         table([["asset","Актив"],["growth","Среднегодовой рост"],["years","Подтверждённые годы"]],positions.filter(r=>r.kind==="share")
           .map(row=>[name(row),fmt(row.dividendGrowth?.value,"%"),row.dividendGrowth?`${row.dividendGrowth.from}–${row.dividendGrowth.to}`:"Нет полного периода"]),"Рост дивидендов эмитентов"))+
-      `<div class="lab-pair">${heading("Будущие выплаты",bars(groupRows(quantities(payments.map(row=>[row.date.slice(0,7),row.snapshotEstimate.value])))
-        .sort(([a],[b])=>a.localeCompare(b)),payoutUnit)+`<a href="#invest/payouts${filters.account?"/"+encodeURIComponent(filters.account):""}">Календарь выплат</a>`)}
+      `<div class="lab-pair">${heading("Будущие выплаты",(payments.length?bars(groupRows(quantities(payments.map(row=>[row.date.slice(0,7),row.snapshotEstimate.value])))
+        .sort(([a],[b])=>a.localeCompare(b)),payoutUnit):hide(calendarNote))+
+        (announcements.length?`<details><summary>Объявленные события</summary>${table([["asset","Бумага"],["date","Дата"],["each","На бумагу"],["amount","Оценка"]],
+          announcements.map(row=>[escape(eligible(row)),escape(row.date),fmt(row.amount?.value,payoutUnit),fmt(row.snapshotEstimate?.value,payoutUnit)]),"Объявленные события")}</details>`:"")+
+        `<a href="#invest/payouts${filters.account?"/"+encodeURIComponent(filters.account):""}">Календарь выплат</a>`)}
       ${heading("Полученные выплаты",bars(paidByMonth,payoutUnit))}</div>
       <div class="lab-pair">${heading("Зачисления по активам",bars(groupRows(quantities(history.map(row=>[eligible(row),row.amount?.value]))),payoutUnit))}
       ${heading("Выплаты год к году",filters.asset?aside("Годовую сводку можно открыть без фильтра по одному активу."):
@@ -258,15 +272,25 @@ globalThis.financeInvestAnalysis = (() => {
   const legends = (chart,s) => [s.assetLabel||(chart==="profit"?"Прибыль портфеля":"Портфель"),...benchmarkSymbols(s)];
   function chartScope(data,s,filters) {
     const asset=filters?.asset;
-    if(!asset)return [data,s];
-    const points=data.series.points.map(row=>({...row,value:row.value==null?null:row.positions?.[asset]??"0"}));
-    return [{...data,series:{...data.series,points}},{...s,benchmark:"none",assetLabel:data.instruments[asset]||"Выбранный актив"}];
+    if(asset){
+      const points=data.series.points.map(row=>({...row,value:!row.positions||Object.hasOwn(row.unpriced||{},asset)?null:row.positions[asset]??"0"}));
+      return [{...data,series:{...data.series,points}},{...s,benchmark:"none",assetLabel:data.instruments[asset]||"Выбранный актив"}];
+    }
+    if(data.series.points.some(row=>row.value!=null))return [data,s];
+    const paired=data.series.points.filter(row=>row.confirmedSubtotal!=null&&!Object.keys(row.unknownCash||{}).length
+      && Object.keys(row.positions||{}).length>0).map(row=>[row,JSON.stringify(Object.keys(row.unpriced||{}).sort())]);
+    const usage=quantities(paired.map(([,key])=>[key,1]));
+    const group=[...usage].sort(([first,a],[second,b])=>b.total-a.total||first.length-second.length)[0]?.[0];
+    if(!group)return [data,s];
+    const selected=new Map(paired.filter(([,key])=>key===group).map(([row])=>[row.date,row.confirmedSubtotal]));
+    const points=data.series.points.map(row=>({...row,value:selected.get(row.date)??null}));
+    return [{...data,series:{...data.series,points}},{...s,partialPrice:true,benchmark:"none",assetLabel:"Оценённая часть"}];
   }
   function lineBlock(chart,data,s) {
     const points=charts[chart](data,s)[0];
-    if (!points.some(row=>row.value!=null)) return hide("Нет подтверждённого ряда за выбранный период.");
+    if (!points.some(row=>row.value!=null)) return hide(returnGap(data,"incomplete_valuation"));
     const names=legends(chart,s);
-    return `<figure class="lab-figure"><canvas width="1080" height="268" data-analysis-line="${chart}" aria-label="${escape(names.join(", "))}"></canvas>
+    return `<figure class="lab-figure"><canvas width="1080" height="268" role="img" data-analysis-line="${chart}" aria-label="${escape(names.join(", "))}"></canvas>
       <figcaption>${names.map((name,i)=>`<span class="lab-series-${i}">${escape(name)}</span>`).join("")}</figcaption>
       <label>Дата графика <input id="lab-point-${chart}" type="range" min="0" max="${Math.max(0,points.length-1)}" value="${Math.max(0,points.length-1)}"></label>
       <output for="lab-point-${chart}"></output></figure>`;
@@ -281,14 +305,18 @@ globalThis.financeInvestAnalysis = (() => {
     const monthly=data.growth.monthly.map(row=>[row.month,row[s.growthUnit==="percent"?"percent":"value"]]);
     const current = data.assetGrowth||[];
     const rankingKey=s.growthUnit==="percent"?"percent":"value";
-    const sources = s.benchmark==="both"?["IMOEX","MCFTR"]:[s.benchmark];
-    const benchmarkStatus = sources.filter(code=>data.benchmarks?.[code]?.reason).join(", ");
-    return heading("Стоимость портфеля",toolbar(select("benchmark","Сравнение",{both:"IMOEX и MCFTR",IMOEX:"IMOEX",MCFTR:"MCFTR",none:"Только портфель"},s.benchmark))+
-      lineBlock("price",data,s)+(benchmarkStatus?aside(`У ${benchmarkStatus} есть пропуски данных или дат пополнений.`):"")+
-      aside("Бенчмарки моделируют те же внешние денежные потоки в рублях."))+
+    const benchmarkStatus=benchmarkSymbols(s).map(code=>data.benchmarks?.[code]?.reason?
+      `${code} · ${reason(data.benchmarks[code].reason)}`:"").filter(Boolean);
+    const [chartData,chartOptions]=chartScope(data,s,filters);
+    const missing=Object.keys(data.series.points.at(-1)?.unpriced||{}).map(key=>data.instruments[key]||"Бумага без котировки");
+    const priceStatus=chartOptions.partialPrice?aside("На графике показан сопоставимый подытог по оценённым позициям и деньгам. Полная оценка в выбранном периоде недоступна.")+
+      (missing.length?aside(`На конец периода без оценки: ${missing.join(", ")}.`):""):"";
+    return heading("Стоимость портфеля",(chartOptions.partialPrice?"":toolbar(select("benchmark","Сравнение",{both:"IMOEX и MCFTR",IMOEX:"IMOEX",MCFTR:"MCFTR",none:"Только портфель"},s.benchmark)))+
+      priceStatus+lineBlock("price",chartData,chartOptions)+benchmarkStatus.map(aside).join("")+
+      (chartOptions.partialPrice?"":aside("Бенчмарки моделируют те же внешние денежные потоки в рублях.")))+
       heading("Прибыль портфеля",lineBlock("profit",data,s)+aside("Прибыль портфеля и индексов сопоставляется с момента их первой общей оценки при выбранном сравнении. Чистые внешние потоки вычитаются."))+
       heading("Динамика прибыли по месяцам",toolbar(select("growthUnit","Единица",{percent:"Проценты",value:"Рубли"},s.growthUnit))+
-        bars(monthly,s.growthUnit==="percent"?"%":"₽"))+
+        (monthly.some(([,amount])=>amount!=null)?bars(monthly,s.growthUnit==="percent"?"%":"₽"):hide(returnGap(data,"incomplete_valuation"))))+
       heading("Прибыльность активов",bars([...current].sort((a,b)=>(b[rankingKey]??-Infinity)-(a[rankingKey]??-Infinity))
         .map(row=>[data.instruments[row.key]||row.key,row[rankingKey]]),rankingKey==="percent"?"%":"₽")+
         aside("Оценки, сделки и зачисления известного актива. Процент рассчитан к оценке на начало и сумме покупок. Общие расходы портфеля отдельно."));
@@ -299,7 +327,26 @@ globalThis.financeInvestAnalysis = (() => {
     no_volatility:"Нулевая волатильность",no_index_volatility:"Нет изменчивости индекса",no_downside:"Нет отрицательных отклонений",
     cash_flow_boundary_unknown:"Нет оценок на границах внешних потоков",incomplete_valuation:"История оценок неполная",
     nonpositive_opening:"Нет положительной базы на начало интервала",
+    journal_coverage_missing:"Нужна подтверждённая история операций. Откройте журнал и загрузите операции",
+    currency_trade_unverified:"Не определена вторая валюта в сделке", unsupported_trade_units:"В журнале есть неподдерживаемый тип сделки",
+    missing_quote:"Не хватает цены закрытия по одной из позиций",missing_bond_terms:"Не хватает номинала или НКД облигаций",
+    unclassified_operation:"В журнале есть операция с неподтверждённым влиянием на баланс",missing_fx:"Не хватает подтверждённого курса валюты",
+    unverified_flow:"Не подтверждены все пополнения, выводы или переводы по счёту",no_account_in_period:"Счёт ещё не был открыт или уже был закрыт",
+    benchmark_index_unavailable:"Нет котировок индекса в этом периоде",benchmark_portfolio_unavailable:"Для сравнения пока нет оценки портфеля",
+    benchmark_no_overlap:"Нет общей даты с оценкой портфеля",benchmark_flow_unpriced:"Нет цены индекса на дату денежного потока",
+    rate_limit:"Т‑Инвестиции ограничили частоту запросов",broker_pause_active:"Пауза из-за лимита Т‑Инвестиций",
+    reference_unavailable:"Не ответил справочный источник",reference_schema_unavailable:"Справочный источник вернул неожиданный формат",
+    reference_calendar_partial:"Мосбиржа подтвердила расписание только для части дней",reference_period_empty:"Справочник не вернул наблюдений за период",
+    unavailable:"Источник не предоставил часть данных",timeout:"Истекло время ответа источника",disconnected:"Подключите ключ Т‑Инвестиций",
+    no_root:"Для этих денежных потоков XIRR не имеет решения",multiple_roots:"Для этих денежных потоков у XIRR несколько решений",
   })[code]||"Расчёт не подтверждён";
+  function returnGap(data,code) {
+    if(code&&code!=="incomplete_valuation")return reason(code);
+    const endpoints=[data.series?.opening?.reason,data.series?.points?.at(-1)?.reason];
+    const gaps=endpoints.filter(Boolean);
+    if(!gaps.length)return reason("incomplete_valuation");
+    return [...new Set(gaps.map(reason))].join(". ");
+  }
   function metrics(data,filters) {
     if(filters.asset) return hide("Эти метрики сравнивают весь выбранный портфель с рынком.");
     const shares=data.holdings.positions.filter(row=>row.kind==="share"&&row.value>0);
@@ -362,43 +409,72 @@ globalThis.financeInvestAnalysis = (() => {
   }
 
   const views = {general:(data,filters,s,accounts)=>general(data,accounts,filters,s),diversity,income,growth,metrics,bonds};
-  const refreshNotes = {loading:"Обновляем данные аналитики…",ready:"Данные обновлены",partial:"Часть источников недоступна",
-    error:"Данные не обновились",busy:"Очередь обновления занята"};
-  const presets = {week:"7 дней",month:"1 месяц",quarter:"3 месяца",half:"6 месяцев",ytd:"С начала года",year:"1 год",five:"5 лет",all:"Доступная история"};
+  const phaseNames={payouts:"Календарь выплат",history:"Котировки и история",profiles:"Метрики и справочник"};
+  const presets = {current:"Текущий месяц",week:"7 дней",month:"1 месяц",quarter:"3 месяца",half:"6 месяцев",ytd:"С начала года",year:"1 год",five:"5 лет",all:"Доступная история"};
+  function assetChoices(data,tab) {
+    if(tab==="metrics")return {};
+    const current=(data?.holdings?.positions||[]).filter(row=>tab!=="bonds"||row.kind==="bond").map(row=>[row.key,row.label]);
+    const historical=tab==="bonds"?[]:(data?.assetGrowth||[]).map(row=>[row.key,data.instruments?.[row.key]||row.key]);
+    return Object.fromEntries([...historical,...current]);
+  }
+  const validAsset = (data,filters) => Object.hasOwn(assetChoices(data,filters.tab),filters.asset) ? filters.asset : "";
+  function statusText(refresh) {
+    if(!refresh||refresh.state==="idle")return "";
+    if(refresh.state==="loading"){
+      const stage=phaseNames[refresh.phase]||"Проверяем доступ к Т‑Инвестициям";
+      if(refresh.retryAt)return `${stage} · Пауза до ${time.format(new Date(refresh.retryAt))} МСК. Обновление продолжится автоматически.`;
+      return `${stage} · ${refresh.total?`${refresh.done} из ${refresh.total}`:"загрузка…"}`;
+    }
+    if(refresh.state==="ready")return "Данные обновлены";
+    if(refresh.state==="busy")return "Другое обновление уже запущено";
+    const problems=Object.entries(refresh.phases||{}).filter(([,state])=>state.reason)
+      .map(([phase,state])=>`${phaseNames[phase]} · ${[...new Set((state.failures||[state.reason]).map(reason))].join(", ")}`);
+    return [refresh.state==="partial"?"Часть данных обновлена":"Обновление прервано",...(problems.length?problems:[reason(refresh.reason)])].join(". ");
+  }
   function render(state) {
     const {route,analysisFilters,overview,analytics:data,analyticsError}=state;
     const accounts=overview?.accounts||[];
     const scope=route.account||"";
-    const filters={...analysisFilters,account:scope};
+    const filters={...analysisFilters,account:scope,asset:validAsset(data,analysisFilters)};
     const s={...options,...state.analysisOptions};
-    const assets=Object.fromEntries([...(data?.assetGrowth||[]).map(row=>[row.key,data.instruments?.[row.key]||row.key]),
-      ...(data?.holdings?.positions||[]).map(row=>[row.key,row.label])]);
-    if(filters.asset&&!Object.hasOwn(assets,filters.asset)) assets[filters.asset]="Выбранный актив";
+    const assets=assetChoices(data,filters.tab);
     const refresh=data?.refresh;
+    const notice=analyticsError||statusText(refresh);
+    const preset=Object.hasOwn(presets,filters.preset)?filters.preset:
+      filters.preset==="custom"?"custom":locationDefaultPeriod(filters);
     return `<div class="lab-workspace"><div class="invest-title home-route-controls"><h1>Аналитика</h1>
       <button class="light" type="button" id="home-hide-money" aria-pressed="${Boolean(state.homePrefs?.masked)}">${state.homePrefs?.masked?"Показать суммы":"Скрыть суммы"}</button></div>
       <nav class="lab-tabs" aria-label="Разделы аналитики">${Object.entries(tabs).map(([tab,title])=>
-        `<a href="${escape(link(scope,{...filters,tab}))}"${tab===filters.tab?' aria-current="page"':""}>${title}</a>`).join("")}</nav>
-      <form class="lab-tools lab-filters" id="lab-filters">
+        `<a href="${escape(link(scope,{...filters,tab,asset:validAsset(data,{...filters,tab})}))}"${tab===filters.tab?' aria-current="page"':""}>${title}</a>`).join("")}</nav>
+      <div class="lab-tools lab-filters">
         ${select("account","Портфель",Object.fromEntries([["","Все портфели"],...accounts.map(a=>[a.id,a.name])]),scope,"data-lab-route")}
-        ${select("asset","Инструмент",{"":"Все инструменты",...assets},filters.asset,"data-lab-route")}
+        ${select("preset","Период",{range:"Выбранный диапазон",...presets,custom:"Свой период…"},preset,"data-lab-preset")}
+        ${Object.keys(assets).length?select("asset","Инструмент",{"":"Все инструменты",...assets},filters.asset,"data-lab-route"):""}
+        <button type="button" class="light" id="invest-analytics-refresh"${refresh?.state==="loading"?" disabled":""}>Обновить данные</button>
+      </div>
+      ${preset==="custom"?`<form class="lab-tools" id="lab-filters">
         <label>С <input id="lab-from" type="date" name="from" value="${escape(filters.from)}" required></label>
         <label>По <input id="lab-to" type="date" name="to" value="${escape(filters.to)}" required></label>
         <button type="submit" class="light">Применить</button>
-      </form>
-      ${toolbar(select("preset","Быстрый период",{custom:"Выбрать период",...presets},"custom","data-lab-preset")+
-        `<button type="button" class="light" id="invest-analytics-refresh"${refresh?.state==="loading"?" disabled":""}>Обновить данные</button>
-        <a href="#invest/operations${scope?"/"+encodeURIComponent(scope):""}">Журнал операций</a>`)}
-      ${analyticsError||refreshNotes[refresh?.state]?`<p class="note" role="status">${escape(analyticsError||refreshNotes[refresh.state])}</p>`:""}
+      </form>`:""}
+      <p class="note lab-context">История ${escape(filters.from)} — ${escape(filters.to)} ·
+        <a href="#invest/operations${scope?"/"+encodeURIComponent(scope):""}">Журнал операций</a></p>
+      ${data?.holdings&&filters.tab!=="metrics"&&analysisFilters.asset&&!filters.asset?aside("Инструмент недоступен в этой выборке."):""}
+      ${notice?`<p class="note" role="status">${escape(notice)}</p>`:""}
       ${state.homePrefs?.masked ? aside("Суммы и графики скрыты.") : data?.holdings ? views[filters.tab](data,filters,s,accounts) :
         !analyticsError ? '<p class="note" role="status">Читаем локальные данные…</p>' : ""}</div>`;
   }
 
+  function locationDefaultPeriod(filters) {
+    return filters.from===filters.to?.slice(0,7)+"-01"?"current":"range";
+  }
+
   function period(name, today, accounts) {
-    const last = new Date(today.getTime()-86400000);
+    const last = new Date(today.getTime()-21*3600000);
     const lastDate = last.toISOString().slice(0,10);
     const start = new Date(last);
-    if(name==="ytd") start.setUTCMonth(0,1);
+    if(name==="current")start.setUTCDate(1);
+    else if(name==="ytd") start.setUTCMonth(0,1);
     else if(name==="all"){
       const active = accounts.map(a=>formDate(a.openedAt?.slice(0,10))).filter(Boolean).sort();
       start.setUTCDate(start.getUTCDate()-1829);
@@ -424,7 +500,7 @@ globalThis.financeInvestAnalysis = (() => {
     for(const marker of view.querySelectorAll("[data-lab-offset]")){
       marker.style.setProperty("--lab-offset",`${Number(marker.dataset.labOffset)}%`);
     }
-    const [scoped,s]=chartScope(data,{...options,...settings},filters);
+    const [scoped,s]=chartScope(data,{...options,...settings},filters?{...filters,asset:validAsset(data,filters)}:filters);
     for(const canvas of view.querySelectorAll("[data-analysis-line]")){
       const kind=canvas.dataset.analysisLine, names=legends(kind,s);
       const lines=charts[kind](scoped,s);
@@ -469,12 +545,17 @@ globalThis.financeInvestAnalysis = (() => {
         ctx.fillText(dates[0],88,252);
         ctx.fillText(dates.at(-1),980,252);
       }
-      canvas.addEventListener("pointermove",event=>{
+      function reveal(event){
+        if(event.type==="pointermove"&&event.pointerType==="touch")return;
         const rect=canvas.getBoundingClientRect();
         const sample=(event.clientX-rect.left)*canvas.width/rect.width;
-        slider.value=Math.max(0,Math.min(dates.length-1,Math.round((sample-88)*(dates.length-1)/966)));
-        update();
-      });
+        const next=Math.max(0,Math.min(dates.length-1,Math.round((sample-88)*(dates.length-1)/966)));
+        if(next!==Number(slider.value)){slider.value=next;update();}
+        globalThis.financeInvestChartDetails?.show(canvas,output.textContent,event);
+      }
+      canvas.addEventListener("pointermove",reveal);
+      canvas.addEventListener("click",reveal);
+      canvas.addEventListener("pointerleave",()=>globalThis.financeInvestChartDetails?.show(canvas,""));
       slider.value=selected;
       slider.addEventListener("input",update);
       update();
