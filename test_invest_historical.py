@@ -62,9 +62,11 @@ class HistoricalEndpointsTests(unittest.TestCase):
         ])
         scoped = self.analytics.read("active", "2026-06-02", "2026-06-05", workspace=True)
         self.assertIsNone(scoped["returns"]["profit"])
-        self.assertEqual(scoped["returnsWithoutPosition"]["instrument"], "asset")
-        self.assertEqual(scoped["returnsWithoutPosition"]["profit"], "15")
-        self.assertIsNotNone(scoped["returnsWithoutPosition"]["xirr"]["value"])
+        reduced = scoped["returnsWithoutPositions"]
+        self.assertEqual([row["instrument"] for row in reduced["positions"]], ["asset"])
+        self.assertEqual(reduced["positions"][0]["missingDates"], ["2026-06-01", "2026-06-05"])
+        self.assertEqual(reduced["profit"], "15")
+        self.assertIsNotNone(reduced["xirr"]["value"])
         self.assertEqual(scoped["flows"], [{"date":"2026-06-03", "amount":"100"}])
         self.assertEqual(scoped["series"]["points"][-1]["unpriced"], {"asset":"missing_quote"})
 
@@ -75,7 +77,28 @@ class HistoricalEndpointsTests(unittest.TestCase):
             operation("income", kind="OPERATION_TYPE_DIVIDEND", payment="15", timestamp="2026-06-03T10:01:00Z"),
         ])
         scoped = self.analytics.read("active", "2026-06-02", "2026-06-05", workspace=True)
-        self.assertIsNone(scoped["returnsWithoutPosition"])
+        reduced = scoped["returnsWithoutPositions"]
+        self.assertIsNone(reduced["profit"])
+        self.assertEqual(reduced["reason"], "unpriced_position_activity")
+
+    def test_workspace_excludes_multiple_positions_from_both_endpoints(self):
+        self.add_operations("active", END, [
+            operation("cash", kind="OPERATION_TYPE_INPUT", payment="1000", timestamp="2026-06-01T10:00:00Z"),
+            operation("buy", timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
+            operation("buy-other", timestamp="2026-06-01T10:02:00Z")
+            | {"quantityDone":"1", "instrumentUid":"other", "name":"Legacy security", "ticker":"LEGACY"},
+        ])
+        # The first asset has a price only at the end, while the second has no price at either endpoint.
+        self.quote("2026-06-05", "150")
+        scoped = self.analytics.read("active", "2026-06-02", "2026-06-05", workspace=True)
+        reduced = scoped["returnsWithoutPositions"]
+        self.assertEqual([row["missingDates"] for row in reduced["positions"]],
+                         [["2026-06-01"], ["2026-06-01", "2026-06-05"]])
+        self.assertEqual(reduced["positions"][1]["name"], "Legacy security")
+        self.assertEqual(reduced["positions"][1]["ticker"], "LEGACY")
+        self.assertEqual(reduced["profit"], "0")
+        self.assertIsNone(scoped["returns"]["profit"])
+        self.assertEqual(scoped["series"]["points"][-1]["positions"]["asset"], "150")
 
     def seed_transfer(self, *, same_time=False):
         existing = [

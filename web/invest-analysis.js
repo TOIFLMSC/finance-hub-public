@@ -27,13 +27,12 @@ globalThis.financeInvestAnalysis = (() => {
     const rate = params.get("rate") || "";
     return {tab:Object.hasOwn(tabs,tab)?tab:"general", from:formDate(params.get("from"))||defaults.from,
       to:formDate(params.get("to"))||defaults.to, asset:params.get("asset")||"",preset:params.get("preset")||"",
-      without:params.get("without")||"",
       rate:/^-?\d{1,3}(\.\d{1,4})?$/.test(rate)&&Number(rate)>-100&&Number(rate)<=100?rate:""};
   }
   function link(account, filters) {
     const path = "#invest/analytics"+(account?"/"+encodeURIComponent(account):"");
     const query = new URLSearchParams();
-    for (const key of ["tab","from","to","asset","rate","preset","without"]) {
+    for (const key of ["tab","from","to","asset","rate","preset"]) {
       if (filters[key] && !(key==="tab" && filters[key]==="general")) query.set(key,filters[key]);
     }
     return path+(query.size?"?"+query:"");
@@ -87,9 +86,9 @@ globalThis.financeInvestAnalysis = (() => {
 
   function general(data, accounts, filters, s) {
     const snapshot=data.holdings;
-    const position = reducedReturns(data,filters);
-    const returns = position || data.returns;
-    const returnLabel = position ? ` без ${positionLabel(data,position)}` : "";
+    const partial = filters.returnCoverage?.profit != null ? filters.returnCoverage : null;
+    const returns = partial || data.returns;
+    const returnLabel = partial ? exclusionLabel(partial) : "";
     const live = snapshot.positions.filter(row=>!filters.asset || row.key===filters.asset);
     const realized = quantities((data.realized||[]).map(row=>[row.instrument,row.value]));
     const sold = snapshot.complete && s.showSold ? (data.assetGrowth||[]).filter(row=>row.closed).map(row=>row.key)
@@ -116,10 +115,11 @@ globalThis.financeInvestAnalysis = (() => {
       snapshot.asOf?time.format(new Date(snapshot.asOf))+" МСК":"Нет снимка оценки"],
       ["Себестоимость позиций",fmt(cost,"₽"),known(cost)],...(!filters.asset?[
         ["Прибыль за период"+returnLabel,fmt(returns.profit,"₽"),returns.profit==null?returnGap(data,returns.profitReason):"После вычета пополнений и выводов"],
-        ["Годовой XIRR"+returnLabel,position?reducedPercentage(returns.xirr.value):fmt(returns.xirr.value,"%"),
+        ["Годовой XIRR"+returnLabel,partial?reducedPercentage(returns.xirr.value):fmt(returns.xirr.value,"%"),
           returns.xirr.value==null?returnGap(data,returns.xirr.reason):"С учётом внешних потоков"]]:[]),
       ["Изменение за сессию",signed(daily,"₽"),"Брокерская оценка"],
       ["Регулярные выплаты",fmt(expected,"₽"),"Объявлено на ближайшие 12 месяцев"]])+
+      returnsDisclosure(data,filters.returnCoverage)+
       heading("Остатки по валютам",`<details><summary>Показать денежные остатки</summary>${table([["currency","Валюта"],["value","Номинал"],["account","Счёт"]],
         snapshot.cash.map(row=>[escape(row.currency),fmt(row.value),escape(accounts.find(a=>a.id===row.account)?.name)]),"Остатки по валютам")}</details>`)+
       heading("Мои активы",toolbar(`<label>Поиск<input id="lab-search" data-lab="search" value="${escape(s.search)}"></label>`+
@@ -337,6 +337,8 @@ globalThis.financeInvestAnalysis = (() => {
     missing_quote:"Не хватает цены закрытия по одной из позиций",missing_bond_terms:"Не хватает номинала или НКД облигаций",
     unclassified_operation:"В журнале есть операция с неподтверждённым влиянием на баланс",missing_fx:"Не хватает подтверждённого курса валюты",
     unverified_flow:"Не подтверждены все пополнения, выводы или переводы по счёту",no_account_in_period:"Счёт ещё не был открыт или уже был закрыт",
+    unpriced_position_other_gaps:"Для пересчёта нужна подтверждённая оценка остальных активов и остатков",
+    unpriced_position_activity:"Для пересчёта нужно подтвердить движение этих бумаг и связанные выплаты за период",
     benchmark_index_unavailable:"Нет котировок индекса в этом периоде",benchmark_portfolio_unavailable:"Для сравнения пока нет оценки портфеля",
     benchmark_no_overlap:"Нет общей даты с оценкой портфеля",benchmark_flow_unpriced:"Нет цены индекса на дату денежного потока",
     rate_limit:"Т‑Инвестиции ограничили частоту запросов",broker_pause_active:"Пауза из-за лимита Т‑Инвестиций",
@@ -353,8 +355,8 @@ globalThis.financeInvestAnalysis = (() => {
     return [...new Set(gaps.map(reason))].join(". ");
   }
   function metrics(data,filters) {
-    const position = reducedReturns(data,filters);
-    const xirr = position?.xirr || data.returns.xirr;
+    const partial = filters.returnCoverage?.profit != null ? filters.returnCoverage : null;
+    const xirr = partial?.xirr || data.returns.xirr;
     if(filters.asset) return hide("Эти метрики сравнивают весь выбранный портфель с рынком.");
     const shares=data.holdings.positions.filter(row=>row.kind==="share"&&row.value>0);
     const covered=shares.filter(row=>Number(row.pe)>0);
@@ -367,9 +369,10 @@ globalThis.financeInvestAnalysis = (() => {
     const row = (label,tag,unit)=>[label,fmt(tag?.value,unit),tag?.value==null?reason(tag?.reason):""];
     return heading("Доходность и оценка",kpis([[exact?.value!=null?"TWR":"Оценочный TWR",fmt(twr?.value,"%"),
       twr?.value==null?reason(twr?.reason):exact?.value!=null?"За выбранный период":"Внешние потоки отнесены к закрытию дня"],
-      [position?`XIRR без ${positionLabel(data,position)}`:"XIRR",position?reducedPercentage(xirr.value):fmt(xirr.value,"%"),
+      ["XIRR"+(partial?exclusionLabel(partial):""),partial?reducedPercentage(xirr.value):fmt(xirr.value,"%"),
         xirr.value==null?returnGap(data,xirr.reason):"Годовая денежно-взвешенная доходность"],["P/E акций",fmt(weighted,"×"),
-        total>0?fmt((peBase||0)/total*100,"%")+" стоимости оценённых акций охвачено":"Нет оценённых акций"]]))+
+        total>0?fmt((peBase||0)/total*100,"%")+" стоимости оценённых акций охвачено":"Нет оценённых акций"]])+
+      returnsDisclosure(data,filters.returnCoverage))+
       heading("Доходность с учётом риска",`<form class="lab-tools" id="lab-risk-form"><label>Безрисковая ставка, % годовых
         <input type="number" min="-99.99" max="100" step=".01" name="rate" value="${escape(filters.rate)}"></label>
         <button type="submit" class="light">Применить ставку</button></form>`+
@@ -417,20 +420,26 @@ globalThis.financeInvestAnalysis = (() => {
   }
 
   const views = {general:(data,filters,s,accounts)=>general(data,accounts,filters,s),diversity,income,growth,metrics,bonds};
-  const positionLabel = (data,position)=>data.instruments[position.instrument]||"позиции без котировки";
-  const reducedReturns = (data,filters)=>data.returnsWithoutPosition?.instrument===filters.without ? data.returnsWithoutPosition : null;
+  const exclusionLabel = partial=>partial.positions.length===1?" · без 1 позиции":` · без ${partial.positions.length} позиций`;
   const precisePercentage = new Intl.NumberFormat("ru-RU",{maximumFractionDigits:5});
   const reducedPercentage = val=>val==null?"—":precisePercentage.format(Number(val))+" %";
-  function returnsToggle(data,filters) {
-    const position=data?.returnsWithoutPosition;
-    if(!position||filters.asset||!["general","metrics"].includes(filters.tab))return "";
-    const active=Boolean(reducedReturns(data,filters));
-    const label=positionLabel(data,position);
-    const href=link(filters.account,{...filters,without:active?"":position.instrument});
-    return `<p class="note lab-context"><span role="status">${active?`Прибыль и XIRR рассчитаны без «${escape(label)}».`:
-      `Для «${escape(label)}» нет котировки. Позиция остаётся в портфеле.`}</span>
-      <a href="${escape(href)}" id="lab-returns-coverage">${active?"Вернуть полный расчёт":
-        `Показать прибыль и XIRR без «${escape(label)}»`}</a></p>`;
+  function returnsDisclosure(data,coverage) {
+    if(!coverage?.positions.length)return "";
+    const applied=coverage.profit!=null;
+    const currentLabels=new Map(data.holdings.positions.map(row=>[row.key,row.label]));
+    const items=coverage.positions.map(row=>{
+      const label=currentLabels.get(row.instrument)||data.instruments?.[row.instrument];
+      const title=row.name||row.ticker||row.isin||(label!==row.instrument&&label);
+      const identifiers=[...new Set([row.ticker,row.isin].filter(value=>value&&value!==title))].join(" · ");
+      const dates=row.missingDates.map(day=>day.split("-").reverse().join(".")).join(", ");
+      return `<li><strong>${escape(title||"Бумага без названия")}</strong>${identifiers||!title
+        ?` <small>${escape(identifiers||row.instrument)}</small>`:""}
+        <div class="lab-note">Нет подтверждённой цены закрытия на ${escape(dates)}</div></li>`;
+    }).join("");
+    return `<details class="lab-return-details" id="lab-return-details">
+      <summary id="lab-return-details-summary">${applied?"Какие бумаги исключены":"У каких бумаг нет котировок"} (${coverage.positions.length})</summary>
+      ${aside(applied?"Исключение действует для прибыли и XIRR за выбранный период.":reason(coverage.reason))}
+      <ul>${items}</ul></details>`;
   }
   const phaseNames={payouts:"Календарь выплат",history:"Котировки и история",profiles:"Метрики и справочник"};
   const presets = {current:"Текущий месяц",week:"7 дней",month:"1 месяц",quarter:"3 месяца",half:"6 месяцев",ytd:"С начала года",year:"1 год",five:"5 лет",all:"Доступная история"};
@@ -459,6 +468,7 @@ globalThis.financeInvestAnalysis = (() => {
     const accounts=overview?.accounts||[];
     const scope=route.account||"";
     const filters={...analysisFilters,account:scope,asset:validAsset(data,analysisFilters)};
+    if(state.homePrefs?.excludeUnpricedReturns&&!filters.asset)filters.returnCoverage=data?.returnsWithoutPositions;
     const s={...options,...state.analysisOptions};
     const assets=assetChoices(data,filters.tab);
     const refresh=data?.refresh;
@@ -484,7 +494,6 @@ globalThis.financeInvestAnalysis = (() => {
         <a href="#invest/operations${scope?"/"+encodeURIComponent(scope):""}">Журнал операций</a></p>
       ${data?.holdings&&filters.tab!=="metrics"&&analysisFilters.asset&&!filters.asset?aside("Инструмент недоступен в этой выборке."):""}
       ${notice?`<p class="note" role="status">${escape(notice)}</p>`:""}
-      ${state.homePrefs?.masked?"":returnsToggle(data,filters)}
       ${state.homePrefs?.masked ? aside("Суммы и графики скрыты.") : data?.holdings ? views[filters.tab](data,filters,s,accounts) :
         !analyticsError ? '<p class="note" role="status">Читаем локальные данные…</p>' : ""}</div>`;
   }

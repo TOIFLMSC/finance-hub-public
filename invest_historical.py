@@ -62,7 +62,7 @@ class InvestHistorical:
                 comparison["growth"]["profit"].insert(0,{"date":samples[0]["date"],"value":"0"})
             benchmarks[symbol] = comparison
         return legacy | {"growth":growth_rows(points,flows),
-                         "returnsWithoutPosition":returns_without_position(points, flows, state["days"],
+                         "returnsWithoutPositions":returns_without_positions(points, flows, state["days"],
                              data["operations"], observations["metadata"], scope),
                          "assetGrowth":asset_results(data["operations"],points,observations,scope,first,last,
                                                      paired_iis_transfers=state["pairedIisTransfers"]),
@@ -269,33 +269,60 @@ def dates(first, last):
     return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
 
 
-def returns_without_position(points, flows, days, operations, metadata, scope):
+def returns_without_positions(points, flows, days, operations, metadata, scope):
     opening, closing = points[0], points[-1]
-    missing = opening.get("unpriced", {})
-    if (len(missing) != 1 or closing.get("unpriced") != missing
-            or next(iter(missing.values())) != "missing_quote"
-            or any(point.get("unknownCash") or point.get("confirmedSubtotal") is None for point in (opening, closing))):
+    endpoints = (opening, closing)
+    missing_dates = defaultdict(list)
+    for point in endpoints:
+        for instrument, gap in point.get("unpriced", {}).items():
+            if gap == "missing_quote":
+                missing_dates[instrument].append(point["date"])
+    if not missing_dates:
         return None
-    instrument = next(iter(missing))
-    units = days[opening["date"]].get("holdings", {}).get(instrument)
-    if not units or any(days[point["date"]].get("holdings", {}).get(instrument) != units for point in points):
-        return None
-    aliases = {instrument}
-    if figi := metadata.get(instrument, {}).get("figi"):
-        aliases.add(figi)
-    aliases.update(row["figi"] for row in operations if uid(row) == instrument and row.get("figi"))
+    journal_labels = defaultdict(dict)
+    for row in operations:
+        instrument = uid(row)
+        if instrument in missing_dates and scope in ("all", None, row["account"]) and row["state"] == EXECUTED:
+            journal_labels[instrument].update({key:row[key] for key in ("name", "ticker") if row.get(key)})
+    positions = []
+    for instrument, missing in sorted(missing_dates.items()):
+        info = metadata.get(instrument, {})
+        positions.append({"instrument":instrument, "name":info.get("name") or journal_labels[instrument].get("name"),
+                          "ticker":info.get("ticker") or journal_labels[instrument].get("ticker"),
+                          "isin":info.get("isin"), "missingDates":missing})
+    coverage = {"positions":positions, "profit":None}
+    if any(point.get("unknownCash")
+           or any(gap != "missing_quote" for gap in point.get("unpriced", {}).values())
+           or point.get("confirmedSubtotal", point["value"]) is None for point in endpoints):
+        return coverage | {"reason":"unpriced_position_other_gaps"}
+
+    units = {instrument:days[opening["date"]].get("holdings", {}).get(instrument) for instrument in missing_dates}
+    if not all(units.values()) or any(
+        days[point["date"]].get("holdings", {}).get(instrument) != quantity
+        for point in points for instrument, quantity in units.items()
+    ):
+        return coverage | {"reason":"unpriced_position_activity"}
+
+    aliases = set(missing_dates)
+    aliases.update(figi for instrument in missing_dates if (figi := metadata.get(instrument, {}).get("figi")))
+    aliases.update(row["figi"] for row in operations if uid(row) in missing_dates and row.get("figi"))
     related = {row["key"] for row in operations if uid(row) in aliases or row.get("figi") in aliases}
     if any(row["state"] == EXECUTED and scope in (None, "all", row["account"])
            and opening["date"] < calendar_date(row["date"]) <= closing["date"]
            and (row["key"] in related or row.get("feeParentKey") in related
                 or row["type"] in POSITION_PAYMENTS and not uid(row))
            for row in operations):
-        return None
-    endpoints = [point | {"value": point["confirmedSubtotal"]} for point in (opening, closing)]
-    result = calculate_returns({"points": endpoints}, flows)
+        return coverage | {"reason":"unpriced_position_activity"}
+    reduced = []
+    for point in endpoints:
+        subtotal = Decimal(point.get("confirmedSubtotal", point["value"]))
+        # A paper priced at only one boundary must also be removed from that boundary.
+        omitted = sum((Decimal(point["positions"].get(instrument, "0")) for instrument in missing_dates), ZERO)
+        reduced.append({"date":point["date"], "value":decimal_text(subtotal - omitted)})
+    result = calculate_returns({"points": reduced}, flows)
     if result["profit"] is None:
-        return None
-    return {"instrument": instrument, "profit": result["profit"], "xirr": result["xirr"]}
+        return coverage | {"reason":result["profitReason"]}
+    return coverage | {"profit":result["profit"], "xirr":result["xirr"]}
 
 
 def previous_day(day):

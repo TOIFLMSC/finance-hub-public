@@ -27,25 +27,35 @@ test("six analytics routes preserve account and filter context",()=>{
   assert.equal((render(state("general")).match(/#invest\/analytics\/sample%26one\?/g)||[]).length,6);
 });
 
-test("analytical returns exclude a position only when explicitly selected and labelled",()=>{
+test("the saved preference controls disclosed exclusions across analytics tabs",()=>{
   const unpriced={...data,returns:{...data.returns,profit:null,xirr:{value:null}},
     instruments:{share:"Демо",receipt:"Расписка"},
     holdings:{...data.holdings,positions:[...data.holdings.positions,{key:"receipt",label:"Демо-расписка",units:"10"}]},
-    returnsWithoutPosition:{instrument:"receipt",profit:"-12.34",xirr:{value:"-0.00635"}}};
+    returnsWithoutPositions:{positions:[
+      {instrument:"receipt",name:"Демо-расписка",ticker:"DEMO",isin:"TEST123",missingDates:["2026-01-31"]},
+      {instrument:"other",ticker:"OTHER",missingDates:["2026-05-01"]},
+    ],profit:"-12.34",xirr:{value:"-0.00635"}}};
   const defaultState=state("general",unpriced);
   const hash=link(defaultState.route.account,{...defaultState.analysisFilters,without:"receipt"});
-  assert.match(render(defaultState),/Показать прибыль и XIRR без «Расписка»/);
-  assert.doesNotMatch(render(defaultState),/Прибыль за период без Расписка/);
-  const active={...defaultState,analysisFilters:routeSettings(hash,range)};
+  assert.doesNotMatch(hash,/without/);
+  assert.doesNotMatch(render({...defaultState,analysisFilters:routeSettings(hash+"&without=receipt",range)}),/Без 2 позиций/);
+  const active={...defaultState,homePrefs:{excludeUnpricedReturns:true}};
   const html=render(active);
-  assert.match(html,/Прибыль за период без Расписка/);
+  assert.match(html,/Прибыль за период · без 2 позиций/);
   assert.match(html,/-12,34\s₽/);
   assert.match(html,/-0,00635\s%/);
   assert.match(html,/Демо-расписка/);
-  const reset = html.match(/href="([^"]+)" id="lab-returns-coverage">Вернуть полный расчёт/);
-  assert.ok(reset);
-  assert.doesNotMatch(reset[1],/without/);
-  assert.doesNotMatch(render({...active,analysisFilters:{...active.analysisFilters,without:"other"}}),/Прибыль за период без Расписка/);
+  assert.match(html,/Какие бумаги исключены/);
+  assert.match(html,/DEMO · TEST123/);
+  assert.match(html,/31\.01\.2026/);
+  assert.match(html,/OTHER/);
+  assert.match(render({...active,analysisFilters:{...active.analysisFilters,tab:"metrics"}}),/XIRR · без 2 позиций/);
+  assert.doesNotMatch(render({...active,analysisFilters:{...active.analysisFilters,asset:"share"}}),/Какие бумаги исключены/);
+  const blocked={...unpriced,returnsWithoutPositions:{...unpriced.returnsWithoutPositions,
+    profit:null,reason:"unpriced_position_activity"}};
+  const unavailable=render({...active,analytics:blocked});
+  assert.match(unavailable,/У каких бумаг нет котировок/);
+  assert.doesNotMatch(unavailable,/Какие бумаги исключены|-12,34/);
 });
 
 test("monthly unknown payouts stay unknown while a covered month can be zero",()=>{
