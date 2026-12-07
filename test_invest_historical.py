@@ -51,6 +51,32 @@ class HistoricalEndpointsTests(unittest.TestCase):
             db.execute("INSERT INTO invest_candle VALUES (?,?,?)", ("asset", day + "T09:00:00.000000Z",
                        json.dumps({"close":close, "currency":"RUB", "unit":"money"})))
 
+    def test_workspace_can_report_returns_without_one_unpriced_unchanged_position(self):
+        self.add_operations("active", END, [
+            operation("cash", kind="OPERATION_TYPE_INPUT", payment="1000", timestamp="2026-06-01T10:00:00Z"),
+            operation("buy", timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
+            operation("contribution", kind="OPERATION_TYPE_INPUT", payment="100", timestamp="2026-06-03T10:00:00Z")
+            | {"instrumentUid":""},
+            operation("income", kind="OPERATION_TYPE_COUPON", payment="15", timestamp="2026-06-03T10:01:00Z")
+            | {"instrumentUid":"other", "figi":"other-figi"},
+        ])
+        scoped = self.analytics.read("active", "2026-06-02", "2026-06-05", workspace=True)
+        self.assertIsNone(scoped["returns"]["profit"])
+        self.assertEqual(scoped["returnsWithoutPosition"]["instrument"], "asset")
+        self.assertEqual(scoped["returnsWithoutPosition"]["profit"], "15")
+        self.assertIsNotNone(scoped["returnsWithoutPosition"]["xirr"]["value"])
+        self.assertEqual(scoped["flows"], [{"date":"2026-06-03", "amount":"100"}])
+        self.assertEqual(scoped["series"]["points"][-1]["unpriced"], {"asset":"missing_quote"})
+
+    def test_workspace_does_not_exclude_a_position_with_activity_in_the_period(self):
+        self.add_operations("active", END, [
+            operation("cash", kind="OPERATION_TYPE_INPUT", payment="1000", timestamp="2026-06-01T10:00:00Z"),
+            operation("buy", timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
+            operation("income", kind="OPERATION_TYPE_DIVIDEND", payment="15", timestamp="2026-06-03T10:01:00Z"),
+        ])
+        scoped = self.analytics.read("active", "2026-06-02", "2026-06-05", workspace=True)
+        self.assertIsNone(scoped["returnsWithoutPosition"])
+
     def seed_transfer(self, *, same_time=False):
         existing = [
             operation("cash", kind="OPERATION_TYPE_INPUT", payment="102", timestamp="2026-06-01T10:00:00Z"),
