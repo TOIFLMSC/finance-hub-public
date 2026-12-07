@@ -104,6 +104,7 @@ function renderNavigation(section) {
   byId("spend-controls").hidden = isInvest;
   const inactive=byId("invest-show-inactive");
   if(inactive)inactive.checked=Boolean(homeSettings.showInactive);
+  byId("invest-exclude-unpriced-returns").checked=Boolean(homeSettings.excludeUnpricedReturns);
   for(const a of document.querySelectorAll("nav a")) {
     const primary = Boolean(a.closest(".topbar"));
     const route = investments.readRoute(location.hash);
@@ -140,6 +141,7 @@ function render() {
     const goalDraft = currentGoal ? [...currentGoal.elements].filter(field=>field.name).map(field=>[field.name,field.value]) : [];
     const restoreFocus = renderKey && renderKey === renderedAnalyticsKey && view.contains(focused)
       && (["analytics-day","analytics-structure","analytics-payout-kind"].includes(focused.id) || focused.dataset.analyticsPane);
+    const returnDetailsOpen = workspace && renderKey === renderedAnalyticsKey && byId("lab-return-details")?.open;
     if (renderKey !== renderedAnalyticsKey) selectedAnalyticsDate = null;
     renderedAnalyticsKey = renderKey;
     const workspaceFocus = workspace && view.contains(focused) && focused.id.startsWith("lab-") ? focused.id : "";
@@ -165,6 +167,7 @@ function render() {
       if (watchFocus) [...view.querySelectorAll("[data-watch-quote]")].find(item=>item.dataset.watchQuote===watchFocus)?.focus({preventScroll:true});
     }
     if (workspace && saved.analytics?.holdings) {
+      if(returnDetailsOpen && byId("lab-return-details")) byId("lab-return-details").open=true;
       if(workspaceSelection!=null && byId(workspaceFocus)) byId(workspaceFocus).value=workspaceSelection;
       analysisUI.draw(view,saved.analytics,analysisOptions,analysisFilters);
       if(workspaceFocus) byId(workspaceFocus)?.focus({preventScroll:true});
@@ -722,8 +725,6 @@ async function saveDecision(status) {
   } finally {buttons.forEach(b=>b.disabled=false);}
 }
 document.addEventListener("click",e=>{
-  if(e.target.closest("#lab-returns-coverage") && !e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey)
-    workspaceNavFocus="lab-returns-coverage";
   if (e.target.closest(".skip-link")) {
     e.preventDefault();
     byId("page-main").focus();
@@ -892,13 +893,17 @@ document.addEventListener("change", event => {
     updateHomeSettings({showInactive:event.target.checked});
     render();
   }
+  if(event.target.id==="invest-exclude-unpriced-returns"){
+    updateHomeSettings({excludeUnpricedReturns:event.target.checked});
+    render();
+  }
   if(event.target.dataset.labRoute){
     const route=investments.readRoute(location.hash);
     const filters=analysisUI.routeSettings(location.hash,analyticsFilters);
     const isAccount=event.target.name==="account";
     workspaceNavFocus=event.target.id;
     location.hash=analysisUI.link(isAccount?event.target.value:route.account,
-      {...filters,asset:isAccount?"":event.target.value,without:isAccount?"":filters.without});
+      {...filters,asset:isAccount?"":event.target.value});
   }
   if(event.target.dataset.lab){
     const key=event.target.dataset.lab;

@@ -230,6 +230,11 @@ aside .local{color:#c0cfc7}
 .invest-settings{position:relative}.invest-settings summary{cursor:pointer;color:var(--green)}
 .invest-settings[open]{padding:.45rem .65rem;background:var(--panel);border:1px solid var(--line);border-radius:.35rem}
 .invest-settings label{display:flex;gap:.4rem;align-items:center}.invest-settings input{width:auto}.invest-settings small{display:block}
+.invest-settings label{max-width:26rem;margin-top:.5rem}.invest-settings input{flex:none}
+.invest-settings small{max-width:26rem;margin-left:1.2rem;color:var(--muted)}
+.lab-return-details{margin:.65rem 0;padding:.65rem .8rem;border:1px solid var(--line);border-radius:.35rem;background:var(--panel)}
+.lab-return-details summary{cursor:pointer;color:var(--green)}.lab-return-details ul{padding-left:1.2rem;margin:.65rem 0 0}
+.lab-return-details li+li{margin-top:.5rem}.lab-return-details small{color:var(--muted)}
 @media(max-width:1020px){.lab-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.lab-pair{grid-template-columns:1fr}}
 @media(max-width:540px){.lab-concentration:has(.lab-ring){grid-template-columns:1fr}.lab-ring{max-width:8.5rem}.lab-kpis{gap:.35rem}.lab-tabs a{padding:.35rem}}
 .analytics-list {margin:.5rem 0 0;padding:0;list-style:none}
