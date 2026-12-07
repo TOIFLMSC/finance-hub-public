@@ -722,6 +722,8 @@ async function saveDecision(status) {
   } finally {buttons.forEach(b=>b.disabled=false);}
 }
 document.addEventListener("click",e=>{
+  if(e.target.closest("#lab-returns-coverage") && !e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey)
+    workspaceNavFocus="lab-returns-coverage";
   if (e.target.closest(".skip-link")) {
     e.preventDefault();
     byId("page-main").focus();
@@ -895,7 +897,8 @@ document.addEventListener("change", event => {
     const filters=analysisUI.routeSettings(location.hash,analyticsFilters);
     const isAccount=event.target.name==="account";
     workspaceNavFocus=event.target.id;
-    location.hash=analysisUI.link(isAccount?event.target.value:route.account,{...filters,asset:isAccount?"":event.target.value});
+    location.hash=analysisUI.link(isAccount?event.target.value:route.account,
+      {...filters,asset:isAccount?"":event.target.value,without:isAccount?"":filters.without});
   }
   if(event.target.dataset.lab){
     const key=event.target.dataset.lab;

@@ -10,10 +10,11 @@ from invest_analytics import ZERO, build_valuation_series, calculate_returns
 from invest_client import InvestError, decimal_text
 from invest_ledger import FEE_TYPES
 from invest_market import time_windows
-from invest_payouts import build_payout_calendar, calendar_date
+from invest_payouts import POSTED, build_payout_calendar, calendar_date
 from invest_references import BENCHMARKS
 from invest_sync import SUPPORTED_TYPES
 from invest_timeline import (
+    EXECUTED,
     IIS_TRANSFER,
     INPUTS,
     OUTPUTS,
@@ -29,6 +30,7 @@ from invest_workspace import asset_results, closing_twr, growth_rows, risk_stati
 
 MOEX_CLASSES = {"TQBR", "TQTF", "TQOB", "TQCB", "TQIF", "TQPI", "TQDE", "TQOD"}
 RELATED_OPERATIONS = sorted(INPUTS | OUTPUTS | SECURITY_IN | SECURITY_OUT | FEE_TYPES | {IIS_TRANSFER})
+POSITION_PAYMENTS = POSTED.keys() - {"OPERATION_TYPE_TAX", "OPERATION_TYPE_TAX_CORRECTION"}
 
 
 class InvestHistorical:
@@ -60,6 +62,8 @@ class InvestHistorical:
                 comparison["growth"]["profit"].insert(0,{"date":samples[0]["date"],"value":"0"})
             benchmarks[symbol] = comparison
         return legacy | {"growth":growth_rows(points,flows),
+                         "returnsWithoutPosition":returns_without_position(points, flows, state["days"],
+                             data["operations"], observations["metadata"], scope),
                          "assetGrowth":asset_results(data["operations"],points,observations,scope,first,last,
                                                      paired_iis_transfers=state["pairedIisTransfers"]),
                          "benchmarks":benchmarks,
@@ -263,6 +267,35 @@ class InvestHistorical:
 def dates(first, last):
     start, end = date.fromisoformat(first), date.fromisoformat(last)
     return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
+
+
+def returns_without_position(points, flows, days, operations, metadata, scope):
+    opening, closing = points[0], points[-1]
+    missing = opening.get("unpriced", {})
+    if (len(missing) != 1 or closing.get("unpriced") != missing
+            or next(iter(missing.values())) != "missing_quote"
+            or any(point.get("unknownCash") or point.get("confirmedSubtotal") is None for point in (opening, closing))):
+        return None
+    instrument = next(iter(missing))
+    units = days[opening["date"]].get("holdings", {}).get(instrument)
+    if not units or any(days[point["date"]].get("holdings", {}).get(instrument) != units for point in points):
+        return None
+    aliases = {instrument}
+    if figi := metadata.get(instrument, {}).get("figi"):
+        aliases.add(figi)
+    aliases.update(row["figi"] for row in operations if uid(row) == instrument and row.get("figi"))
+    related = {row["key"] for row in operations if uid(row) in aliases or row.get("figi") in aliases}
+    if any(row["state"] == EXECUTED and scope in (None, "all", row["account"])
+           and opening["date"] < calendar_date(row["date"]) <= closing["date"]
+           and (row["key"] in related or row.get("feeParentKey") in related
+                or row["type"] in POSITION_PAYMENTS and not uid(row))
+           for row in operations):
+        return None
+    endpoints = [point | {"value": point["confirmedSubtotal"]} for point in (opening, closing)]
+    result = calculate_returns({"points": endpoints}, flows)
+    if result["profit"] is None:
+        return None
+    return {"instrument": instrument, "profit": result["profit"], "xirr": result["xirr"]}
 
 
 def previous_day(day):

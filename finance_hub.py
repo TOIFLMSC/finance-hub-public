@@ -62,6 +62,7 @@ AMOUNT_FORMAT = re.compile(
 )
 BRIDGE_ORIGIN = "chrome-extension://okhhdacjcbflagpdpgdplaolnnafbopo"
 STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
+          "/favicon.ico": ("web/favicon.ico", "image/x-icon"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
           "/invest-home.js": ("web/invest-home.js", "text/javascript; charset=utf-8"),

@@ -27,6 +27,27 @@ test("six analytics routes preserve account and filter context",()=>{
   assert.equal((render(state("general")).match(/#invest\/analytics\/sample%26one\?/g)||[]).length,6);
 });
 
+test("analytical returns exclude a position only when explicitly selected and labelled",()=>{
+  const unpriced={...data,returns:{...data.returns,profit:null,xirr:{value:null}},
+    instruments:{share:"Демо",receipt:"Расписка"},
+    holdings:{...data.holdings,positions:[...data.holdings.positions,{key:"receipt",label:"Демо-расписка",units:"10"}]},
+    returnsWithoutPosition:{instrument:"receipt",profit:"-12.34",xirr:{value:"-0.00635"}}};
+  const defaultState=state("general",unpriced);
+  const hash=link(defaultState.route.account,{...defaultState.analysisFilters,without:"receipt"});
+  assert.match(render(defaultState),/Показать прибыль и XIRR без «Расписка»/);
+  assert.doesNotMatch(render(defaultState),/Прибыль за период без Расписка/);
+  const active={...defaultState,analysisFilters:routeSettings(hash,range)};
+  const html=render(active);
+  assert.match(html,/Прибыль за период без Расписка/);
+  assert.match(html,/-12,34\s₽/);
+  assert.match(html,/-0,00635\s%/);
+  assert.match(html,/Демо-расписка/);
+  const reset = html.match(/href="([^"]+)" id="lab-returns-coverage">Вернуть полный расчёт/);
+  assert.ok(reset);
+  assert.doesNotMatch(reset[1],/without/);
+  assert.doesNotMatch(render({...active,analysisFilters:{...active.analysisFilters,without:"other"}}),/Прибыль за период без Расписка/);
+});
+
 test("monthly unknown payouts stay unknown while a covered month can be zero",()=>{
   const html=render(state("income",{...data,activity:{months:[
     {month:"2026-02",coverage:"complete",totals:{},unknownKinds:["coupon"]},
