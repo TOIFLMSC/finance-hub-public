@@ -426,12 +426,14 @@ globalThis.financeInvestAnalysis = (() => {
   function returnsDisclosure(data,coverage) {
     if(!coverage?.positions.length)return "";
     const applied=coverage.profit!=null;
+    const currentLabels=new Map(data.holdings.positions.map(row=>[row.key,row.label]));
     const items=coverage.positions.map(row=>{
-      const label=data.instruments?.[row.instrument];
-      const title=row.name||row.ticker||row.isin||(label!==row.instrument&&label)||"Неизвестная бумага";
+      const label=currentLabels.get(row.instrument)||data.instruments?.[row.instrument];
+      const title=row.name||row.ticker||row.isin||(label!==row.instrument&&label);
       const identifiers=[...new Set([row.ticker,row.isin].filter(value=>value&&value!==title))].join(" · ");
       const dates=row.missingDates.map(day=>day.split("-").reverse().join(".")).join(", ");
-      return `<li><strong>${escape(title)}</strong>${identifiers?` <small>${escape(identifiers)}</small>`:""}
+      return `<li><strong>${escape(title||"Бумага без названия")}</strong>${identifiers||!title
+        ?` <small>${escape(identifiers||row.instrument)}</small>`:""}
         <div class="lab-note">Нет подтверждённой цены закрытия на ${escape(dates)}</div></li>`;
     }).join("");
     return `<details class="lab-return-details" id="lab-return-details">

@@ -279,10 +279,16 @@ def returns_without_positions(points, flows, days, operations, metadata, scope):
                 missing_dates[instrument].append(point["date"])
     if not missing_dates:
         return None
+    journal_labels = defaultdict(dict)
+    for row in operations:
+        instrument = uid(row)
+        if instrument in missing_dates and scope in ("all", None, row["account"]) and row["state"] == EXECUTED:
+            journal_labels[instrument].update({key:row[key] for key in ("name", "ticker") if row.get(key)})
     positions = []
     for instrument, missing in sorted(missing_dates.items()):
         info = metadata.get(instrument, {})
-        positions.append({"instrument":instrument, "name":info.get("name"), "ticker":info.get("ticker"),
+        positions.append({"instrument":instrument, "name":info.get("name") or journal_labels[instrument].get("name"),
+                          "ticker":info.get("ticker") or journal_labels[instrument].get("ticker"),
                           "isin":info.get("isin"), "missingDates":missing})
     coverage = {"positions":positions, "profit":None}
     if any(point.get("unknownCash")

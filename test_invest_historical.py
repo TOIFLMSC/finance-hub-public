@@ -85,7 +85,8 @@ class HistoricalEndpointsTests(unittest.TestCase):
         self.add_operations("active", END, [
             operation("cash", kind="OPERATION_TYPE_INPUT", payment="1000", timestamp="2026-06-01T10:00:00Z"),
             operation("buy", timestamp="2026-06-01T10:01:00Z") | {"quantityDone":"1"},
-            operation("buy-other", timestamp="2026-06-01T10:02:00Z") | {"quantityDone":"1", "instrumentUid":"other"},
+            operation("buy-other", timestamp="2026-06-01T10:02:00Z")
+            | {"quantityDone":"1", "instrumentUid":"other", "name":"Legacy security", "ticker":"LEGACY"},
         ])
         # The first asset has a price only at the end, while the second has no price at either endpoint.
         self.quote("2026-06-05", "150")
@@ -93,6 +94,8 @@ class HistoricalEndpointsTests(unittest.TestCase):
         reduced = scoped["returnsWithoutPositions"]
         self.assertEqual([row["missingDates"] for row in reduced["positions"]],
                          [["2026-06-01"], ["2026-06-01", "2026-06-05"]])
+        self.assertEqual(reduced["positions"][1]["name"], "Legacy security")
+        self.assertEqual(reduced["positions"][1]["ticker"], "LEGACY")
         self.assertEqual(reduced["profit"], "0")
         self.assertIsNone(scoped["returns"]["profit"])
         self.assertEqual(scoped["series"]["points"][-1]["positions"]["asset"], "150")
