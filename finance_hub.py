@@ -283,6 +283,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():
             return self.reply(403, {})
+        if self.path == "/healthz":
+            revision = getattr(self.server, "release_revision", None)
+            return self.reply(200, {"status": "ok", "revision": revision}) if revision else self.reply(404, {})
         if self.path == "/api/invest/updates":
             return self.invest_update_events()
         if self.path.startswith("/api/invest/"):
@@ -472,12 +475,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {})
-        if self.path in {"/api/bridge/job", "/api/bridge/result"}:
+        if self.path in {"/api/bridge/job", "/api/bridge/result", "/api/bridge/upload"}:
             if self.headers.get("Origin") != BRIDGE_ORIGIN:
                 return self.reply(403, {})
             try:
                 if self.path.endswith("/job"):
-                    return self.reply(200, self.server.sync.claim())
+                    job = self.server.sync.claim()
+                    if job and getattr(self.server, "bridge_upload", False):
+                        job["upload"] = True
+                    return self.reply(200, job)
+                if self.path.endswith("/upload"):
+                    return self.read_bridge_upload()
                 receipt = self.read_json(2048)
                 return self.reply(200, self.server.sync.finish(receipt))
             except (ValueError, UnicodeError, TypeError):
@@ -517,6 +525,22 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             return self.reply(503, {"error": "Не удалось сохранить решение. Повторите попытку."})
         self.reply(200, {"saved": True})
+
+    def read_bridge_upload(self):
+        from sync_service import MAX_DOWNLOAD_BYTES
+
+        if not getattr(self.server, "bridge_upload", False):
+            return self.reply(404, {})
+        job = self.headers.get("X-Finance-Hub-Job", "")
+        size = int(self.headers.get("Content-Length", "0"))
+        if (not re.fullmatch(r"[a-f0-9]{32}", job) or not 0 < size <= MAX_DOWNLOAD_BYTES
+                or self.headers.get_content_type() != "text/csv"):
+            return self.reply(400, {})
+        self.connection.settimeout(30)
+        blob = self.rfile.read(size)
+        if len(blob) != size:
+            return self.reply(503, {})
+        return self.reply(200, self.server.sync.finish({"id": job, "status": "downloaded"}, uploaded=blob))
 
     def write_subscription(self):
         try:
@@ -594,29 +618,43 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
 
+def open_runtime_stores(database, *, downloads=None, subscription_ai=False, ca_file=None):
+    from invest_ledger import InvestLedger
+    from invest_market import InvestMarket
+    from invest_references import InvestReferences
+    from invest_store import InvestStore
+    from sync_service import SyncService
+
+    with connect(database) as db, db:
+        sync_evidence_versions(db)
+    return (SyncService(database, downloads=downloads, subscription_ai=subscription_ai),
+            InvestStore(database), InvestLedger(database), InvestMarket(database),
+            InvestReferences(database, ca_file=ca_file))
+
+
 def main():
-    from invest_client import InvestClient
+    from functools import cache
+
+    from invest_client import InvestClient, read_only_accounts
     from invest_credentials import (
         TOKEN_FILENAME,
         configure_token,
+        load_runtime_token,
         load_token,
         write_encrypted_token,
     )
     from invest_historical import InvestHistorical
     from invest_history import InvestHistory
-    from invest_ledger import InvestLedger
-    from invest_market import InvestMarket
-    from invest_references import InvestReferences
-    from invest_store import InvestStore
     from invest_streams import InvestStreams
     from invest_sync import InvestSync
     from invest_updates import InvestUpdater
-    from sync_service import SyncService
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--database", type=Path, default=DB)
     parser.add_argument("--downloads", type=Path, help="Папка загрузок Chrome, если она отличается от системной")
+    parser.add_argument("--bridge-upload", action="store_true", help="Принимать выгрузки от локального помощника через туннель")
+    parser.add_argument("--prepare-database", action="store_true", help="Подготовить схему базы без запуска службы")
     parser.add_argument("--open-browser", action="store_true")
     parser.add_argument("--import-bank", type=Path, help="Начальная выписка для пустой базы")
     parser.add_argument("--import-candidates", type=Path, help="Список кандидатов для начальной выписки")
@@ -631,6 +669,15 @@ def main():
     args = parser.parse_args()
     token_path = args.invest_token_file or args.database.parent / TOKEN_FILENAME
     openai_path = args.openai_api_key_file or args.database.parent / KEY_FILENAME
+    runtime_token_path = os.environ.get("FINANCE_HUB_INVEST_TOKEN_PATH")
+    if runtime_token_path and args.invest_token_file:
+        parser.error("Укажите один источник ключа Т-Инвестиций")
+    if args.prepare_database:
+        if args.configure_invest or args.configure_subscription_ai or args.import_bank or args.import_candidates:
+            parser.error("Подготовку базы запускайте отдельной командой")
+        args.database.parent.mkdir(parents=True, exist_ok=True)
+        open_runtime_stores(args.database, downloads=args.downloads)
+        return
 
     if args.configure_subscription_ai:
         if args.configure_invest or args.enable_subscription_ai or args.import_bank is not None or args.import_candidates is not None:
@@ -653,6 +700,15 @@ def main():
 
     def make_invest_client(token):
         return InvestClient(token, ca_file=args.invest_ca_file)
+
+    @cache
+    def verified_runtime_token():
+        token = load_runtime_token(Path(runtime_token_path))
+        read_only_accounts(make_invest_client(token).get_accounts())
+        return token
+
+    def has_invest_token():
+        return bool(runtime_token_path) or token_path.is_file()
 
     if args.configure_invest:
         if args.import_bank is not None or args.import_candidates is not None:
@@ -705,10 +761,12 @@ def main():
                     return
         raise
     with server:
-        with connect(args.database) as db, db:
-            sync_evidence_versions(db)
+        sync, store, ledger, market, references = open_runtime_stores(
+            args.database, downloads=args.downloads, subscription_ai=ai is not None, ca_file=args.invest_ca_file)
         server.database = args.database
-        server.sync = SyncService(args.database, downloads=args.downloads, subscription_ai=ai is not None)
+        server.sync = sync
+        server.bridge_upload = args.bridge_upload
+        server.release_revision = os.environ.get("PULL_CD_REVISION")
 
         instrument_lock=threading.Lock()
         free_at=0.0
@@ -724,13 +782,12 @@ def main():
                     sleep(scheduled-current)
 
         def client_factory():
-            token = load_token(token_path)
+            token = verified_runtime_token() if runtime_token_path else load_token(token_path)
             return InvestClient(token, ca_file=args.invest_ca_file, paused=updates.broker_paused,
                                 on_rate_limit=updates.rate_limited,before_request=pace_instrument_requests) if token else None
 
-        server.invest = InvestSync(InvestStore(args.database), client_factory, configured=token_path.is_file)
-        ledger, market = InvestLedger(args.database), InvestMarket(args.database)
-        analytics = InvestHistorical(ledger, market, InvestReferences(args.database, ca_file=args.invest_ca_file))
+        server.invest = InvestSync(store, client_factory, configured=has_invest_token)
+        analytics = InvestHistorical(ledger, market, references)
         server.invest_history = InvestHistory(ledger, market, client_factory, analytics=analytics)
         server.invest_event_slots = threading.BoundedSemaphore(8)
 
@@ -745,7 +802,7 @@ def main():
                 raise InvestError(problem or outcome)
             return overview["version"]
 
-        updates = InvestUpdater(reconcile_snapshot, server.invest_history.reconcile_operations, configured=token_path.is_file)
+        updates = InvestUpdater(reconcile_snapshot, server.invest_history.reconcile_operations, configured=has_invest_token)
         streams = InvestStreams(client_factory, server.invest, updates)
         server.invest_updates = updates
         server.invest_streams = streams
@@ -764,13 +821,15 @@ def main():
         try:
             if ai:
                 ai.start()
-            if token_path.is_file():
+            if has_invest_token():
                 updates.start()
                 streams.start()
             print(f"Finance Hub: http://127.0.0.1:{server.server_port}/", flush=True)
             if args.open_browser:
                 webbrowser.open(url)
             server.serve_forever()
+        except KeyboardInterrupt:
+            pass
         finally:
             if ai:
                 ai.close()

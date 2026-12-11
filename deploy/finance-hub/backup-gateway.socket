@@ -1,0 +1,12 @@
+[Unit]
+Description=Finance Hub private access to its Backup folder
+
+[Socket]
+ListenStream=/run/finance-hub-backup.sock
+SocketUser=pcd-finance-hub
+SocketGroup=pcd-finance-hub
+SocketMode=0600
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

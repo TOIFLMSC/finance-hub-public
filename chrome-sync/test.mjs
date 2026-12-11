@@ -295,6 +295,17 @@ test("terminal stale lease does not block future jobs; server downtime retains o
   await w.call("deliver")(w.durable.outbox);
   assert.equal(w.durable.outbox,undefined);
 });
+
+test("the tunnel bridge retries its saved upload when the desktop helper is offline",async()=>{
+  const w = worker({outbox:{id:"123",status:"downloaded",upload:true,filename:"123.csv"}});
+  w.status(503);
+  await w.call("poll")();
+  assert.equal(w.requests[0].action,"upload");
+  assert.ok(w.durable.outbox);
+  w.status(200);
+  await w.call("poll")();
+  assert.equal(w.durable.outbox,undefined);
+});
 test("closes unattended redirected tab but preserves a tab taken over by user",async()=>{
   const w=worker();
   w.state.job={id:"123",tabId:5};

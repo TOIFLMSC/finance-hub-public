@@ -1,0 +1,19 @@
+{
+  "name": "finance-hub",
+  "github": {
+    "repository": "TOIFLMSC/finance-hub-public",
+    "branch": "main",
+    "workflow": "ci.yml",
+    "prefix": "finance-hub"
+  },
+  "health_url": "http://127.0.0.1:8765/healthz",
+  "health_timeout_seconds": 45,
+  "poll_seconds": 120,
+  "backup_retry_seconds": 600,
+  "prune_install_inputs": true,
+  "backup": {
+    "remote": "vault:snapshots",
+    "keep_nightly": 30,
+    "keep_predeploy": 10
+  }
+}

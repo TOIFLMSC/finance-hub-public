@@ -1,0 +1,17 @@
+[Unit]
+Description=Finance Hub backup folder in the existing Yandex Disk account
+Requires=finance-hub-backup-gateway.socket
+After=network-online.target finance-hub-backup-gateway.socket
+Wants=network-online.target
+
+[Service]
+User=pcd-edging-hub
+Group=pcd-edging-hub
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+UMask=0077
+CacheDirectory=finance-hub-backup
+ReadWritePaths=/var/lib/pull-cd-edging-hub/storage
+ExecStart=/usr/local/bin/rclone --config /var/lib/pull-cd-edging-hub/storage/rclone.conf serve webdav vault:pull-cd/v1/finance-hub --cache-dir /var/cache/finance-hub-backup --vfs-cache-mode off

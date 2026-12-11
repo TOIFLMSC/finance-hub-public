@@ -269,12 +269,14 @@ class SyncService:
         except (OSError, RuntimeError):
             LOG.warning("Не удалось полностью очистить папку выгрузок Finance Hub", exc_info=True)
 
-    def finish(self, result):
+    def finish(self, result, *, uploaded=None):
         if not isinstance(result, dict) or not isinstance(result.get("id"), str):
             raise ValueError("Неверный ответ Chrome")  # noqa: TRY004 - keep the receipt validation contract
         outcome = result.get("status")
         if outcome not in ("downloaded", "login", "unavailable", "error"):
             raise ValueError("Неизвестный результат проверки")
+        if uploaded is not None and (outcome != "downloaded" or not 0 < len(uploaded) <= MAX_DOWNLOAD_BYTES):
+            raise ValueError("Некорректный размер выгрузки")
         archived = None
         with self._db() as db:
             now = self._now()
@@ -291,10 +293,14 @@ class SyncService:
             if outcome == "downloaded":
                 db.execute("SAVEPOINT imported_export")
                 try:
-                    target = self._download_path(row, result.get("filename"))
-                    blob = self._read_download(target)
+                    if uploaded is None:
+                        target = self._download_path(row, result.get("filename"))
+                        blob = self._read_download(target)
+                    else:
+                        blob = uploaded
                     self._archive(blob, row["active_id"], datetime.fromtimestamp(now, MOSCOW).date())
-                    archived = target.name
+                    if uploaded is None:
+                        archived = target.name
                     counts = import_csv(db, blob, row["job_start"], row["job_end"])
                     refresh_subscriptions(db)
                     if self.subscription_ai:
