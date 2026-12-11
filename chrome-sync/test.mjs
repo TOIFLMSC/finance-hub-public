@@ -15,13 +15,19 @@ function el(text,click = () => {},attributes = {}) {
 }
 function scenario({account="Счета и карты",signedIn=true,range="24 ноя − 30 ноя",start="2026-11-24",end="2026-11-30",
   initial="2026-11",displaySelection=true,disabled="",loadingReads=0,keyboardMenu=false,forwardDisabled=false,appliedSearch="",
-  initialSearch="",initialLabel="Ноябрь"}={}) {
+  initialSearch="",initialLabel="Ноябрь",modernControls=false,productPressed=false,transferControls=[]}={}) {
   let open = false, share = false, sent = false, gridMonth=initial, transition=false;
   const location={...bank,search:initialSearch};
   const selected = [], monthsClicked=[];
   const period = el(initialLabel,()=>{open=true;});
-  const accounts = el(account);
-  const exportButton = el("Открыть меню для экспорта операций",()=>{share=!keyboardMenu;});
+  const accounts = el(account,undefined,modernControls
+    ? {"aria-label":"Выбор счета и карты","aria-pressed":productPressed===null ? null : String(productPressed)}
+    : {});
+  const transfers=transferControls.map(value=>el("Без переводов",undefined,{"aria-pressed":String(value)}));
+  const exportButton = modernControls
+    ? el("",()=>{share=!keyboardMenu;},{"aria-label":"Экспорт операций"})
+    : el("Открыть меню для экспорта операций",()=>{share=!keyboardMenu;});
+  if(modernControls)period.getAttribute=key=>key==="aria-label"?"Фильтр периода: "+period.innerText:null;
   exportButton.dispatchEvent = event => { if (event.type==="keydown" && event.key==="Enter") share=true; };
   const menu = el("Скачать в CSV",()=>{sent=true;});
   const done = el("Готово",()=>{open=false;period.innerText=range;location.search=appliedSearch;});
@@ -56,7 +62,7 @@ function scenario({account="Счета и карты",signedIn=true,range="24 н
     if (selector.includes("application")) return open ? [calendar] : [];
     if (selector.includes("menuitem")) return share ? [menu] : [];
     if (loadingReads-- > 0) return [exportButton];
-    return signedIn ? [period,accounts,exportButton,...open?[done]:[]] : [el("Войти")];
+    return signedIn ? [period,accounts,exportButton,...transfers,...open?[done]:[]] : [el("Войти")];
   }};
   const KeyboardEvent = class {constructor(type,init){Object.assign(this,init,{type});}};
   const ctx = vm.createContext({document,location,KeyboardEvent,getComputedStyle:()=>({visibility:"visible"}),...clock()});
@@ -108,6 +114,19 @@ test("opens the verified weekly deep link without driving the calendar",async()=
   assert.deepEqual(flow.selected,[]);
   assert.equal(await scenario({...data,initialSearch:data.initialSearch+"&account=1"}).run(),"unavailable");
   assert.equal(await scenario({...data,initialLabel:"Декабрь"}).run(),"range_label");
+});
+
+test("handles the current export and filter labels while requiring the full verified range",async()=>{
+  const start="2026-11-12",end="2026-12-11";
+  const data={start,end,initialSearch:periodSearches(start,end)[1],initialLabel:"12 нояб\u00a0−\u00a011 дек",modernControls:true};
+  const flow=scenario(data);
+  assert.equal(await flow.run(),"ready");
+  assert.deepEqual(flow.selected,[]);
+  assert.equal(await scenario({...data,account:"Один продукт",productPressed:true}).run(),"products");
+  assert.equal(await scenario({...data,productPressed:true}).run(),"products");
+  assert.equal(await scenario({...data,productPressed:null}).run(),"products");
+  assert.equal(await scenario({...data,transferControls:[false,true]}).run(),"products");
+  assert.equal(await scenario({...data,initialLabel:"11 нояб − 11 дек"}).run(),"range_label");
 });
 test("moves the calendar when the endpoint is outside the displayed grid",async()=>{
   const flow=scenario({initial:"2026-12",start:"2026-12-31",end:"2027-01-12",range:"31 дек − 12 янв"});

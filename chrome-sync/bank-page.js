@@ -10,11 +10,11 @@ export async function prepareCsv(start, end, allowedSearches) {
       location.pathname !== "/mybank/operations/" || !allowedSearches.includes(location.search)) return "unavailable";
 
   const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  const normalize = value => value.trim().replace(/\s+/g, " ");
   const label = el => {
     const ids = el.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
     const referenced = ids.map(id => document.getElementById(id)?.textContent || "").join(" ").trim();
-    return (referenced || el.getAttribute("aria-label") || el.innerText || el.title || el.textContent || "")
-      .trim().replace(/\s+/g, " ");
+    return normalize(referenced || el.getAttribute("aria-label") || el.innerText || el.title || el.textContent || "");
   };
   const elements = (selector, root = document) => [...root.querySelectorAll(selector)].filter(visible);
   const controls = (root = document) => elements('button,[role="button"]', root);
@@ -29,17 +29,25 @@ export async function prepareCsv(start, end, allowedSearches) {
     } while (Date.now() < until);
     return null;
   };
-  const exportButton = () => button("Открыть меню для экспорта операций");
+  const exportNames = ["Открыть меню для экспорта операций","Экспорт операций"];
+  const exportButton = () => unique(controls().filter(el => exportNames.includes(label(el))));
+  const pressed = el => el && ["aria-pressed","aria-checked"].some(attr => el.getAttribute(attr) === "true");
   function scopeOk() {
-    const transfers = button("Без переводов");
-    const hiddenTransfers = transfers && ["aria-pressed","aria-checked"].some(a => transfers.getAttribute(a) === "true");
-    return document.hidden && allowedSearches.includes(location.search) && !!button("Счета и карты") && !hiddenTransfers;
+    const buttons = controls();
+    const products = unique(buttons.filter(el =>
+      label(el) === "Счета и карты" ||
+      (label(el) === "Выбор счета и карты" && normalize(el.innerText || "") === "Счета и карты")));
+    if (!products || pressed(products)) return false;
+    if (label(products) === "Выбор счета и карты" && products.getAttribute("aria-pressed") !== "false") return false;
+    const hiddenTransfers = buttons.some(el => label(el) === "Без переводов" && pressed(el));
+    return document.hidden && allowedSearches.includes(location.search) && !hiddenTransfers;
   }
   const months = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
   const dateLabel = value => /^(сегодня|вчера|за неделю|за месяц|эта неделя|этот месяц|период)$/i.test(value) ||
     /^(?:(?:от |с )?\d{1,2}\s+)?(?:янв|фев|мар|апр|май|мая|июн|июл|авг|сен|окт|ноя|дек)/i.test(value) ||
     /^\d{1,2}\s*[–−—-]\s*\d{1,2}\s+/.test(value);
-  const trigger = () => unique(controls().filter(el => dateLabel(label(el))));
+  const periodLabel = el => label(el).replace(/^Фильтр периода:\s*/u, "");
+  const trigger = () => unique(controls().filter(el => dateLabel(periodLabel(el))));
   // The export button is already visible in the loading skeleton. The date
   // and product chips acquire their labels only after the accounts load.
   if (!await wait(() => exportButton() && scopeOk() && trigger(), 25000)) {
@@ -118,7 +126,7 @@ export async function prepareCsv(start, end, allowedSearches) {
   function correctRange() {
     const current = trigger();
     if (!current) return false;
-    const s = label(current).toLowerCase().replace(/[.\u00a0]/g, " ");
+    const s = periodLabel(current).toLowerCase().replace(/[.\u00a0]/g, " ");
     const parts = s.split(/\s*[−–—-]\s*/);
     const matches = (part, day, monthOptional = false) => {
       const hit = part.trim().match(/^(\d{1,2})(?:\s+([а-яё]+))?(?:\s+(\d{4}))?$/u);
