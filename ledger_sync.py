@@ -2,7 +2,7 @@
 import csv
 from collections import Counter, defaultdict, deque
 from dataclasses import astuple
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import DecimalException
 
 from spending import BankEvidence, bank_evidence, save_bank_evidence
@@ -36,6 +36,36 @@ def _parse(blob, start, end):
     return incoming
 
 
+def _adjacent_seconds(key):
+    occurred = datetime.fromisoformat(key[0])
+    for delta in (-1, 1):
+        candidate = occurred + timedelta(seconds=delta)
+        if candidate.date() == occurred.date():
+            yield (candidate.isoformat(), *key[1:])
+
+
+def _timestamp_corrections(existing, incoming, evidence):
+    # A corrected second keeps the operation ID only when the complete
+    # bank observation identifies one match in both directions.
+    def identical(old_key, new_key):
+        old, new = existing.get(old_key, ()), incoming.get(new_key, ())
+        if len(old) != 1 or len(new) != 1:
+            return False
+        operation, details = old[0]
+        return new[0] == (details, evidence[operation])
+
+    corrections = {}
+    for old_key in existing.keys() - incoming.keys():
+        candidates = [key for key in _adjacent_seconds(old_key) if identical(old_key, key)]
+        if len(candidates) != 1:
+            return None
+        target, = candidates
+        if target in existing or sum(identical(key, target) for key in _adjacent_seconds(target)) != 1:
+            return None
+        corrections[target] = existing[old_key][0][0]
+    return corrections
+
+
 def _merge(db, incoming, start, end):
     existing = defaultdict(list)
     columns = ",".join("o." + name for name in COLUMNS.split(", "))
@@ -47,11 +77,16 @@ def _merge(db, incoming, start, end):
         existing[tuple(row[1:5])].append((row[0], tuple(row[5:9])))
         evidence[row[0]] = BankEvidence(*row[9:])
 
-    if existing.keys() - incoming.keys():
+    corrections = _timestamp_corrections(existing, incoming, evidence)
+    if corrections is None:
         raise ValueError("В выгрузке отсутствуют известные операции. Проверьте период и выбор всех продуктов")
 
     counts = {"rows": sum(map(len, incoming.values())), "inserted": 0, "updated": 0, "unchanged": 0}
     for key, observations in incoming.items():
+        if key in corrections:
+            db.execute("UPDATE operation SET occurred=? WHERE id=?", (key[0], corrections[key]))
+            counts["updated"] += 1
+            continue
         ids = defaultdict(deque)
         known = defaultdict(deque)
         previous = existing.get(key, [])

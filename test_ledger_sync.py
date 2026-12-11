@@ -81,6 +81,48 @@ class MergeTests(unittest.TestCase):
             self.load([self.row, dict(self.row, **{"Дата операции": "30.11.2026 12:00:00"})])
         self.assertEqual(len(snapshot(self.db)["operations"]), 2)
 
+    def test_one_second_bank_timestamp_correction_keeps_operation_and_decision(self):
+        self.load([self.row])
+        before, = snapshot(self.db)["operations"]
+        with self.db:
+            self.db.execute("INSERT INTO series VALUES ('demo', 'Кино', 'Высокая', 'месяц', 'Пример')")
+            self.db.execute("INSERT INTO link VALUES ('demo', ?)", (before["id"],))
+        set_decision(self.db, "demo", "confirmed")
+        corrected = dict(self.row, **{"Дата операции":"30.11.2026 07:59:59"})
+        self.assertEqual(self.load([corrected]), {"rows":1,"inserted":0,"updated":1,"unchanged":0})
+        current, = snapshot(self.db)["operations"]
+        self.assertEqual(current["id"], before["id"])
+        self.assertEqual(current["occurred"], "2026-11-30T07:59:59")
+        self.assertEqual(snapshot(self.db)["series"][0]["status"], "confirmed")
+        self.assertEqual(self.load([corrected])["unchanged"], 1)
+
+    def test_timestamp_correction_requires_unique_exact_match_on_same_day(self):
+        self.load([self.row])
+        before = snapshot(self.db)
+        early = dict(self.row, **{"Дата операции":"30.11.2026 07:59:59"})
+        late = dict(self.row, **{"Дата операции":"30.11.2026 08:00:01"})
+        far = dict(self.row, **{"Дата операции":"30.11.2026 08:00:02"})
+        for rows in ([early,late], [early,early], [far], [dict(early, Статус="Обрабатывается")]):
+            with self.assertRaises(ValueError):
+                self.load(rows)
+            self.assertEqual(snapshot(self.db), before)
+        midnight = dict(self.row, **{"Дата операции":"01.12.2026 00:00:00"})
+        self.load([self.row,midnight], end="2026-12-01")
+        before = snapshot(self.db)
+        late_november = dict(self.row, **{"Дата операции":"30.11.2026 23:59:59"})
+        with self.assertRaises(ValueError):
+            self.load([self.row,late_november], end="2026-12-01")
+        self.assertEqual(snapshot(self.db), before)
+
+    def test_two_old_candidates_cannot_share_a_corrected_timestamp(self):
+        early = dict(self.row, **{"Дата операции":"30.11.2026 07:59:59"})
+        late = dict(self.row, **{"Дата операции":"30.11.2026 08:00:01"})
+        self.load([early,late])
+        before = snapshot(self.db)
+        with self.assertRaises(ValueError):
+            self.load([self.row])
+        self.assertEqual(snapshot(self.db), before)
+
     def test_respects_callers_transaction(self):
         self.db.execute("BEGIN IMMEDIATE")
         self.load([self.row])
