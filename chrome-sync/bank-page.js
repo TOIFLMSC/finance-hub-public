@@ -33,11 +33,14 @@ export async function prepareCsv(start, end, allowedSearches) {
   const exportButton = () => unique(controls().filter(el => exportNames.includes(label(el))));
   const pressed = el => el && ["aria-pressed","aria-checked"].some(attr => el.getAttribute(attr) === "true");
   function scopeOk() {
-    const products = unique(controls().filter(el =>
+    const buttons = controls();
+    const products = unique(buttons.filter(el =>
       label(el) === "Счета и карты" ||
       (label(el) === "Выбор счета и карты" && normalize(el.innerText || "") === "Счета и карты")));
-    return document.hidden && allowedSearches.includes(location.search) && !!products &&
-      !pressed(products) && !pressed(button("Без переводов"));
+    if (!products || pressed(products)) return false;
+    if (label(products) === "Выбор счета и карты" && products.getAttribute("aria-pressed") !== "false") return false;
+    const hiddenTransfers = buttons.some(el => label(el) === "Без переводов" && pressed(el));
+    return document.hidden && allowedSearches.includes(location.search) && !hiddenTransfers;
   }
   const months = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
   const dateLabel = value => /^(сегодня|вчера|за неделю|за месяц|эта неделя|этот месяц|период)$/i.test(value) ||
