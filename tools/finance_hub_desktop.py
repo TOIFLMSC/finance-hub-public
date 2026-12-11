@@ -75,7 +75,7 @@ class Upload(BaseHTTPRequestHandler):
             upstream = connection.getresponse()
             payload = upstream.read(65536)
             status = upstream.status
-            if status == 200 and json.loads(payload).get("state") == "ok":
+            if status == 200 and json.loads(payload).get("uploadReceived") is True:
                 target.unlink(missing_ok=True)
             return self.send_status(status if status in {200, 400, 409} else 503)
         except (HTTPException, OSError, ValueError):
@@ -87,13 +87,23 @@ class Upload(BaseHTTPRequestHandler):
         pass
 
 
+def relay_server(downloads):
+    relay = ThreadingHTTPServer((HOST, UPLOAD_PORT), Upload)
+    relay.downloads = downloads if downloads is not None else downloads_folder()
+    return relay
+
+
 def run(transport, *, downloads=None):
     with (Tunnel((HOST, PORT), forward_handler(transport)) as tunnel,
-          ThreadingHTTPServer((HOST, UPLOAD_PORT), Upload) as relay):
-        relay.downloads = downloads if downloads is not None else downloads_folder()
+          relay_server(downloads) as relay):
         threading.Thread(target=relay.serve_forever, daemon=True).start()
         try:
             webbrowser.open(f"http://{HOST}:{PORT}/")
             tunnel.serve_forever()
         finally:
             relay.shutdown()
+
+
+if __name__ == "__main__":
+    with relay_server(None) as server:
+        server.serve_forever()

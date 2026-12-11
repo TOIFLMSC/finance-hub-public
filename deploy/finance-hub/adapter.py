@@ -29,6 +29,8 @@ def take_snapshot(data, destination):
     source = data / DB
     if source.exists() or source.is_symlink():
         copy_database(source, destination / DB)
+        if (data / EMPTY).is_file():
+            (destination / EMPTY).touch()
     else:
         with closing(sqlite3.connect(destination / DB)) as db:
             db.execute("PRAGMA user_version=0")
@@ -79,9 +81,13 @@ def migrate(release, candidate):
 def apply(source, data):
     if any((folder / ".restore-quarantine").exists() for folder in (source, data)):
         raise ValueError("quarantined data")
-    verify(source)
+    empty = not verify(source)
+    if empty:
+        (data / EMPTY).touch()
     copy_database(source / DB, data / DB)
     (data / DB).chmod(0o660)
+    if not empty:
+        (data / EMPTY).unlink(missing_ok=True)
 
 
 def start(release, data):

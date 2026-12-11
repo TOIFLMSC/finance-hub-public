@@ -68,6 +68,21 @@ class FinanceHubDeploymentTests(unittest.TestCase):
         with connect(self.database) as db:
             self.assertEqual(db.execute("SELECT status FROM decision").fetchone()[0], "confirmed")
 
+    def test_retry_after_rollback_of_a_first_install_still_accepts_an_empty_snapshot(self):
+        self.adapter.take_snapshot(self.live, self.snapshot)
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        with connect(candidate / self.adapter.DB):
+            pass
+        self.adapter.apply(candidate, self.live)
+        self.adapter.apply(self.snapshot, self.live)
+        retry = self.root / "retry"
+        retry.mkdir()
+        self.adapter.take_snapshot(self.live, retry)
+        self.assertEqual(self.adapter.verify(retry), {})
+        self.adapter.apply(candidate, self.live)
+        self.assertFalse((self.live / self.adapter.EMPTY).exists())
+
     def test_bundle_includes_runtime_and_every_static_file_only(self):
         from finance_hub import STATIC
 
