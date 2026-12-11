@@ -269,17 +269,26 @@ class SyncService:
         except (OSError, RuntimeError):
             LOG.warning("Не удалось полностью очистить папку выгрузок Finance Hub", exc_info=True)
 
-    def finish(self, result):
+    def finish(self, result, *, uploaded=None):
         if not isinstance(result, dict) or not isinstance(result.get("id"), str):
             raise ValueError("Неверный ответ Chrome")  # noqa: TRY004 - keep the receipt validation contract
         outcome = result.get("status")
         if outcome not in ("downloaded", "login", "unavailable", "error"):
             raise ValueError("Неизвестный результат проверки")
+        if uploaded is not None and (outcome != "downloaded" or not 0 < len(uploaded) <= MAX_DOWNLOAD_BYTES):
+            raise ValueError("Некорректный размер выгрузки")
+        upload_digest = hashlib.sha256(uploaded).hexdigest() if uploaded is not None else None
         archived = None
         with self._db() as db:
             now = self._now()
             self._expire(db, now)
             row = self._row(db)
+            if upload_digest is not None:
+                committed = db.execute("SELECT digest FROM export_receipt WHERE job=?", (result["id"],)).fetchone()
+                if committed:
+                    if committed["digest"] != upload_digest:
+                        raise ValueError("Содержимое полученной выгрузки изменилось")
+                    return self._status(row) | {"uploadReceived": True}
             if row["last_id"] == result["id"]:
                 return self._status(row)
             if row["active_id"] != result["id"] or (row["state"] != "working" and outcome != "downloaded"):
@@ -291,15 +300,19 @@ class SyncService:
             if outcome == "downloaded":
                 db.execute("SAVEPOINT imported_export")
                 try:
-                    target = self._download_path(row, result.get("filename"))
-                    blob = self._read_download(target)
+                    if uploaded is None:
+                        target = self._download_path(row, result.get("filename"))
+                        blob = self._read_download(target)
+                    else:
+                        blob = uploaded
                     self._archive(blob, row["active_id"], datetime.fromtimestamp(now, MOSCOW).date())
-                    archived = target.name
+                    if uploaded is None:
+                        archived = target.name
                     counts = import_csv(db, blob, row["job_start"], row["job_end"])
                     refresh_subscriptions(db)
                     if self.subscription_ai:
                         enqueue_pending(db, now)
-                    digest = hashlib.sha256(blob).hexdigest()
+                    digest = upload_digest or hashlib.sha256(blob).hexdigest()
                     first = date.fromisoformat(row["job_start"])
                     last = date.fromisoformat(row["job_end"])
                     audit = last.isoformat() if not row["audit"] or (last - first).days >= 29 else row["audit"]
@@ -311,6 +324,8 @@ class SyncService:
                     outcome = "ok"
                 except (ValueError, OSError, sqlite3.Error, ArithmeticError) as exc:
                     db.execute("ROLLBACK TO imported_export")
+                    if upload_digest is not None and isinstance(exc, (OSError, sqlite3.Error)):
+                        raise
                     outcome = "error"
                     problem = str(exc) if isinstance(exc, ValueError) else "Не удалось прочитать или сохранить выгрузку"
                 finally:
@@ -325,4 +340,6 @@ class SyncService:
                 self._remove_download(archived)
             except (OSError, RuntimeError):
                 LOG.warning("Не удалось убрать временную загрузку Finance Hub", exc_info=True)
+        if upload_digest is not None and outcome == "ok":
+            return status | {"uploadReceived": True}
         return status

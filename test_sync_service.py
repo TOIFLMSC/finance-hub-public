@@ -54,6 +54,28 @@ class SyncServiceTests(unittest.TestCase):
             claimed = list(pool.map(lambda _: self.service.claim(), range(8)))
         self.assertEqual(sum(bool(job) for job in claimed), 1)
 
+    def test_tunnel_upload_imports_without_a_server_download_and_retries_once(self):
+        job = self.service.claim()
+        receipt = {"id": job["id"], "status": "downloaded"}
+        with patch("sync_service.import_csv", return_value={}) as importer:
+            status = self.service.finish(receipt, uploaded=b"tunneled synthetic CSV")
+            self.assertEqual(status["state"], "ok")
+            self.assertTrue(status["uploadReceived"])
+            self.service = self.new_service()
+            self.assertTrue(self.service.finish(receipt, uploaded=b"tunneled synthetic CSV")["uploadReceived"])
+            importer.assert_called_once()
+        self.assertFalse(any((self.downloads / "FinanceHub").iterdir()))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT job FROM export_receipt").fetchall(), [(job["id"],)])
+
+    def test_tunnel_upload_can_retry_after_a_temporary_disk_failure(self):
+        job = self.service.claim()
+        receipt = {"id": job["id"], "status": "downloaded"}
+        with patch.object(self.service, "_archive", side_effect=OSError), self.assertRaises(OSError):
+            self.service.finish(receipt, uploaded=b"tunneled synthetic CSV")
+        with patch("sync_service.import_csv", return_value={}):
+            self.assertTrue(self.service.finish(receipt, uploaded=b"tunneled synthetic CSV")["uploadReceived"])
+
     def test_expired_result_cannot_modify_new_job(self):
         old = self.service.claim()
         self.now += timedelta(minutes=20)

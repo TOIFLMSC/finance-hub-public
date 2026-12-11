@@ -4,9 +4,41 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from finance_hub import connect, import_snapshot, main, set_decision, snapshot
+from finance_hub import Handler, connect, import_snapshot, main, set_decision, snapshot
+from invest_client import InvestError
+
+
+class HostedRuntimeTests(unittest.TestCase):
+    def test_release_health_keeps_the_legacy_local_launcher_contract(self):
+        handler = object.__new__(Handler)
+        handler.headers = {"Host": "127.0.0.1:8765"}
+        handler.server = SimpleNamespace(server_port=8765, release_revision="a" * 40)
+        with patch.object(handler, "reply") as reply:
+            handler.path = "/healthz"
+            handler.do_GET()
+            reply.assert_called_with(200, {"status": "ok", "revision": "a" * 40})
+            handler.path = "/api/health"
+            handler.do_GET()
+            reply.assert_called_with(200, {"application": "finance-hub"})
+            handler.headers["Host"] = "finance.example"
+            handler.do_GET()
+            reply.assert_called_with(403, {})
+
+    def test_runtime_credential_rejects_multiline_and_oversize_secrets(self):
+        from invest_credentials import load_runtime_token
+
+        with tempfile.TemporaryDirectory() as folder:
+            secret = Path(folder) / "token"
+            secret.write_bytes(b"synthetic-token\n")
+            self.assertEqual(load_runtime_token(secret), "synthetic-token")
+            for content in (b"", b"synthetic\nother", b"x" * 8193, b"broken\xff"):
+                with self.subTest(content_size=len(content)):
+                    secret.write_bytes(content)
+                    with self.assertRaises(InvestError):
+                        load_runtime_token(secret)
 
 
 def write_csv(path, rows):
@@ -73,6 +105,15 @@ class ImportTests(unittest.TestCase):
         self.assertIsNone(sync["start"])
         self.assertIsNone(sync["end"])
         self.assertIsNone(sync["last_success"])
+
+    def test_prepare_database_initializes_runtime_tables_without_starting_writers(self):
+        argv = ["finance_hub.py", "--database", str(self.db), "--prepare-database"]
+        with patch("sys.argv", argv), patch("finance_hub.ThreadingHTTPServer") as server_factory:
+            main()
+        server_factory.assert_not_called()
+        with connect(self.db) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        self.assertTrue({"operation", "decision", "export_receipt", "invest_operation", "invest_reference"} <= tables)
 
     def test_explicit_bootstrap_preserves_a_populated_database(self):
         arguments = ["finance_hub.py", "--database", str(self.db), "--import-bank", str(self.bank),

@@ -40,3 +40,30 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm lint
       - run: pnpm test
+
+  release:
+    name: Linux · Verify Finance Hub release
+    needs: [python, javascript]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Package verified sources and Linux dependencies
+        run: |
+          python deploy/finance-hub/package_release.py dist/release
+          python -m pip download --only-binary=:all: -r requirements.txt -d dist/release/install-inputs
+          python deploy/pull-cd/bundle.py dist/release "$GITHUB_SHA"
+          python deploy/finance-hub/check_release.py dist/release "$GITHUB_SHA"
+      - name: Publish release for the VPS controller
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: finance-hub-${{ github.sha }}
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30

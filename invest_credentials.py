@@ -80,3 +80,16 @@ def load_token(path):
         return None
     except (OSError, UnicodeError):
         raise InvestError("token_storage_failed") from None
+
+
+def load_runtime_token(path):
+    """Read an ASCII token delivered by the app service's credential mount."""
+    try:
+        with path.open("rb") as source:
+            data = source.read(8193)
+        token = data.decode("ascii").rstrip("\r\n")
+        if not 0 < len(data) <= 8192 or not token or any(not 33 <= ord(char) <= 126 for char in token):
+            raise InvestError("token_storage_failed")
+        return token
+    except (OSError, UnicodeError):
+        raise InvestError("token_storage_failed") from None

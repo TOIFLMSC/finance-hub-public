@@ -1,6 +1,7 @@
 import {prepareCsv, clickCsv, periodSearches} from "./bank-page.js";
 
 const bridge = "http://127.0.0.1:8765/api/bridge/";
+const desktopUpload = "http://127.0.0.1:8766/upload";
 const operations = "https://www.tbank.ru/mybank/operations/";
 const alarm = "finance-hub-bridge";
 const safeId = /^[A-Za-z0-9_-]{1,80}$/;
@@ -40,7 +41,9 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
     }
     if (transfer || outbox) { suggest(); return; }
     // Download IDs persist across browser sessions. Tab IDs do not.
-    await chrome.storage.local.set({transfer:{id:job.id,created:Date.now(),downloadId:item.id}});
+    const transferRecord={id:job.id,created:Date.now(),downloadId:item.id};
+    if(job.upload===true)transferRecord.upload=true;
+    await chrome.storage.local.set({transfer:transferRecord});
     suggest({filename:expectedName(job.id),conflictAction:"uniquify"});
   }).catch(() => suggest());
   return true;
@@ -68,7 +71,10 @@ async function closeJobTab(job) {
 async function finish(job, status) {
   const result = {id:job.id,status};
   if (status === "unavailable" || status === "error") result.stage = job.stage;
-  if (status === "downloaded") result.filename = job.id + ".csv";
+  if (status === "downloaded") {
+    result.filename = job.id + ".csv";
+    if (job.upload===true) result.upload = true;
+  }
   await chrome.storage.local.set({outbox:result});
   await deliver(result,job);
 }
@@ -78,7 +84,7 @@ async function deliver(result, job) {
     await closeJobTab(job);
     await chrome.storage.session.remove(["job","taken"]);
   }
-  const response = await fetch(bridge+"result", {
+  const response = await fetch(result.upload===true ? desktopUpload : bridge+"result", {
     method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(result),
     credentials:"omit", cache:"no-store", redirect:"error", signal:AbortSignal.timeout(15000)
   });
