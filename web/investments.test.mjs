@@ -64,6 +64,36 @@ test("allocation uses the scoped snapshot and does not turn its missing remainde
   assert.doesNotMatch(markup, /Прочие активы/);
 });
 
+test("capital and account allocation keep all five fields, fixed kopecks and expandable groups", () => {
+  const entry={valuation:"2345678.9",cost:"2350000",priceGain:"-4321.1",instruments:[{label:"<Демо>"}]};
+  const allocation={classes:{share:entry},sectors:{"Товары & услуги":entry}};
+  const scoped={...overview,total:price("2345680.9"),classValues:{share:price(entry.valuation),cash:price("2"),bond:price("0")}};
+  for(const route of ["#invest/capital","#invest/first"]){
+    for(const mode of ["classes","sectors"]){
+      const html=render(route,{overview:scoped,portfolio:{...scoped,id:"first",name:"Демо"},
+        homeActivity:{allocation},homeFilters:{allocation:mode}});
+      const table=html.split('class="home-allocation"')[1].split("</table>")[0];
+      assert.equal((table.match(/scope="col"/g)||[]).length,5);
+      assert.ok(table.includes(mode==="classes"?"Акции":"Товары &amp; услуги"));
+      assert.match(table,/2\s345\s678,90\s₽/);
+      assert.match(table,/2\s350\s000,00\s₽/);
+      assert.match(table,/-4\s321,10\s₽/);
+      assert.match(table,/&lt;0,1\s%/);
+      assert.match(table,/&lt;Демо&gt;/);
+      assert.doesNotMatch(table,/<meter/);
+      if(mode==="classes") assert.match(table,/class="allocation-share">0\s%/);
+    }
+  }
+});
+
+test("allocation keeps unknown returns and uncomputable weights distinct from zero",()=>{
+  const scoped={...overview,classValues:{cash:price("-100"),share:price("300100")}};
+  const html=render("#invest/capital",{overview:scoped,homeActivity:{allocation:{classes:{share:{cost:null,priceGain:null}}}}});
+  assert.match(html,/Доли не рассчитаны/);
+  assert.match(html,/class="allocation-share">—/);
+  assert.doesNotMatch(html,/data-invest-ring/);
+});
+
 test("direct links and unknown account keep an explicit route", () => {
   assert.equal(readRoute("#invest/a%2Fb").account, "a/b");
   assert.equal(readRoute("#invest/%bad").invalid, true);
