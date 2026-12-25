@@ -157,17 +157,61 @@ sup{vertical-align:1px;font-size:14px;color:var(--muted);margin-left:3px;font-we
 @media(min-width:801px){
   .by-merchant>.spend-primary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px}
   .by-merchant>.spend-primary>.timeline{grid-area:1/2/3/3;margin-top:0}
-  .detail-pair:has(.home-widget){display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:16px}
+  .detail-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:16px}
+  .invest-section .detail-pair>.panel{margin-top:0}
+  .detail-pair>.invest-sheet,.detail-pair>.panel:nth-child(2):last-child{grid-column:1/-1}
   .lab-kpis:has(div:nth-child(6)){grid-template-columns:repeat(3,minmax(0,1fr))}
   .lab-kpis:has(div:nth-child(6)) div:nth-child(4){border:none}
 }
 .detail-pair{margin:16px 0}
 .detail-pair .invest-sheet{margin:0;container-type:inline-size}
-@container (max-width:660px){
-  .detail-pair .home-allocation:has(.home-ring){grid-template-columns:minmax(0,1fr)}
+.home-allocation{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;gap:16px}
+.home-allocation header{grid-column:1/-1;padding-bottom:0;border:0}
+.home-allocation header label{display:flex;align-items:center;gap:8px}
+.home-allocation .home-ring{max-width:160px;margin:0 auto}
+.home-allocation table{margin:0}
+.home-allocation :is(td,thead th){white-space:nowrap;overflow-wrap:normal}
+.home-allocation tbody th{width:31%;text-align:left}
+.home-allocation :is(summary,.allocation-name){display:flex;align-items:center;gap:8px;line-height:1.4;overflow-wrap:normal}
+.home-allocation summary small{flex:none;white-space:nowrap;padding:2px 6px;border-radius:6px;background:#edf3f1;font-variant-numeric:tabular-nums}
+.home-allocation summary:after{content:"";width:6px;height:6px;flex:none;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:-3px 3px 0 1px}
+.home-allocation details[open] summary:after{transform:rotate(225deg);margin-top:3px}
+.home-allocation .home-swatch{margin:0;flex:none;border-radius:3px}
+.home-allocation ul{padding-left:20px;margin:10px 0 0;font-size:12px;font-weight:530;color:var(--muted)}
+.home-allocation li+li{margin-top:5px}
+.home-allocation .allocation-share{font-weight:720}
+.home-allocation .negative{color:#ac4038}
+.home-allocation+.note{margin-top:14px}
+@container (min-width:980px){
+  .home-allocation:has(.home-ring){grid-template-columns:clamp(180px,20cqi,260px) minmax(0,1fr);column-gap:26px}
+  .home-allocation .home-ring{max-width:212px}
 }
-.detail-pair .home-ring{max-width:180px;justify-self:center;width:100%}
-.invest-section .detail-pair+.upcoming{margin-top:16px}
+@container (480px <= width < 980px){
+  .home-allocation:has(.home-ring){grid-template-columns:74px minmax(0,1fr)}
+  .home-allocation:has(.home-ring) header{grid-column:2}
+  .home-allocation .home-ring{grid-area:1/1}
+  .home-allocation .home-ring span{font-size:13px}
+  .home-allocation .home-ring small{display:none}
+  .home-allocation .invest-table{grid-column:1/-1}
+}
+@container (width < 700px){
+  #view .home-allocation :is(table,tbody){display:block;width:100%;min-width:0}
+  #view .home-allocation thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #view .home-allocation tbody tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px 10px;padding:14px 0;border-top:1px solid var(--line)}
+  #view .home-allocation tbody tr>:is(th,td){display:flex;align-items:center;justify-content:space-between;gap:4px 10px;padding:0;border:none;white-space:nowrap;font-size:14px;width:auto;flex-wrap:wrap}
+  #view .home-allocation tbody tr>th{white-space:normal;margin:0}
+  #view .home-allocation tbody tr>td:not(.allocation-share){grid-column:1/-1}
+  #view .home-allocation tbody tr>td.allocation-share{grid-area:1/2;align-self:center;line-height:1.6}
+  #view .home-allocation tbody tr>td.allocation-share:before{content:none}
+  #view .home-allocation tbody tr>td:not(.allocation-share):before{content:attr(data-field);color:var(--muted);font-size:12px}
+  .home-allocation :is(summary,.allocation-name){overflow-wrap:anywhere}
+  .home-allocation summary{min-height:32px}
+}
+@container (width < 360px){
+  #view .home-allocation tbody tr>th{grid-column:1/-1}
+  #view .home-allocation tbody tr>td.allocation-share{grid-area:auto/1/auto/-1}
+  #view .home-allocation tbody tr>td.allocation-share:before{content:attr(data-field);color:var(--muted);font-size:12px;font-weight:500}
+}
 .lab-concentration .lab-scroll{max-width:100%}
 @media(min-width:801px){
   .lab-concentration:has(.lab-ring){grid-template-columns:minmax(192px,1fr) minmax(0,2fr)}
@@ -219,7 +263,7 @@ dialog::backdrop{background:#0d1c3266}
 @media(max-width:800px){
   .overview,.review-layout,.spend-layout{grid-template-columns:minmax(0,1fr)}
   .invest-view:has(.overview){display:flex;flex-direction:column;gap:12px}
-  .detail-pair .home-widget{margin-top:12px}
+  .detail-pair>.panel{margin-top:12px}
   .overview{display:contents}.overview-status{margin:0}.upcoming{order:2}
   .invest-view .lab-tabs{display:none}#lab-section{display:block;width:100%}
   .arow{grid-template-columns:1.3fr 1fr .75fr .85fr 14px}

@@ -49,6 +49,8 @@ globalThis.financeInvestments = (() => {
   const dayFormat = new Intl.DateTimeFormat("ru-RU", {dateStyle:"short", timeZone:"Europe/Moscow"});
   const number = new Intl.NumberFormat("ru-RU", {maximumFractionDigits:9});
   const percentage = new Intl.NumberFormat("ru-RU", {style:"percent", maximumFractionDigits:1});
+  const allocationShare = ratio => ratio>0 && ratio<0.0005 ? "<0,1\u00a0%" : percentage.format(ratio);
+  const rubles = new Intl.NumberFormat("ru-RU", {style:"currency", currency:"RUB"});
   const currencies = new Map();
   let amountsHidden = false;
   const escape = value => String(value).replace(/[&<>"']/g, char => ({
@@ -208,37 +210,44 @@ globalThis.financeInvestments = (() => {
     const sharesKnown = Number.isFinite(total) && total > 0 && subtotal <= total * 1.00001 &&
       entries.every(([,value]) => Number(value.value) >= 0);
     const coverage = sharesKnown && subtotal < total * 0.99999
-      ? `<p class="note">Распределено ${percentage.format(subtotal / total)} стоимости снимка.</p>`
+      ? `<p class="note">Распределено ${escape(allocationShare(subtotal / total))} стоимости снимка.</p>`
       : sharesKnown ? "" : '<p class="note">Доли не рассчитаны для этого снимка.</p>';
+    const rub = value => {
+      if (value == null) return "—";
+      if (!validNumber(value)) return "Нет данных";
+      return amountsHidden ? "••••" : rubles.format(value);
+    };
     const colors = ["#128062","#6092d9","#a28ad7","#df954d","#319a9b","#d77869","#64749d"];
     let used = 0;
     const tips=[];
     const segments = sharesKnown ? entries.map(([kind,value], index) => {
       const before = used;
       used += Math.max(0,Number(value.value)/total*100);
-      tips.push([Math.min(100,used),`${allocationLabels[kind]||kind} · ${amount(value)} · ${percentage.format(Number(value.value)/total)}`]);
+      tips.push([Math.min(100,used),`${allocationLabels[kind]||kind} · ${amount(value)} · ${allocationShare(Number(value.value)/total)}`]);
       return `${colors[index % colors.length]} ${Math.min(100,before)}% ${Math.min(100,used)}%`;
     }) : [];
     if (used < 100){segments.push(`#dce4d9 ${used}% 100%`);tips.push([100,"Без разбивки по группам"]);}
-    return `<section class="invest-sheet">${heading}${coverage}
-      <div class="home-allocation">
+    return `<section class="invest-sheet">
+      <div class="home-allocation">${heading}
       ${sharesKnown ? `<div class="home-ring" aria-hidden="true" data-home-ring="conic-gradient(${segments.join(",")})" data-invest-ring="${escape(JSON.stringify(tips))}">
-        <span>${percentage.format(Math.min(1,subtotal/total))}<small>${bySector ? "по секторам" : "по классам активов"}</small></span></div>` : ""}
-      <div class="invest-table"><table><thead><tr><th scope="col">${bySector ? "Сектор" : "Класс"}</th>
-      <th scope="col">Оценка</th>${current ? '<th scope="col">Себестоимость</th><th scope="col">Результат по позиции</th>' : ""}
+        <span>${escape(allocationShare(Math.min(1,subtotal/total)))}<small>${bySector ? "по секторам" : "по классам активов"}</small></span></div>` : ""}
+      <div class="invest-table">${coverage}<table><thead><tr><th scope="col">${bySector ? "Сектор" : "Класс"}</th>
+      <th scope="col">Оценка</th>${current ? '<th scope="col">Себестоимость</th><th scope="col">Результат</th>' : ""}
       <th scope="col">Доля</th></tr></thead>
       <tbody>${entries.map(([kind,value], index) => {
         const ratio = sharesKnown ? Math.min(1, Number(value.value) / total) : null;
         const meta = current?.[kind];
         const swatch = sharesKnown ? `<i class="home-swatch" data-home-swatch="${colors[index % colors.length]}" aria-hidden="true"></i>` : "";
         const label = escape(allocationLabels[kind] || kind);
+        const name = `${swatch}<span>${label}</span>`;
         const group = meta?.instruments?.length ? `<details data-home-details="allocation-${escape(kind)}">
-          <summary>${swatch}${label} <small> · ${meta.instruments.length}</small></summary>
-          <ul>${meta.instruments.map(item=>`<li>${escape(item.label)}</li>`).join("")}</ul></details>` : swatch + label;
-        const rub = value => value == null ? "—" : amount({value,currency:"RUB"});
-        return `<tr><th scope="row">${group}</th><td>${amount(value)}</td>
-          ${current ? `<td>${rub(meta?.cost)}</td><td>${rub(meta?.priceGain)}</td>` : ""}
-          <td>${ratio === null ? "—" : `<span class="invest-weight"><meter min="0" max="1" value="${ratio}" aria-hidden="true"></meter>${percentage.format(ratio)}</span>`}</td></tr>`;
+          <summary>${name}<small>${meta.instruments.length}</small></summary>
+          <ul>${meta.instruments.map(item=>`<li>${escape(item.label)}</li>`).join("")}</ul></details>` : `<span class="allocation-name">${name}</span>`;
+        const gain = Number(meta?.priceGain);
+        const tone = gain>0 ? "positive" : gain<0 ? "negative" : "";
+        return `<tr><th scope="row">${group}</th><td>${rub(value.value)}</td>
+          ${current ? `<td>${rub(meta?.cost)}</td><td class="${tone}">${rub(meta?.priceGain)}</td>` : ""}
+          <td class="allocation-share">${ratio === null ? "—" : escape(allocationShare(ratio))}</td></tr>`;
       }).join("")}</tbody></table></div></div>
       ${current ? '<p class="note">Облигации участвуют в оценке секторов при наличии НКД. Себестоимость и результат относятся к текущим позициям в рублях.</p>' : ""}</section>`;
   }
@@ -268,8 +277,8 @@ globalThis.financeInvestments = (() => {
         ${overview.coverage?.known && valuationState(overview) !== "stale" ? ` · Оценено ${overview.coverage.assessed} из ${overview.coverage.known} счетов` : ""}</p></div>
       ${headline(overview,activity)}
       <div class="invest-scope-links"><a href="#invest/analytics">Аналитика всех счетов</a><a href="#invest/payouts">Календарь выплат</a></div>
-      <div class="detail-pair">${renderAllocation(overview,activity,allocation)}${goal}</div>
-      ${!amountsHidden && overview.total ? globalThis.financeDashboard.payouts(activity,error,amount) : ""}
+      <div class="detail-pair">${renderAllocation(overview,activity,allocation)}${goal}
+      ${!amountsHidden && overview.total ? globalThis.financeDashboard.payouts(activity,error,amount) : ""}</div>
       <section class="invest-section"><h2>Счета в обзоре</h2>${renderCards(overview)}</section>`;
   }
 
@@ -314,8 +323,8 @@ globalThis.financeInvestments = (() => {
       <article class="panel space positions"><div class="between"><h2>Позиции</h2>
         ${portfolio.positions?.length ? '<input type="search" id="home-position-search" placeholder="Тикер или код" aria-label="Поиск по позициям">' : ""}
       </div>${renderPositions(portfolio.positions)}<p class="empty" hidden>Совпадений нет.</p></article>
-      <div class="detail-pair">${renderAllocation(portfolio,state.homeActivity,state.homeFilters?.allocation)}${goal}</div>
-      <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>`;
+      <div class="detail-pair">${renderAllocation(portfolio,state.homeActivity,state.homeFilters?.allocation)}${goal}
+      <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article></div>`;
   }
 
   const visibleAccount = (account,showInactive) => showInactive || (
