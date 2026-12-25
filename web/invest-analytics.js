@@ -40,7 +40,7 @@ globalThis.financeAnalytics = (() => {
   function paymentRows(rows, accounts, announced = false) {
     const regular = {dividend:"Дивидендная бумага",coupon:"Облигация",amortization:"Облигация",redemption:"Облигация"};
     return rows.map(row => `<tr><td>${dayText(row.date)}</td><td>${escape(kinds[row.kind] || "Выплата")}</td>
-      <td>${escape(row.label || row.ticker || regular[row.kind] || "Инструмент")}${!row.label&&!row.ticker&&row.instrument?
+      <td><button type="button" data-row-details class="link">${escape(row.label || row.ticker || regular[row.kind] || "Инструмент")}</button>${!row.label&&!row.ticker&&row.instrument?
         ` <details><summary>Код бумаги</summary><code>${escape(row.instrument)}</code></details>`:""}</td><td>${announced
         ? `${row.status === "canceled" ? "Отменено" : row.status === "default" ? "Дефолт" : "Объявлено"}${
           row.rightsDate || (row.kind === "dividend" && row.sourceTime)
@@ -51,16 +51,20 @@ globalThis.financeAnalytics = (() => {
         ? number(row.estimate.value, row.estimate.currency) : "—"}</td>` : ""}</tr>`).join("");
   }
 
-  function payouts(data, accounts, kind) {
+  function payouts(data, accounts, kind, selected) {
+    const active=selected==="future"&&!data.activity?"posted":selected;
+    const panels=[["future","Предстоят"],["posted","Получено"],["announced","Объявления"]];
     const posted = kind ? data.posted.filter(row => row.kind === kind) : data.posted;
     const announced = kind ? data.announced.filter(row => row.kind === kind) : data.announced;
     const future=(data.activity?.upcoming||[]).filter(row=>!kind||row.kind===kind)
       .map(row=>({...row,estimate:row.snapshotEstimate}));
     const coverage=data.activity?.issuerCoverage;
     const filteredTotals=Map.groupBy(posted.filter(row=>row.amount),row=>row.amount.currency);
-    return `<label>Вид выплаты <select id="analytics-payout-kind"><option value="">Все виды</option>${Object.entries(kinds).map(([key, label]) =>
-      `<option value="${key}"${key === kind ? " selected" : ""}>${label}</option>`).join("")}</select></label>
-      <article class="panel space"><h3>Фактически зачислено</h3>
+    return `<div class="payout-switch"><div class="periods">${panels.map(([key,title])=>
+      `<button id="payment-${key}" data-payout-panel="${key}" aria-pressed="${key===active}"
+        ${key==="future"&&!data.activity?"disabled":""}>${title}</button>`).join("")}</div><label>Вид выплаты <select id="analytics-payout-kind"><option value="">Все виды</option>${Object.entries(kinds).map(([key, label]) =>
+      `<option value="${key}"${key === kind ? " selected" : ""}>${label}</option>`).join("")}</select></label></div>
+      <article class="panel space"${active==="posted"?"":" hidden"}><h3>Фактически зачислено</h3>
       ${data.postedCoverage !== "complete" ? `<p class="note">${data.postedCoverage === "partial"
         ? "Журнал покрывает часть периода. Показаны найденные зачисления." : "Покрытие журнала за период не подтверждено."}</p>` : ""}
       <div class="analytics-totals">${kind?[...filteredTotals].map(([currency,rows])=>
@@ -70,20 +74,20 @@ globalThis.financeAnalytics = (() => {
       ${!kind?Object.entries(data.taxTotals).map(([currency, value]) =>
         `<span>Удержанные налоги <strong>${number(value, currency)}</strong></span>`).join(""):""}</div>
       ${posted.length || data.postedCoverage === "complete" ? paymentTable(posted, accounts, false) : ""}</article>
-      <article class="panel space"><h3>Объявления за выбранный период</h3><p class="note">Оценка по счёту учитывает количество бумаг по журналу на дату реестра. Налог по объявлению не рассчитан.</p>
+      <article class="panel space"${active==="announced"?"":" hidden"}><h3>Объявления за выбранный период</h3><p class="note">Период задан по дате выплаты. Дата публикации недоступна. Оценка по счёту учитывает количество бумаг по журналу на дату реестра. Налог по объявлению не рассчитан.</p>
       ${data.historicalRefresh?`<button type="button" class="light" id="invest-payout-history-refresh"
         ${data.historicalRefresh.state==="loading"?"disabled":""}>Загрузить объявления за период</button>
         ${jobLabels[data.historicalRefresh.state]?`<p class="note" role="status">${escape(jobLabels[data.historicalRefresh.state])}${data.historicalRefresh.reason?" · "+escape(reason(data.historicalRefresh.reason)):""}</p>`:""}`:""}
       ${paymentTable(announced, accounts, true)}</article>
-      ${data.activity?`<article class="panel space"><h3>Предстоящие выплаты</h3>
+      ${data.activity?`<article class="panel space"${active==="future"?"":" hidden"}><h3>Предстоящие выплаты</h3>
       <p class="note">${coverage?.checked?`Проверено ${coverage.checked} из ${coverage.total} инструментов · до ${dayText(data.activity.futureThrough)}`:
         "Календарь ещё не загружен. Нажмите «Обновить выплаты»."} Оценка будущих зачислений использует текущие позиции.</p>
-      ${future.length?paymentTable(future, accounts, true):coverage?.checked?'<p class="empty">В выбранном виде пока нет объявлений.</p>':""}</article>`:""}`;
+      ${future.length?paymentTable(future, accounts, true, true):coverage?.checked?'<p class="empty">В выбранном виде пока нет объявлений.</p>':""}</article>`:""}`;
   }
 
-  function paymentTable(rows, accounts, announced) {
+  function paymentTable(rows, accounts, announced, future=false) {
     if (!rows.length) return '<p class="empty">За выбранный период записей нет.</p>';
-    return `<div class="analytics-scroll"><table><thead><tr><th>Дата</th><th>Вид</th><th>Инструмент</th>
+    return `<div class="analytics-scroll"><table><thead><tr><th>${future?"Плановая дата выплаты":announced?"Дата выплаты по объявлению":"Дата зачисления"}</th><th>Вид</th><th>Инструмент</th>
       <th>${announced ? "Событие" : "Портфель"}</th><th>${announced ? "На бумагу" : "Сумма"}</th>${announced ? "<th>Оценка по счёту</th>" : ""}</tr></thead><tbody>
       ${paymentRows(rows, accounts, announced)}</tbody></table></div>`;
   }
@@ -170,7 +174,7 @@ globalThis.financeAnalytics = (() => {
     const scope = route.account ? "/" + escape(encodeURIComponent(route.account)) : "";
     const refresh = analytics?.refresh;
     const preset=state.payoutPeriod||"range";
-    return `<h2>${payoutPage ? "Календарь выплат" : "Историческая аналитика"}</h2>
+    return `<h1>${payoutPage ? "Выплаты" : "Историческая аналитика"}</h1>
       <form id="invest-analytics-filters" class="filters invest-journal-filters">
         <label>Портфель<select name="account"${payoutPage?' id="payout-account"':""}><option value="">Все портфели</option>${accounts.map(account =>
           `<option value="${escape(account.id)}"${account.id === route.account ? " selected" : ""}>${escape(account.name)}</option>`).join("")}</select></label>
@@ -189,7 +193,7 @@ globalThis.financeAnalytics = (() => {
         <button class="light" type="button" data-analytics-period="year">С начала года</button></div>`}
       ${analyticsError || jobLabels[refresh?.state] ? `<p class="note" role="status">${escape(analyticsError || jobLabels[refresh.state])}
         ${refresh?.reason ? ` · ${escape(reason(refresh.reason))}` : ""}</p>` : ""}
-      ${analytics ? payoutPage ? payouts(analytics, accounts, payoutKind) : performance(analytics, accounts, analyticsPane, analyticsStructure)
+      ${analytics ? payoutPage ? payouts(analytics, accounts, payoutKind, state.payoutPanel||"future") : performance(analytics, accounts, analyticsPane, analyticsStructure)
         : analyticsError ? "" : '<p class="note">Читаем историю…</p>'}`;
   }
 

@@ -20,8 +20,9 @@ def package(destination):
         shutil.copyfile(ROOT / f"{name}.py", destination / f"{name}.py")
     shutil.copyfile(ROOT / "requirements.txt", destination / "requirements.txt")
     (destination / "web").mkdir()
+    shutil.copyfile(ROOT / "web/OFL.txt", destination / "web/OFL.txt")
     for path in (ROOT / "web").iterdir():
-        if path.is_file() and path.suffix in {".js", ".css", ".html", ".ico"}:
+        if path.is_file() and path.suffix in {".js", ".css", ".html", ".ico", ".ttf"}:
             shutil.copyfile(path, destination / "web" / path.name)
 
 

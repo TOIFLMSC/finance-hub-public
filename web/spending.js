@@ -53,7 +53,10 @@ globalThis.financeSpending = (() => {
     if (selection.account) accounts.add(selection.account);
     if (selection.category) categories.add(selection.category);
     if (selection.status) statuses.add(selection.status);
-    return `<form class="filters" id="spending-filters">
+    return `<details class="filter-drawer"><summary>Фильтры · ${escape(selection.account||"Все карты")} · ${escape(dateLabel(selection.start))} — ${escape(dateLabel(selection.end))} · ${escape(selection.currency)}
+      ${[selection.category,selection.merchant,selection.q,captions[selection.kind],selection.status,
+      selection.mode==="estimated"?"Оценочные списания":selection.mode==="expenses"?"Расходы и возвраты":""].filter(Boolean).map(v=>" · "+escape(v)).join("")}</summary>
+      <form class="filters" id="spending-filters">
       <label>От<input type="date" name="start" value="${escape(selection.start)}" required></label>
       <label>До<input type="date" name="end" value="${escape(selection.end)}" required></label>
       <label>Счёт<select name="account">${selectOptions([["", "Все счета"], ...Array.from(accounts, item => [item, item])], selection.account || "")}</select></label>
@@ -65,15 +68,17 @@ globalThis.financeSpending = (() => {
       <label>Категория<select name="category">${selectOptions([["","Все категории"], ...Array.from(categories,item => [item,item])], selection.category)}</select></label>
       <label>Вид<select name="kind">${selectOptions([["","Все виды"], ["unknown", "Вид не подтверждён"], ...Object.entries(captions)], selection.kind)}</select></label>
       <label>Статус<select name="status">${selectOptions([["","Все статусы"], ...Array.from(statuses,item => [item,item])], selection.status)}</select></label>` : ""}
-      <button class="light" type="submit">Применить</button></form>`;
+      <button class="light" type="submit">Применить</button></form></details>`;
   }
 
   function ranking(title, input, selection, type, fallback = "expenses") {
     const time = type === "bucket";
     const rows = time ? input : input.slice(0, 12);
+    const vertical=time&&rows.length>1&&rows.length<=40&&rows.every(row=>row.net!=null&&row.net>=0);
+    const gross=input.reduce((sum,row)=>sum+(row.gross||0),0);
     const scale = Math.max(1, ...rows.map(row => Math.abs(time ? row.net : row.gross)));
-    return `<article class="panel space"><h2>${title}</h2>${type === "category" && rows.length ? '<p class="note">Доли от всех списаний в выборке.</p>' : ""}${rows.length ? `<div class="categories">
-      ${rows.map(row => {
+    return `<article class="panel space ${time?"timeline":"ranking"}"><div class="between"><h2>${title}</h2>${time?"":`<strong>${amount(gross,selection.currency)}</strong>`}</div>${type === "category" && rows.length ? '<p class="note">Доли от всех списаний в выборке.</p>' : ""}${rows.length ? `<div class="${vertical?"daily-bars":"categories"}">
+      ${rows.map((row,k) => {
         const compact = time && row.key.length === 7;
         const first = time ? compact ? row.key + "-01" : row.key : selection.start;
         const end = compact ? new Date(Date.UTC(Number(row.key.slice(0, 4)), Number(row.key.slice(5, 7)), 0))
@@ -82,30 +87,36 @@ globalThis.financeSpending = (() => {
           end:end > selection.end ? selection.end : end} : {[type]:row.key};
         const destination = link("spend-operations", {...selection, ...criteria, mode:fallback, page:"1"});
         const shown = time ? row.net : row.gross;
-        const share = !time && type === "category" && input.some(entry => entry.gross > 0)
-          ? ` · ${number.format(row.gross / input.reduce((sum, entry) => sum + entry.gross, 0) * 100)}%` : "";
+        if(vertical) {
+          const tooltip=escape(dateLabel(row.key)+" · "+amount(shown,selection.currency));
+          return `<a class="day-bar" href="${escape(destination)}" aria-label="${tooltip}" title="${tooltip}">
+            <i data-height="${Math.max(0,shown/scale*95)}" class="${shown===scale?"peak":""}"></i>
+            <span>${k%Math.ceil(rows.length/6)===0?escape(row.key.slice(-2)):""}</span></a>`;
+        }
+        const share = !time && gross>0 ? `<small>${number.format(row.gross/gross*100)}%</small>` : "";
         return `<a class="cat spend-rank" href="${escape(destination)}"><span>${escape(time ? dateLabel(row.key) : row.key)}</span>
-          <progress value="${Math.abs(shown)}" max="${scale}" aria-hidden="true"></progress>
-          <b>${amount(shown, selection.currency)}${share}</b></a>`;
+          <progress value="${Math.abs(shown)}" max="${time?scale:gross||1}" aria-hidden="true"></progress>
+          ${share}<b>${amount(shown, selection.currency)}</b></a>`;
       }).join("")}</div>` : '<p class="empty">Подтверждённых данных для этого графика пока нет.</p>'}</article>`;
   }
 
-  function overviewCards(summary, selection, candidateCount) {
+  function overviewCards(summary, selection, candidateCount, details) {
     const estimate = summary.estimated;
     const showEstimate = summary.net == null && estimate;
-    return `<article class="panel hero"><span class="eyebrow">${showEstimate
+    return `<article class="panel hero"><div class="between"><span class="eyebrow">${showEstimate
       ? "Оценка списаний по дате операции" : "Подтверждённые расходы за вычетом возвратов"}</span>
+      <a href="${escape(link(details?"spend":"spend-analytics",selection))}">${details?"Обзор":"Аналитика"} ↗</a></div>
       <strong class="big">${amount(showEstimate ? estimate.gross : summary.net, selection.currency)}</strong>
       ${showEstimate ? '<span class="note">Подтверждённая сумма недоступна. Оценка использует знак суммы и банковскую категорию.</span>' : ""}
       <span class="note">Списания ${amount(summary.gross, selection.currency)} · Возвраты ${amount(summary.refunds, selection.currency)}</span>
       <span class="note">${coverageLabels[summary.coverage.state]}${summary.unconfirmed
-        ? ` · Без подтверждённого вида, даты или связи: ${summary.unconfirmed}` : ""}</span></article>
-      <p class="note space"><a href="#subscriptions">Подписки</a> · Серий в очереди: ${candidateCount}</p>`;
+        ? ` · Без подтверждённого вида, даты или связи: ${summary.unconfirmed}` : ""}</span>
+      <a class="note" href="#subscriptions">Подписки → Серий в очереди: ${candidateCount}</a></article>`;
   }
 
   function comparison(point, currency) {
     if (!point) return '<p class="note space">Для сравнения периодов нужен сопоставимый охват подтверждённых операций.</p>';
-    return `<article class="panel space"><h2>Сопоставимый период</h2><p>По ${dateLabel(point.currentEnd)} ·
+    return `<article class="comparison"><h2>Сопоставимый период</h2><p>По ${dateLabel(point.currentEnd)} ·
       ${amount(point.currentNet, currency)}. С ${dateLabel(point.start)} по ${dateLabel(point.end)} · ${amount(point.net, currency)}.</p>
       <p class="note">Изменение ${point.currentNet > point.net ? "+" : ""}${amount(point.currentNet - point.net, currency)}.</p></article>`;
   }
@@ -114,18 +125,23 @@ globalThis.financeSpending = (() => {
     const page = Number(selection.page || 1);
     const pages = Math.max(1, Math.ceil(data.total / data.limit));
     const label = [selection.category, selection.merchant, selection.q].filter(Boolean).map(escape).join(" · ");
-    return `<article class="panel"><div class="between"><h2>Журнал операций</h2><span>${data.total} записей</span></div>
+    let previous="";
+    return `<article class="panel journal"><div class="between"><h2>Журнал операций</h2><span>${data.total} записей</span>
+        ${data.rows.length ? '<input type="search" id="spend-search" placeholder="Поиск на странице" aria-label="Поиск на странице операций">' : ""}</div>
       ${coverage ? `<p class="note">${coverageLabels[coverage.state]}</p>` : ""}
       ${label ? `<p class="note">${label} <a href="${escape(link("spend-operations", {...selection, category:"", merchant:"", q:"", page:"1"}))}">Снять фильтр</a></p>` : ""}
-      ${data.rows.length ? `<div class="spend-table"><table><thead><tr><th>Дата</th><th>Операция</th><th>Категория</th>
-        <th>Вид и статус</th><th>Сумма</th></tr></thead><tbody>${data.rows.map(row => `<tr>
-        <td>${dateLabel(selection.mode === "estimated" ? row.occurred : row.posted || row.occurred)}${row.posted && selection.mode !== "estimated"
-          ? "" : '<small class="stack">Дата операции</small>'}</td>
-        <td><button class="link" type="button" data-spend-operation="${row.id}">${escape(row.merchant)}</button>
-        <small class="stack">${escape(row.account)}</small></td><td>${escape(row.category || "Без категории")}</td>
-        <td>${captions[row.kind] || "—"} · ${escape(row.status)}</td><td>${amount(row.cents, row.currency)}</td></tr>`).join("")}
-        </tbody></table></div>` : `<p class="empty">${coverage?.state === "complete"
+      ${data.rows.length ? data.rows.map(row=>{
+        const posted=selection.mode!=="estimated"&&row.posted;
+        const day=dateLabel(posted||row.occurred);
+        const group=day===previous?"":`<h3>${escape(day)}</h3>`;
+        previous=day;
+        return `${group}<button class="movement" type="button" data-spend-operation="${escape(row.id)}">
+          <span class="movement-label"><i class="symbol" aria-hidden="true">${row.cents>0?"↙":"↗"}</i>${escape(row.merchant)}<small>${escape(row.category||"Без категории")} · ${escape(row.account)} · ${captions[row.kind]||"—"}</small></span>
+          <span class="${row.cents>0?"positive":""}">${row.cents>0?"+":""}${amount(row.cents,row.currency)}
+          <small>${escape(row.status)}${posted?"":" · Дата операции"}</small></span></button>`;
+      }).join("") : `<p class="empty">${coverage?.state === "complete"
           ? "За выбранный период записей нет." : "В загруженных данных подходящих записей нет."}</p>`}
+      <p class="empty" hidden>На этой странице совпадений нет.</p>
       <div class="pager">${page > 1 ? `<a class="light" href="${escape(link("spend-operations", {...selection, page:page - 1}))}">Назад</a>` : ""}
       <small>${page} / ${pages}</small>${page < pages ? `<a class="light" href="${escape(link("spend-operations", {...selection, page:page + 1}))}">Далее</a>` : ""}</div></article>`;
   }
@@ -139,16 +155,16 @@ globalThis.financeSpending = (() => {
     if (!summary) return header + waiting;
     const details = route.section === "spend-analytics";
     const estimate = summary.estimated;
-    return header + overviewCards(summary, selection, candidateCount) + comparison(summary.comparison, selection.currency)
+    return header + `<div class="spend-layout ${details?"by-merchant":""}"><div class="spend-primary">` + overviewCards(summary, selection, candidateCount, details) + comparison(summary.comparison, selection.currency)
       + (summary.net != null ? ranking("Динамика", summary.buckets, selection, "bucket")
-        + ranking("Категории", summary.categories, selection, "category")
-        + (details ? ranking("Получатели", summary.merchants, selection, "merchant") : "") : "")
+        + "</div>" + ranking("Категории", summary.categories, selection, "category")
+        + (details ? ranking("Получатели", summary.merchants, selection, "merchant") : "") : "</div>")
       + (estimate ? `${summary.net != null ? `<article class="panel space"><h2>Оценка списаний по дате операции</h2>
         <p>${amount(estimate.gross, selection.currency)} · ${estimate.count} операций</p>
         <p class="note">В CSV для этих строк не указаны дата проведения или вид движения. Оценка использует знак суммы и банковскую категорию.</p></article>` : ""}
         ${ranking("Динамика оценочных списаний", estimate.buckets, selection, "bucket", "estimated")}
         ${ranking("Категории в оценке списаний", estimate.categories, selection, "category", "estimated")}
-        ${details ? ranking("Получатели в оценке списаний", estimate.merchants, selection, "merchant", "estimated") : ""}` : "");
+        ${details ? ranking("Получатели в оценке списаний", estimate.merchants, selection, "merchant", "estimated") : ""}` : "") + "</div>";
   }
 
   function refundOptions(row, selectedValue = null, selectedLabel = null) {

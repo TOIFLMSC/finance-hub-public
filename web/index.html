@@ -1,23 +1,48 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="/favicon.ico" type="image/x-icon">
-<title>Finance Hub · Личный кабинет</title><link rel="stylesheet" href="/styles.css"><script src="/invest-journal.js" defer></script><script src="/invest-analytics.js" defer></script><script src="/invest-analysis.js" defer></script><script src="/invest-home.js" defer></script><script src="/invest-home-tools.js" defer></script><script src="/invest-chart-details.js" defer></script><script src="/investments.js" defer></script><script src="/spending.js" defer></script><script src="/subscription-review.js" defer></script><script src="/app.js" defer></script></head>
+<title>Finance Hub · Личный кабинет</title><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/dashboard.css">
+<script src="/dashboard.js" defer></script>
+<script src="/invest-journal.js" defer></script><script src="/invest-analytics.js" defer></script><script src="/invest-analysis.js" defer></script><script src="/invest-home.js" defer></script><script src="/invest-home-tools.js" defer></script><script src="/invest-chart-details.js" defer></script><script src="/investments.js" defer></script><script src="/spending.js" defer></script><script src="/subscription-review.js" defer></script><script src="/app.js" defer></script></head>
 <body><a class="skip-link" href="#page-main">К содержимому</a>
-<header class="topbar"><strong class="brand"><i aria-hidden="true">◩</i> Finance Hub</strong>
-<nav aria-label="Разделы"><a href="#invest">Инвестиции</a><a href="#spend">Траты</a></nav></header>
-<aside aria-label="Подразделы">
-<nav id="invest-nav" aria-label="Инвестиции" hidden><a href="#invest">Все портфели</a><a href="#invest/analytics">Аналитика</a><a href="#invest/payouts">Выплаты</a><a href="#invest/operations">Журнал операций</a></nav>
-<nav id="spend-nav" aria-label="Траты"><a href="#spend">Обзор трат</a><a href="#spend/analytics">Аналитика</a><a href="#spend/operations">Операции</a><a href="#subscriptions">Подписки</a></nav>
-<small class="local">На этом компьютере</small></aside>
-<main id="page-main" tabindex="-1"><header id="spend-controls"><span id="coverage"></span><div class="sync-controls"><span id="sync-state" role="status"></span><button class="light" id="refresh">Обновить сейчас</button></div></header>
-<header id="invest-controls" hidden><span>Т‑Инвестиции</span><div class="sync-controls">
-<span id="invest-job-status" role="status"></span><span id="invest-update-status" role="status"></span><button class="light" id="invest-refresh">Обновить оценку</button>
-<details class="invest-settings"><summary>Настройки</summary>
+<aside class="rail">
+<a class="brand" href="#invest"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><path d="M2 16L10 11V29H2Z" fill="#169274"/><path d="M13 9L21 4V22L13 27Z" fill="#09604d"/><path d="M24 4L31 0V14L24 19Z" fill="#82bc51"/></svg>Finance Hub</a>
+<div class="rail-links">
+<nav id="invest-nav" aria-label="Инвестиции"><strong>Инвестиции</strong>
+<a href="#invest"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>Все портфели</a>
+<a href="#invest/capital"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a9 9 0 1 0 11 11H10z M14 2a9 9 0 0 1 8 8h-8z"/></svg>Мой капитал</a>
+<a href="#invest/analytics"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M7 15l4-5 4 3 6-8"/></svg>Аналитика</a>
+<a href="#invest/payouts"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v16H3z M7 3v4m10-4v4M3 10h18M8 15h2m4 0h2"/></svg>Выплаты</a>
+<a href="#invest/operations"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11"/></svg>Журнал</a></nav>
+<nav id="spend-nav" aria-label="Траты"><strong>Траты</strong>
+<a href="#spend"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h16V8M21 12h-6v4h6"/></svg>Обзор</a>
+<a href="#spend/analytics"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-8m7 8V4m7 16V9"/></svg>Аналитика</a>
+<a href="#spend/operations"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17l-4-4M21 17H4l4 4"/></svg>Операции</a>
+<a href="#subscriptions"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10V8q0-3 3-3h14l-3-3M21 14v2q0 3-3 3H4l3 3"/></svg>Подписки</a></nav>
+<nav aria-label="Параметры"><a href="#settings"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 17h9m5 0h4M8 4h5v4H8zM12 15h5v4h-5z"/></svg>Настройки</a></nav></div>
+</aside>
+<main id="page-main" tabindex="-1">
+<header class="mast">
+<div id="page-title"></div>
+<div id="invest-controls" hidden><strong>Т‑Инвестиции</strong>
+<span id="invest-stamp"></span><span id="invest-job-status" role="status"></span><span id="invest-update-status" role="status"></span></div>
+<div id="spend-controls"><strong>Т‑Банк · CSV</strong><span id="coverage"></span><span id="sync-state" role="status"></span></div>
+<button type="button" class="icon-control" id="privacy" title="Скрыть суммы" aria-label="Скрыть суммы"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg></button>
+<button type="button" class="icon-control" id="invest-refresh" title="Обновить оценку" aria-label="Обновить оценку"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10A8 8 0 1 0 19 17M20 4v6h-6"/></svg></button>
+<button type="button" class="icon-control" id="refresh" title="Обновить выписку" aria-label="Обновить выписку"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10A8 8 0 1 0 19 17M20 4v6h-6"/></svg></button>
+</header>
+<section id="settings" hidden>
+<article class="panel preferences"><h2>Счета и доходность</h2>
 <label><input type="checkbox" id="invest-show-inactive"> Показывать неактивные счета</label><small>Закрытые и неподдерживаемые счета</small>
 <label><input type="checkbox" id="invest-exclude-unpriced-returns" aria-describedby="invest-exclude-unpriced-hint"> Исключать бумаги без котировок из прибыли и XIRR</label>
 <small id="invest-exclude-unpriced-hint">Когда расчёт по остальным активам подтверждён. Бумаги остаются в портфеле.</small>
-</details></div></header>
+</article>
+<div id="settings-status"></div></section>
 <div id="view" aria-live="off"><h1>Загружаем историю…</h1></div>
 <p id="notice" role="status"></p></main>
+<nav class="bottom" aria-label="Быстрый переход">
+<a href="#invest"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>Счета</a><a href="#invest/analytics"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M7 15l4-5 4 3 6-8"/></svg>Аналитика</a><a href="#spend"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h16V8M21 12h-6v4h6"/></svg>Траты</a>
+<button type="button" id="more" aria-haspopup="dialog"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>Ещё</button>
+</nav>
 <dialog aria-labelledby="dialog-title"><button id="close" aria-label="Закрыть">×</button><div id="details"></div></dialog>
 </body></html>

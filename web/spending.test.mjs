@@ -47,3 +47,13 @@ test("refund detail keeps original and local categories and a known linked purch
   assert.match(markup, /value="Local"/);
   assert.match(markup, /value="1" selected/);
 });
+
+test("filter caption escapes route values and daily bars link to that day",()=>{
+  const page={section:"spend"};
+  const bad=render(page,{summary,selection:{...selection,start:"<svg>" }},0);
+  assert.doesNotMatch(bad,/<svg>/);
+  const buckets=[{key:"2026-11-01",net:350},{key:"2026-11-02",net:500}];
+  const chart=render(page,{summary:{...summary,estimated:null,net:850,buckets},selection},0);
+  assert.match(chart,/class="day-bar"/);
+  assert.match(chart,/start=2026-11-02&amp;end=2026-11-02/);
+});

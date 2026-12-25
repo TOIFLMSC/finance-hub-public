@@ -4,6 +4,9 @@ globalThis.financeJournal = (() => {
   const escape = value => String(value ?? "").replace(/[&<>"']/g, character => ({
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;",
   })[character]);
+  const journalMoney=new Intl.NumberFormat("ru-RU",{maximumFractionDigits:9,signDisplay:"exceptZero"});
+  const paymentLabel=money=>money?.value!=null && Number.isFinite(Number(money.value)) && money.currency
+    ? journalMoney.format(money.value)+" "+(money.currency==="RUB"?"₽":escape(money.currency)) : "—";
   const displayMoney = value => value?.currency ? `${escape(value.value)} ${escape(value.currency)}` : "—";
   const mosDay = new Intl.DateTimeFormat("sv-SE", {year:"numeric", month:"2-digit", day:"2-digit", timeZone:"Europe/Moscow"});
   const time = new Intl.DateTimeFormat("ru-RU", {dateStyle:"short", timeStyle:"short", timeZone:"Europe/Moscow"});
@@ -56,7 +59,10 @@ globalThis.financeJournal = (() => {
     const reportState = report?.state === "pending" ? "Проверить готовность" : "Запросить отчёт";
     const pages = Math.max(1, Math.ceil((journal?.total || 0) / (journal?.limit || 50)));
     const active = Number(filters.page || 1);
-    return `<h2>Журнал операций</h2>
+    return `<h1>Журнал операций</h1>
+      <details class="filter-drawer"><summary>Фильтры · ${escape(filters.from)} — ${escape(filters.to)}
+      ${filters.account?" · "+escape(accounts.find(a=>a.id===filters.account)?.name||"Выбранный счёт"):" · Все счета"}
+      ${[filters.instrument,types[filters.kind],states[filters.state]].filter(Boolean).map(v=>" · "+escape(v)).join("")}</summary>
       <form id="invest-journal-filters" class="filters invest-journal-filters">
         <label>Счёт<select name="account">${options(accounts.map(a => [a.id, a.name]), filters.account, "Все счета")}</select></label>
         <label>От<input name="from" type="date" required value="${escape(filters.from)}"></label>
@@ -65,7 +71,7 @@ globalThis.financeJournal = (() => {
         <label>Тип<select name="kind">${options(Object.entries(types), filters.kind, "Все типы")}</select></label>
         <label>Статус<select name="state">${options(Object.entries(states), filters.state, "Все статусы")}</select></label>
         <button class="light" type="submit">Применить</button>
-      </form>
+      </form></details>
       <div class="actions">
         <button class="light" type="button" id="invest-journal-refresh"${busy ? " disabled" : ""}>Загрузить журнал</button>
         <a class="cta" href="/api/invest/operations.csv?${escape(query(filters, ["from","to","account","instrument","kind","state"]))}">Экспорт CSV</a>
@@ -76,7 +82,7 @@ globalThis.financeJournal = (() => {
       ${matchingCoverage.length ? `<details class="invest-coverage"><summary>Подтверждённые диапазоны</summary><ul>
         ${matchingCoverage.map(window => `<li>${escape(accounts.find(a => a.id === window.account)?.name || "Счёт")} ·
           ${displayDate(window.start)} – ${displayDate(window.end)} МСК</li>`).join("")}</ul></details>` : ""}
-      ${renderRows(rows, Boolean(journal))}
+      ${renderRows(rows, Boolean(journal), accounts)}
       <div class="pager"><button type="button" class="light" data-invest-page="${active - 1}"${active <= 1 ? " disabled" : ""}>Назад</button>
         <span>${active} / ${pages}</span><button type="button" class="light" data-invest-page="${active + 1}"${active >= pages ? " disabled" : ""}>Далее</button></div>
       <section class="panel space"><h3>Брокерский отчёт</h3>
@@ -88,14 +94,39 @@ globalThis.financeJournal = (() => {
         ${report?.state === "ready" ? ` · Строк: ${report.rows.length}` : ""}</p></section>`;
   }
 
-  function renderRows(rows, loaded) {
+  function operationDetails(row, accounts) {
+    const title=types[row.type]||row.name||row.type||"Операция";
+    const fields=[
+      ["Счёт",escape(accounts.find(a=>a.id===row.account)?.name||row.account||"—")],
+      ["Дата и время МСК",displayDate(row.date)],["Статус",escape(states[row.state]||row.state)],
+      ["Инструмент",escape(row.ticker||row.figi||row.instrumentUid||"—")],
+      ["Количество",escape(row.quantity??"—")],["Цена",displayMoney(row.price)],
+      ["Комиссия",displayMoney(row.commission)],["Сумма",displayMoney(row.payment)]
+    ];
+    return `<h2 id="dialog-title">${escape(title)}</h2><p>${escape(row.name)} ${escape(row.description)}</p>
+      <dl class="invest-facts">${fields.map(([key,v])=>`<div><dt>${key}</dt><dd>${v}</dd></div>`).join("")}</dl>
+      ${row.commissionDuplicate?"<p>Комиссия также указана в родительской операции</p>":""}`;
+  }
+
+  function renderRows(rows, loaded, accounts) {
     if (!rows.length) return `<p class="empty">${loaded ? "По выбранным фильтрам операций нет." : "Читаем журнал…"}</p>`;
-    return `<div class="invest-table" role="region" aria-label="Журнал операций" tabindex="0">
-      <table><thead><tr><th>Дата и время МСК</th><th>Операция</th><th>Актив</th><th>Статус</th><th>Сумма</th></tr></thead>
-      <tbody>${rows.map(row => `<tr><td>${displayDate(row.date)}</td><td>${escape(types[row.type] || row.name || row.type)}
-        ${row.commissionDuplicate ? '<small class="stack">Комиссия также указана в родительской операции</small>' : ""}</td>
-        <td>${escape(row.ticker || row.instrumentUid || "—")}</td><td>${escape(states[row.state] || row.state)}</td>
-        <td>${displayMoney(row.payment)}</td></tr>`).join("")}</tbody></table></div>`;
+    let previous="";
+    return `<section class="panel journal"><div class="between"><h2>Сделки и начисления</h2>
+      <input id="journal-search" type="search" placeholder="Название или тикер" aria-label="Поиск на странице журнала"></div>
+      ${rows.map((row,index)=>{
+        const stamp=displayDate(row.date);
+        const day=stamp.split(",")[0];
+        const group=day===previous?"":`<h3>${day} · МСК</h3>`;
+        previous=day;
+        const account=accounts.find(a=>a.id===row.account)?.name||row.account;
+        const indexText=[row.name,row.ticker,row.figi,row.instrumentUid,account].filter(Boolean).join(" ");
+        return `${group}<button type="button" class="movement" data-journal-item="${index}" data-search="${escape(indexText)}">
+          <span class="movement-label"><i class="symbol" aria-hidden="true">${Number(row.payment?.value)>0?"↙":Number(row.payment?.value)<0?"↗":"·"}</i>${escape(row.ticker||row.instrumentUid||row.name||"—")}
+          <small>${escape(types[row.type]||row.name||row.type)} · ${stamp.split(",")[1]||"—"}${account?" · "+escape(account):""}
+          ${row.commissionDuplicate?" · Комиссия также указана в родительской операции":""}</small></span>
+          <span class="${Number(row.payment?.value)>0?"credit":""}">${paymentLabel(row.payment)}<small>${escape(states[row.state]||row.state)}</small></span></button>`;
+      }).join("")}
+      <p class="empty" hidden>На этой странице совпадений нет.</p></section>`;
   }
 
   function renderMarket(data) {
@@ -109,5 +140,5 @@ globalThis.financeJournal = (() => {
         ${event.kind === "coupon" ? "Купон" : "Дивиденд"} · ${event.status === "canceled" ? "Отменено" : displayMoney(event.amount)}</li>`).join("")}</ul>` : ""}`;
   }
 
-  return {defaultFilters, query, renderJournal, renderMarket};
+  return {defaultFilters, query, renderJournal, renderMarket, operationDetails};
 })();

@@ -100,3 +100,13 @@ test("donut details follow the hovered sector, while the hole has no data",()=>{
   assert.equal(detail(ring,{clientX:7,clientY:50}),"Фонды");
   assert.equal(detail(ring,{clientX:50,clientY:50}),"");
 });
+
+test("mobile selector follows active analytics tab and shows one selected chart",()=>{
+  const profit={...state("growth",{...data,growth:{profit:points,monthly:[]}}),analysisOptions:{growthChart:"profit"}};
+  const html=render(profit);
+  assert.match(html,/id="lab-section"[^>]*>[\s\S]*?value="growth" selected/);
+  assert.match(html,/data-analysis-line="profit"/);
+  assert.doesNotMatch(html,/data-analysis-line="price"/);
+  assert.equal(render(state("diversity")).match(/data-lab-ring=/g).length,1);
+  assert.match(render({...state("diversity"),analysisOptions:{dimension:"instrument"}}),/известные позиции/);
+});

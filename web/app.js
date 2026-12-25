@@ -1,4 +1,7 @@
 "use strict";
+const dashboard = globalThis.financeDashboard;
+let historyCache = null, historyPending = null, historyDays = 91;
+let payoutPanel = "future";
 const view = document.querySelector("#view");
 globalThis.financeInvestChartDetails?.bind(view);
 const dialog = document.querySelector("dialog");
@@ -22,7 +25,8 @@ const byId = id => document.getElementById(id);
 let operations = [], series = [];
 let queue = "candidate", confidence = "";
 let spendState = null, spendFilters = {}, spendRequest = 0, spendingPending = null, openedOperation = null;
-let spendOperationRequest = 0;
+let spendOperationRequest = 0, subscriptionDetailRequest = 0;
+const editing = () => dialog.open && !byId("menu-links");
 let openedSeries = null;
 let reviewModel = null, reviewQueue = "candidate", reviewMonth = "", openedReview = null, reviewRequest = 0;
 let investState = {overview:null, routeKey:null};
@@ -98,29 +102,67 @@ function subscriptions() {
 }
 function renderNavigation(section) {
   const isInvest = section === "invest";
-  byId("invest-nav").hidden = !isInvest;
+  const settings = section === "settings";
+  byId("settings").hidden = !settings;
   byId("invest-controls").hidden = !isInvest;
-  byId("spend-nav").hidden = isInvest;
-  byId("spend-controls").hidden = isInvest;
+  byId("spend-controls").hidden = isInvest || settings;
+  byId("invest-refresh").hidden = !isInvest;
+  byId("refresh").hidden = isInvest || settings;
+  const privacy = byId("privacy");
+  const action = homeSettings.masked ? "Показать суммы" : "Скрыть суммы";
+  privacy.title = action;
+  privacy.setAttribute?.("aria-label", action);
+  privacy.setAttribute?.("aria-pressed", Boolean(homeSettings.masked));
   const inactive=byId("invest-show-inactive");
   if(inactive)inactive.checked=Boolean(homeSettings.showInactive);
   byId("invest-exclude-unpriced-returns").checked=Boolean(homeSettings.excludeUnpricedReturns);
+  const route = investments.readRoute(location.hash);
+  const subpage = route.analytic || (route.journal ? "operations" : route.capital ? "capital" : "");
+  const spendingTab = {"spend-analytics":"#spend/analytics", "spend-operations":"#spend/operations"}[section];
+  const current = subpage ? "#invest/" + subpage : spendingTab || "#" + section;
   for(const a of document.querySelectorAll("nav a")) {
-    const primary = Boolean(a.closest(".topbar"));
-    const route = investments.readRoute(location.hash);
-    const subpage = route.analytic || (route.journal ? "operations" : "");
-    const spendingTab = {"spend-analytics":"#spend/analytics", "spend-operations":"#spend/operations"}[section];
-    const current = primary ? (isInvest ? "#invest" : "#spend") : subpage ? "#invest/" + subpage : spendingTab || "#" + section;
-    if (a.hash === current) {
-      a.setAttribute("aria-current", primary && section === "subscriptions" ? "location" : "page");
-    } else {
-      a.removeAttribute("aria-current");
-    }
+    const target = a.closest(".bottom") && section.startsWith("spend") ? "#spend" :
+      a.closest(".bottom") && route.capital ? "#invest" : current;
+    if (a.hash === target) a.setAttribute("aria-current","page");
+    else a.removeAttribute("aria-current");
+  }
+  if (document.getElementById("more")?.setAttribute) {
+    byId("more").setAttribute("aria-expanded",String(dialog.open && Boolean(byId("menu-links"))));
+    byId("more").classList.toggle("current", settings || section==="subscriptions" || route.journal || route.analytic==="payouts");
   }
 }
+let searchRoute = "";
 function render() {
-  const route = investments.readRoute(location.hash);
+  const search = searchRoute === location.hash && view.querySelector?.("#journal-search,#home-position-search,#spend-search");
+  const searchFocused = search && document.activeElement===search;
+  searchRoute = location.hash;
+  const selected=document.activeElement?.id==="home-history"?document.activeElement.value:null;
+  const route=investments.readRoute(location.hash);
   renderNavigation(route.section);
+  if (route.section==="settings") {
+    view.innerHTML="";
+    const coverage=investState.overview?.coverage;
+    byId("settings-status").textContent=coverage?.known
+      ? `Оценено счетов · ${coverage.assessed} из ${coverage.known}. При неполной оценке учитывается подтверждённый подытог.`
+      : "Если часть счетов недоступна, сводка показывает охват и время последней оценки.";
+  } else if(homeSettings.masked) {
+    view.innerHTML='<h1>Суммы скрыты</h1><article class="panel"><p>Графики, остатки и операции скрыты на всех экранах.</p><button id="home-hide-money" class="space">Показать суммы</button></article>';
+  } else renderContent();
+  if (view.querySelector) {
+    dashboard.decorate(view,route,historyCache,historyDays,selected);
+    if(search && byId(search.id)){
+      const next=byId(search.id);
+      next.value=search.value;
+      dashboard.filterRows(next);
+      if(searchFocused)next.focus({preventScroll:true});
+    }
+    const stamp=investState.overview?.asOf;
+    byId("invest-stamp").textContent=stamp&&Number.isFinite(Date.parse(stamp))?checkTime.format(new Date(stamp))+" МСК":"";
+  }
+}
+
+function renderContent() {
+  const route = investments.readRoute(location.hash);
   if (route.section === "invest") {
     const workspace = isWorkspace(route);
     const analysisFilters = workspace ? analysisUI.routeSettings(location.hash,analyticsFilters) : null;
@@ -146,7 +188,7 @@ function render() {
     renderedAnalyticsKey = renderKey;
     const workspaceFocus = workspace && view.contains(focused) && focused.id.startsWith("lab-") ? focused.id : "";
     const workspaceSelection = workspaceFocus && /^lab-point-/.test(workspaceFocus) ? focused.value : null;
-    investments.renderInvestments(view, {...saved, route, filters:journalFilters, journalError, analyticsFilters,analysisOptions,analysisFilters,
+    investments.renderInvestments(view, {...saved, route, history:historyCache, days:historyDays, payoutPanel, filters:journalFilters, journalError, analyticsFilters,analysisOptions,analysisFilters,
       analyticsError, analyticsPane, analyticsStructure, payoutKind,payoutPeriod, homeFilters, homeRefreshError, homeRefreshing,
       homeActivity:home?.data, homeError:saved.error ? "Связь с локальным сервисом недоступна." : home?.error,
       homePrefs:homeSettings, homeScope:homeSettings.scopes?.[currentHomeKey(route)]});
@@ -190,14 +232,14 @@ function render() {
 }
 
 async function updateSubscriptionReview(force = false, polling = false) {
-  if (!reviewUI || investments.readRoute(location.hash).section !== "subscriptions" || (dialog.open && !force)) return;
+  if (!reviewUI || investments.readRoute(location.hash).section !== "subscriptions" || (editing() && !force)) return;
   const request = ++reviewRequest;
   try {
     const response = await fetch("/api/spend/subscriptions");
     if (!response.ok) throw Error("Не удалось загрузить прогноз подписок.");
     const model = await response.json();
     if (request !== reviewRequest || investments.readRoute(location.hash).section !== "subscriptions") return;
-    if (polling && (dialog.open || JSON.stringify(reviewModel) === JSON.stringify(model))) return;
+    if (polling && (editing() || JSON.stringify(reviewModel) === JSON.stringify(model))) return;
     const focused = polling && view.contains(document.activeElement) ? document.activeElement : null;
     reviewModel = model;
     render();
@@ -223,14 +265,15 @@ async function readSubscription(id, search = "") {
 
 async function openSubscription(id) {
   const hash = location.hash;
+  const request = ++subscriptionDetailRequest;
   try {
     const item = id ? await readSubscription(id) : null;
-    if (location.hash !== hash || dialog.open) return;
+    if (request !== subscriptionDetailRequest || homeSettings.masked || location.hash !== hash || dialog.open) return;
     openedReview = item;
     byId("details").innerHTML = reviewUI.editor(item);
     dialog.showModal();
   } catch (error) {
-    notice.textContent = error.message;
+    if(request===subscriptionDetailRequest) notice.textContent = error.message;
   }
 }
 
@@ -290,7 +333,7 @@ async function subscriptionAction(action, payment) {
 async function updateSpending() {
   let hash = location.hash;
   const route = investments.readRoute(hash);
-  if (!spendingUI || !route.section.startsWith("spend") || dialog.open || spendingPending === hash) return;
+  if (!spendingUI || !route.section.startsWith("spend") || editing() || spendingPending === hash) return;
   const selection = spendingUI.filters(hash, spendFilters);
   if (!hash.includes("?") && window.history) {
     hash = spendingUI.link(route.section, selection);
@@ -305,7 +348,7 @@ async function updateSpending() {
       return result.json();
     });
     const [summary, journal] = await Promise.all([response("overview"), route.section === "spend-operations" ? response("operations") : null]);
-    if (request !== spendRequest || location.hash !== hash || dialog.open) return;
+    if (request !== spendRequest || location.hash !== hash || editing()) return;
     spendState = {hash, selection, summary, operations:journal};
     spendFilters = {start:selection.start, end:selection.end, currency:selection.currency, account:selection.account, mode:selection.mode};
     render();
@@ -326,12 +369,12 @@ async function showOperation(id, insideDialog = false) {
     const response = await fetch("/api/spend/operation?id=" + encodeURIComponent(id));
     if (!response.ok) throw Error("Не удалось открыть операцию.");
     const current = await response.json();
-    if (location.hash !== hash || request !== spendOperationRequest || (dialog.open && !insideDialog)) return;
+    if (homeSettings.masked || location.hash !== hash || request !== spendOperationRequest || (dialog.open && !insideDialog)) return;
     openedOperation = current;
     byId("details").innerHTML = spendingUI.operationDetails(current);
     if (!dialog.open) dialog.showModal();
   } catch {
-    notice.textContent = "Не удалось открыть операцию.";
+    if(request===spendOperationRequest) notice.textContent = "Не удалось открыть операцию.";
   }
 }
 
@@ -475,6 +518,29 @@ async function readAnalytics(route, filters, cacheKey) {
   return response.json();
 }
 
+async function updateHistory(key) {
+  const range=dashboard.historyRange(new Date());
+  if (historyPending || (historyCache?.to===range.to && Date.now()<historyCache.expires)) return;
+  historyPending=true;
+  let points,error=false;
+  try {
+    const response=await fetch(`/api/invest/analytics?from=${range.from}&to=${range.to}`);
+    if(!response.ok)throw Error();
+    points=(await response.json()).series.points;
+    if(!Array.isArray(points))throw Error();
+  } catch {
+    points=[];
+    error=true;
+  } finally {
+    historyPending=false;
+  }
+  if(location.hash!==key||dialog.open)return;
+  const changed=historyCache?.to!==range.to || historyCache.error!==error ||
+    JSON.stringify(points)!==JSON.stringify(historyCache.points);
+  historyCache={to:range.to,points,error,expires:Date.now()+(error?15000:120000)};
+  if(changed)render();
+}
+
 async function updateInvestments() {
   const routeKey = location.hash;
   const route = investments.readRoute(routeKey);
@@ -528,7 +594,8 @@ async function updateInvestments() {
     byId("invest-job-status").textContent = investManualError ? "Не удалось запросить обновление"
       : overview.state === "loading" ? "Обновляем оценку…" : "";
     if (changed) render();
-    if (!route.analytic && !route.journal && (route.capital ? overview.total : portfolio?.state === "ready")) {
+    if (!route.analytic && !route.journal && !route.invalid && (!route.account ? overview.total : portfolio?.state === "ready")) {
+      if (!route.account && !route.capital && !homeSettings.masked) updateHistory(routeKey);
       updateHomeActivity(routeKey,route.account,overview.version);
     }
   } catch {
@@ -716,14 +783,19 @@ async function saveDecision(status) {
     const res=await fetch("/api/decision",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:s.id,status})});
     if(!res.ok) throw Error();
     s.status=status;
+    if(openedSeries!==s||homeSettings.masked)return;
     dialog.close();
     render();
     notice.textContent="Решение сохранено: "+s.label+" · "+statusNames[status];
     view.querySelector('[data-queue="'+queue+'"]')?.focus();
   } catch {
-    byId("save-error").textContent="Сохранить решение не удалось. Повторите попытку.";
+    if(openedSeries===s && byId("save-error"))byId("save-error").textContent="Сохранить решение не удалось. Повторите попытку.";
   } finally {buttons.forEach(b=>b.disabled=false);}
 }
+document.addEventListener("input",e=>{
+  if(["journal-search","home-position-search","spend-search"].includes(e.target.id))dashboard.filterRows(e.target);
+});
+
 document.addEventListener("click",e=>{
   if (e.target.closest(".skip-link")) {
     e.preventDefault();
@@ -734,6 +806,52 @@ document.addEventListener("click",e=>{
   if(!b)return;
   const d=b.dataset;
   if(b.id==="close")dialog.close();
+  else if(b.id==="more"){
+    const links=document.querySelector(".rail-links").cloneNode(true);
+    links.id="menu-links";
+    for(const nav of links.querySelectorAll("nav"))nav.removeAttribute("id");
+    byId("details").innerHTML='<h2 id="dialog-title">Разделы</h2>';
+    byId("details").append(links);
+    links.addEventListener("click",event=>{if(event.target.closest("a"))dialog.close();});
+    dialog.showModal();
+    b.setAttribute("aria-expanded","true");
+  }
+  else if(d.journalItem!==undefined && !homeSettings.masked){
+    const row=investState.journal?.rows[Number(d.journalItem)];
+    if(!row || investState.routeKey!==location.hash)return;
+    byId("details").innerHTML=journalUI.operationDetails(row,investState.overview?.accounts||[]);
+    dialog.showModal();
+  }
+  else if(d.rowDetails!==undefined && !homeSettings.masked){
+    byId("details").innerHTML=dashboard.rowDetails(b);
+    dialog.showModal();
+  }
+  else if(d.days){
+    historyDays=Number(d.days);
+    render();
+  }
+  else if(d.forecast){
+    const event=dashboard.forecasts(homeCache?.data)[Number(d.forecast)];
+    if(!event||homeSettings.masked)return;
+    const money=entry=>entry?.value!=null && Number.isFinite(Number(entry.value))?countFormat.format(Number(entry.value))+" "+escapeHtml(entry.currency):"Нет оценки";
+    byId("details").innerHTML=`<h2 id="dialog-title">${escapeHtml(event.label||event.instrument||"Выплата")}</h2>
+      <p>${event.kind==="coupon"?"Купон":"Дивиденды"} · ${escapeHtml(day(event.date))}</p>
+      <p class="space">Прогноз по позициям · ${event.status==="default"?"Дефолт":money(event.snapshotEstimate)}</p>
+      <p>На одну бумагу · ${money(event.amount)}</p>
+      ${event.rightsDate?`<p>Реестр · ${escapeHtml(day(event.rightsDate))}</p>`:""}
+      <a class="cta space" href="#invest/payouts">Все выплаты</a>`;
+    dialog.showModal();
+  }
+  else if(d.growth){
+    analysisOptions.growthChart=d.growth;
+    render();
+    byId(b.id)?.focus({preventScroll:true});
+  }
+  else if(d.payoutPanel){
+    payoutPanel=d.payoutPanel;
+    render();
+    byId(b.id)?.focus({preventScroll:true});
+  }
   else if(b.id==="review-add")openSubscription();
   else if(d.reviewSeries)openSubscription(d.reviewSeries);
   else if(d.reviewAction)subscriptionAction(d.reviewAction, d.reviewPayment);
@@ -759,12 +877,20 @@ document.addEventListener("click",e=>{
   else if(b.id==="invest-analytics-refresh")refreshAnalytics();
   else if(b.id==="invest-payout-history-refresh")refreshAnalytics(true);
   else if(b.id==="home-refresh-events")refreshHomeEvents();
-  else if(b.id==="home-hide-money"){
+  else if(b.id==="home-hide-money"||b.id==="privacy"){
     updateHomeSettings({masked:!homeSettings.masked});
+    if(homeSettings.masked) {
+      subscriptionDetailRequest++;
+      spendOperationRequest++;
+      notice.textContent="";
+      byId("details").innerHTML="";
+    }
     render();
+    byId("privacy").focus({preventScroll:true});
+    if(!homeSettings.masked) updateInvestments();
   }
   else if(b.id==="home-list-mode"){
-    updateHomeSettings({table:!homeSettings.table});
+    updateHomeSettings({table:!homeSettings.table&&!homeSettings.cards,cards:Boolean(homeSettings.table)});
     render();
   }
   else if(d.analyticsPane) {
@@ -889,6 +1015,10 @@ document.addEventListener("change", event => {
     render();
     byId("payout-period")?.focus({preventScroll:true});
   }
+  if(event.target.id==="lab-section"){
+    workspaceNavFocus="lab-section";
+    location.hash=view.querySelectorAll(".lab-tabs a")[event.target.selectedIndex].hash;
+  }
   if(event.target.id==="invest-show-inactive"){
     updateHomeSettings({showInactive:event.target.checked});
     render();
@@ -962,6 +1092,8 @@ window.addEventListener("hashchange",()=>{
   marketInstrument = null;
   liveInstrument = null;
   openedOperation = null;
+  openedReview = null;
+  subscriptionDetailRequest++;
   spendOperationRequest += 1;
   const route = investments.readRoute(location.hash);
   if (route.journal) journalFilters = {...journalFilters, account:route.account || "", page:"1"};
@@ -998,7 +1130,8 @@ async function start() {
     updateSubscriptionReview();
     return true;
   } catch {
-    if (!operations.length && investments.readRoute(location.hash).section !== "invest") {
+    if (!operations.length && !homeSettings.masked &&
+        !["invest","settings"].includes(investments.readRoute(location.hash).section)) {
       view.innerHTML='<h1>История недоступна</h1><p>Проверьте запуск Finance Hub и обновите страницу.</p>';
     }
     return false;
@@ -1043,13 +1176,23 @@ async function updateSync(manual = false) {
     checking = false;
   }
 }
+dialog.addEventListener("close",()=>{
+  if(dialog.open)return;
+  byId("more").setAttribute("aria-expanded","false");
+  openedReview = null;
+  openedSeries = null;
+  openedOperation = null;
+  subscriptionDetailRequest++;
+  spendOperationRequest++;
+  byId("details").innerHTML="";
+});
 byId("refresh").addEventListener("click", () => updateSync(true));
 byId("invest-refresh").addEventListener("click", refreshInvestments);
 const initialSection = investments.readRoute(location.hash).section;
 const initialRoute = investments.readRoute(location.hash);
 if (initialRoute.journal) journalFilters.account = initialRoute.account || "";
 renderNavigation(initialSection);
-if (initialSection === "invest") render();
+if (initialSection === "invest" || initialSection === "settings" || homeSettings.masked) render();
 updateInvestments();
 updateSpending();
 updateSubscriptionReview();

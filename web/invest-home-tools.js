@@ -102,6 +102,8 @@ globalThis.financeInvestHomeTools = (() => {
     const progress = projection?.values[0];
     return `<article class="panel home-widget"><header><h2>Моя цель</h2></header>
       ${projection ? `<p class="home-total">${money(progress)} <small>из ${money(goal.target)}${goal.type === "income" ? " в год" : ""}</small></p>
+        <progress class="goal-progress" max="${goal.target}" value="${progress}" aria-label="Достижение цели"></progress>
+        ${progress<goal.target ? `<p>Осталось ${money(goal.target-progress)}</p>` : ""}
         <p class="note">${projection.reached === null ? "При этих параметрах цель не достигается за 60 лет." : projection.reached === 0 ? "Цель достигнута по расчёту." : `По сценарию · через ${projection.reached} мес.`}
           ${goal.type === "income" ? "Доход рассчитан по заданной ставке выплат." : ""}</p>
         ${goalChart(projection,goal.target)}` : `<p class="empty">${goal ? "Для сценария нужна текущая оценка портфеля в рублях." : "Задайте сумму и условия, чтобы увидеть путь к цели."}</p>`}
