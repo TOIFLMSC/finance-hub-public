@@ -14,15 +14,19 @@ from openai_subscription_research import (
     ResearchError,
     clean_merchant,
     parse_response,
+    public_merchant,
 )
 from subscription_ai import (
     SubscriptionAI,
     apply_candidate_result,
     claim_candidate,
+    current_candidate,
     enqueue_pending,
+    feature_hash,
     model_result,
 )
 from subscription_forecast import save_subscription_review, subscription_review
+from subscription_payment_details import PaymentDetailContext
 from sync_service import MOSCOW, SyncService
 from test_spending import bank_csv, bank_row
 
@@ -31,6 +35,13 @@ OFFER = {"service":"Spotify Premium", "amount":"10.99", "currency":"USD", "caden
          "unrestricted":True}
 EVIDENCE = {"kind":"subscription", "service":"Spotify Premium", "category":"Музыка", "reason":"Опубликован ежемесячный тариф.",
             "ambiguous":False, "identified":True, "plans":[OFFER], "sources":[PUBLIC_URL]}
+
+
+def model_input(amount, currency):
+    return {"amount":amount, "currency":currency, "cadence":"месяц", "series":{
+        "category":None, "mcc":None, "debit_count":2, "distinct_days":2, "interval_days":[31],
+        "amount_change":{"pattern":"fixed", "min_minor":amount, "max_minor":amount},
+    }}
 
 
 class CandidateAITests(unittest.TestCase):
@@ -59,13 +70,34 @@ class CandidateAITests(unittest.TestCase):
             self.db.execute("BEGIN IMMEDIATE")
             return enqueue_pending(self.db)
 
+    def test_recognizes_public_platform_and_strips_only_supported_carrier_suffix(self):
+        self.assertEqual(public_merchant("Oto*Tribute.Sg"), "Tribute")
+        self.assertEqual(public_merchant("Boosty.to"), "Boosty")
+        self.assertEqual(public_merchant("Билайн +7 (900) 000-00-00"), "Билайн")
+        self.assertIsNone(public_merchant("Билайн клиент Иван Иванов"))
+        self.assertIsNone(public_merchant("Мобайл"))
+
+    def test_candidate_context_whitelists_category_and_summarizes_eligible_history(self):
+        row={"status":None,"manual":False,"label":"Boosty.to","detected":"месяц"}
+        common={"status":"Ок","bankKind":"purchase","posted":"2026-11-01","inAnalytics":True,
+                "bankCategory":"Цифровые товары","category":"ПЕРСОНАЛЬНАЯ ПОМЕТКА","currency":"RUB","mcc":"5817"}
+        payments=[common | {"date":"2026-09-01","cents":-89900}, common | {"date":"2026-09-01","cents":-89900},
+                  common | {"date":"2026-10-01","cents":-99900},common | {"date":"2026-11-01","cents":-99900},
+                  common | {"date":"2026-12-01","cents":-99900,"status":"Отказ"}]
+        result=current_candidate(row,payments)["observed"]
+        self.assertEqual(result["series"],{"category":"Цифровые товары","mcc":"5817","debit_count":4,
+            "distinct_days":3,"interval_days":[30,31],"amount_change":{"pattern":"varied","min_minor":89900,"max_minor":99900}})
+        self.assertNotIn("ПЕРСОНАЛЬНАЯ", json.dumps(result,ensure_ascii=False))
+        custom_only=[p | {"bankCategory":None,"category":"Благотворительность"} for p in payments]
+        self.assertIsNone(current_candidate(row,custom_only)["observed"]["series"]["category"])
+
     def test_all_eligible_candidates_get_a_model_verdict(self):
         self.add_series("unknown", "DEMO PRIVATE LABEL 00123", cents=-37900,currency="RUB")
         self.provider.return_value = {"kind":"recurring", "reason":"Повторяющийся платёж за услугу.",
                                       "service":"", "category":"Услуги", "sources":[]}
         self.assertEqual(self.enqueue(), 1)
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with(None, {"amount":37900, "currency":"RUB", "cadence":"месяц"})
+        self.provider.assert_called_once_with(None, model_input(37900, "RUB"))
         reviewed=subscription_review(self.db, "unknown")
         self.assertEqual((reviewed["kind"], reviewed["status"], reviewed["decisionSource"]), ("recurring", "rejected", "ai"))
 
@@ -74,12 +106,16 @@ class CandidateAITests(unittest.TestCase):
             "text":json.dumps({"kind":"unknown", "reason":"Недостаточно признаков.", "service":"", "category":""})}]}]}
         opener=MagicMock()
         opener.open.return_value.__enter__.return_value.read.return_value=json.dumps(root).encode()
-        verdict=OpenAIResearch("sk-synthetic",opener=opener).review_candidate(None,{"amount":37900,"currency":"RUB","cadence":"месяц"})
+        context=model_input(37900,"RUB")
+        context["series"].update(category="ЛИЧНАЯ ЗАМЕТКА",mcc="5817")
+        verdict=OpenAIResearch("sk-synthetic",opener=opener).review_candidate(None,context)
         self.assertEqual(verdict["kind"],"unknown")
         payload=json.loads(opener.open.call_args.args[0].data)
         self.assertEqual((payload["model"],payload["reasoning"],payload["store"]),("gpt-6.2-sol",{"effort":"medium"},False))
         self.assertNotIn("tools",payload)
         self.assertEqual(json.loads(payload["input"])["payment"],{"amount":"379.00","currency":"RUB","cadence":"месяц"})
+        self.assertEqual(json.loads(payload["input"])["series"],{"category":None,"mcc":"5817","debit_count":2,
+            "distinct_days":2,"interval_days":[31],"amount_change":{"pattern":"fixed","min":"379.00","max":"379.00"}})
 
     def test_plain_purchase_does_not_create_outbound_request(self):
         self.add_payment("An ordinary grocery shop")
@@ -87,11 +123,151 @@ class CandidateAITests(unittest.TestCase):
         self.assertFalse(self.worker.run_once())
         self.provider.assert_not_called()
 
+    def test_detailed_opt_in_keeps_payment_evidence_out_of_web_search_and_redacts_account_and_pan(self):
+        self.add_series("demo", "Steam balance")
+        self.add_series("sibling", "Steam balance")
+        with self.db:
+            self.db.execute("""UPDATE operation SET merchant='Steam balance | PERSONAL ACCOUNT | 4111–1111–1111–1112'
+                WHERE id IN (SELECT op FROM link WHERE seq='demo')""")
+            self.db.execute("UPDATE operation SET account='Personal Account'")
+        client = OpenAIResearch("sk-synthetic", allow_payment_details=True)
+        with patch.object(client, "_respond", side_effect=[{"sources":[]}, EVIDENCE]) as respond:
+            worker = SubscriptionAI(lambda:connect(self.database), client.review_candidate, allow_payment_details=True)
+            self.assertEqual(worker.seed(), 2)
+            self.assertTrue(worker.run_once())
+        search, verdict = [call.args[0] for call in respond.call_args_list]
+        self.assertEqual(search["input"], "Steam")
+        self.assertNotIn("tools", verdict)
+        payload = json.loads(verdict["input"])
+        payment = payload["payment_details"]["debits"][0]
+        self.assertEqual(payment["date"], "2026-10-02")
+        self.assertIn("Steam balance", payment["description"])
+        self.assertNotIn("account", payment)
+        outbound = json.dumps(payload, ensure_ascii=False).casefold()
+        self.assertNotIn("personal account", outbound)
+        self.assertNotIn("4111", outbound)
+        self.assertIn("PERSONAL ACCOUNT", self.db.execute("SELECT merchant FROM operation ORDER BY id LIMIT 1").fetchone()[0])
+
+    def test_description_redacts_full_numbers_and_account_names_in_multiple_formats(self):
+        context = PaymentDetailContext(["Рабочий [RUB]+", "Family Account", "Office-Card", "Große Club"], {})
+        numbers = ("4111111111111112", "4111 1111 1111 1112", "4111\u202f1111‐1111.1112",
+                   "٤١١١.١١١١.١١١١.١١١٢", "４１１１\u200b１１１１\u00a0１１１１−１１１２", "123456789012345678901")
+        for pan in numbers:
+            with self.subTest(pan=pan):
+                description = f"Steam balance | рабочий\u00a0[RUB]+ / FAMILY ACCOUNT | ({pan}) | card ****5678"
+                self.assertEqual(context.redact(description),
+                                 "Steam balance | [счёт скрыт] / [счёт скрыт] | ([номер карты скрыт]) | card ****5678")
+        self.assertEqual(context.redact("Office‐Card | GROSSE CLUB"), "[счёт скрыт] | [счёт скрыт]")
+
+    def test_related_segment_requires_same_account_descriptor_currency_and_amount(self):
+        self.add_series("demo", "Boosty")
+        self.add_series("sibling", "Boosty")
+        self.add_series("different-account", "Boosty")
+        with self.db:
+            for key, account in (("sibling", "private-account"), ("different-account", "other-account")):
+                self.db.execute("""UPDATE operation SET occurred=replace(replace(occurred,'2026-10','2026-07'),'2026-11','2026-08'),
+                    account=? WHERE id IN (SELECT op FROM link WHERE seq=?)""", (account,key))
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        worker.seed()
+        self.assertTrue(worker.run_once())
+        details = self.provider.call_args.args[1]["payment_details"]
+        self.assertEqual(details["adjacent_same_amount_segments"],
+                         [{"gap_days":61, "debit_count":2, "distinct_days":2, "interval_days":[31]}])
+
+    def test_detailed_refresh_keeps_strict_direct_merchant_result_on_technical_failure(self):
+        self.add_series("demo", "Spotify")
+        self.enqueue()
+        self.assertTrue(self.worker.run_once())
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        self.assertEqual(worker.seed(), 1)
+        pending = subscription_review(self.db, "demo")
+        self.assertFalse(self.worker.run_once())
+        self.provider.side_effect = ResearchError("research_incomplete")
+        self.assertTrue(worker.run_once())
+        failed = subscription_review(self.db, "demo")
+        self.assertEqual((failed["status"], failed["version"], failed["ai"]["refreshState"]),
+                         ("confirmed", pending["version"], "unavailable"))
+        self.provider.side_effect = None
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
+        worker.seed()
+        self.assertTrue(worker.run_once())
+        reviewed = subscription_review(self.db, "demo")
+        self.assertEqual(reviewed["status"], "candidate")
+        self.assertGreater(reviewed["version"], pending["version"])
+
+    def test_cleaned_alias_matching_an_account_cannot_leave_in_the_web_search(self):
+        self.add_series("demo", "North_Club")
+        with self.db:
+            self.db.execute("UPDATE operation SET account='North_Club'")
+        client = OpenAIResearch("sk-synthetic", allow_clean_labels=True, allow_payment_details=True)
+        with patch.object(client, "_respond", return_value=EVIDENCE) as respond:
+            worker = SubscriptionAI(lambda:connect(self.database), client.review_candidate,
+                                    allow_clean_labels=True, allow_payment_details=True)
+            self.assertEqual(worker.seed(), 1)
+            self.assertTrue(worker.run_once())
+        respond.assert_called_once()
+        outbound = json.loads(respond.call_args.args[0]["input"])
+        self.assertIsNone(outbound["merchant"])
+        self.assertNotIn("North", str(outbound))
+
+    def test_freeform_currency_cannot_carry_private_text_in_detailed_verdict(self):
+        self.add_series("demo", "Steam balance", currency="RUB My account 4111111111111111")
+        with self.db:
+            self.db.execute("UPDATE operation SET account='My account'")
+        client = OpenAIResearch("sk-synthetic", allow_payment_details=True)
+        with patch.object(client, "_respond", side_effect=[{"sources":[]}, EVIDENCE]) as respond:
+            worker = SubscriptionAI(lambda:connect(self.database), client.review_candidate, allow_payment_details=True)
+            worker.seed()
+            self.assertTrue(worker.run_once())
+        outbound = json.loads(respond.call_args.args[0]["input"])
+        self.assertIsNone(outbound["payment_details"]["debits"][0]["currency"])
+        self.assertNotIn("My account", str(outbound))
+        self.assertNotIn("4111111111111111", str(outbound))
+
+    def test_unlink_requeues_an_affected_neighbor_and_invalidates_its_open_editor(self):
+        self.add_series("demo", "Boosty")
+        self.add_series("sibling", "Boosty")
+        with self.db:
+            self.db.execute("""UPDATE operation SET occurred=replace(replace(occurred,'2026-10','2026-07'),'2026-11','2026-08')
+                WHERE id IN (SELECT op FROM link WHERE seq='sibling')""")
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        worker.seed()
+        while worker.run_once():
+            pass
+        before = subscription_review(self.db, "demo")
+        sibling = subscription_review(self.db, "sibling")
+        save_subscription_review(self.db, {"id":"sibling","version":sibling["version"],"action":"unlink",
+                                           "operation":sibling["payments"][0]["id"]})
+        self.assertGreater(subscription_review(self.db, "demo")["version"], before["version"])
+        self.assertTrue(worker.run_once())
+        self.assertEqual(self.provider.call_args.args[1]["payment_details"]["adjacent_same_amount_segments"], [])
+
+    def test_removing_adjacent_evidence_restores_the_cached_verdict_with_a_new_editor_version(self):
+        self.add_series("demo", "Boosty")
+        worker = SubscriptionAI(lambda:connect(self.database), self.provider, allow_payment_details=True)
+        worker.seed()
+        self.assertTrue(worker.run_once())
+        self.add_series("sibling", "Boosty")
+        with self.db:
+            self.db.execute("""UPDATE operation SET occurred=replace(replace(occurred,'2026-10','2026-07'),'2026-11','2026-08')
+                WHERE id IN (SELECT op FROM link WHERE seq='sibling')""")
+        worker.seed()
+        self.provider.return_value = EVIDENCE | {"kind":"oneoff"}
+        while worker.run_once():
+            pass
+        before = subscription_review(self.db, "demo")
+        self.assertEqual(before["status"], "rejected")
+        set_decision(self.db, "sibling", "rejected")
+        restored = subscription_review(self.db, "demo")
+        self.assertEqual(restored["status"], "confirmed")
+        self.assertGreater(restored["version"], before["version"])
+        self.assertFalse(worker.run_once())
+
     def test_worker_sends_public_merchant_and_payment_features(self):
         self.add_series("private-id", "SPOTIFY AB")
         self.assertEqual(self.enqueue(), 1)
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with("Spotify", {"amount":1099,"currency":"USD","cadence":"месяц"})
+        self.provider.assert_called_once_with("Spotify", model_input(1099, "USD"))
         row = subscription_review(self.db, "private-id")
         self.assertEqual((row["kind"], row["decisionSource"], row["status"]), ("subscription", "ai", "confirmed"))
 
@@ -100,7 +276,7 @@ class CandidateAITests(unittest.TestCase):
         self.provider.return_value = EVIDENCE | {"kind":"unknown", "reason":"Нужен продавец.", "sources":[]}
         self.enqueue()
         self.assertTrue(self.worker.run_once())
-        self.provider.assert_called_once_with(None, {"amount":1099,"currency":"USD","cadence":"месяц"})
+        self.provider.assert_called_once_with(None, model_input(1099, "USD"))
         review = subscription_review(self.db, "unknown")["ai"]
         self.assertEqual(review["reason"], "model_uncertain")
 
@@ -229,6 +405,77 @@ class CandidateAITests(unittest.TestCase):
         self.provider.return_value=EVIDENCE | {"kind":"unknown"}
         self.assertTrue(self.worker.run_once())
         self.assertEqual(subscription_review(self.db,"demo")["status"],"candidate")
+
+    def test_newer_uncertain_verdict_does_not_restore_older_confirmation(self):
+        self.add_series("demo", "Spotify")
+        observed={"cadence":"месяц", "currency":"USD", "amount":1099}
+        v1=[1,"Spotify","На проверку",observed | {"count":2,"uniform":True}]
+        v2=[2,"Spotify",observed]
+        def digest(fields):
+            return hashlib.sha256(json.dumps(fields,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        with self.db:
+            self.db.executemany("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                VALUES ('demo',?,'Spotify',?,?,1,?)""", ((digest(v1),"determined",1,'{"kind":"subscription","category":"Музыка"}'),
+                                                           (digest(v2),"needs_review",2,'{"reason":"model_uncertain"}')))
+        item=subscription_review(self.db,"demo")
+        self.assertEqual((item["status"],item["ai"]["state"]),("candidate","needs_review"))
+
+    def test_platform_prompt_refresh_keeps_only_the_exact_previous_verdict_visible(self):
+        for key, brand in (("demo", "Boosty"), ("direct", "Spotify"), ("changed", "Tribute"), ("manual", "Boosty")):
+            self.add_series(key, brand)
+        set_decision(self.db, "manual", "rejected")
+        previous = json.dumps({"kind":"subscription", "category":"Подписки", "sources":[]})
+        with self.db:
+            for key, brand, amount in (("demo", "Boosty", 1099), ("direct", "Spotify", 1099), ("changed", "Tribute", 2499)):
+                self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                    VALUES (?,?,?,'determined',1,1,?)""", (key,feature_hash([3,brand,model_input(amount,"USD")]),brand,previous))
+        self.assertEqual(self.enqueue(), 2)
+        self.assertEqual(self.enqueue(), 0)
+        pending = subscription_review(self.db, "demo")
+        self.assertEqual((pending["status"],pending["ai"]["refreshState"]),("confirmed","queued"))
+        self.assertEqual(subscription_review(self.db, "changed")["ai"]["state"], "queued")
+        self.assertEqual(subscription_review(self.db, "manual")["decisionSource"], "manual")
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
+        while self.worker.run_once():
+            pass
+        reviewed = subscription_review(self.db, "demo")
+        self.assertEqual((reviewed["status"], reviewed["ai"]["state"]), ("candidate", "needs_review"))
+        self.assertGreater(reviewed["version"], pending["version"])
+
+    def test_multi_product_platform_verdict_weighs_schedule_without_requiring_a_plan_name(self):
+        with patch.object(OpenAIResearch, "_respond") as respond:
+            respond.side_effect = [{"reason":"Подписки и донаты.","sources":[]}, EVIDENCE, EVIDENCE]
+            client = OpenAIResearch("sk-synthetic")
+            client.review_candidate("Boosty", model_input(1099, "USD"))
+            client.review_candidate(None, model_input(1099, "USD"))
+        search, platform, unnamed = (call.args[0] for call in respond.call_args_list)
+        self.assertEqual(search["input"], "Boosty")
+        self.assertNotIn("tools", platform)
+        self.assertEqual(json.loads(platform["input"])["merchant_role"], "platform_or_processor")
+        self.assertIn("separate payment type from service identity", platform["instructions"])
+        self.assertIn("distinct billing dates", platform["instructions"])
+        self.assertNotIn("separate payment type from service identity", unnamed["instructions"])
+
+    def test_incomplete_platform_refresh_keeps_the_prior_verdict_until_retry(self):
+        self.add_series("demo", "Boosty")
+        previous = json.dumps({"kind":"subscription", "category":"Подписки", "sources":[]})
+        feature = feature_hash([3, "Boosty", model_input(1099, "USD")])
+        with self.db:
+            self.db.execute("""INSERT INTO subscription_ai_job(series,feature,merchant,state,updated,next_attempt,result)
+                VALUES ('demo',?,'Boosty','determined',1,1,?)""", (feature,previous))
+        self.assertEqual(self.enqueue(), 1)
+        previous_version = subscription_review(self.db, "demo")["version"]
+        self.provider.side_effect = ResearchError("research_incomplete")
+        self.assertTrue(self.worker.run_once())
+        failed = subscription_review(self.db, "demo")
+        self.assertEqual((failed["status"], failed["ai"]["state"], failed["ai"]["refreshState"], failed["version"]),
+                         ("confirmed", "determined", "unavailable", previous_version))
+        self.provider.side_effect = None
+        self.provider.return_value = EVIDENCE | {"kind":"unknown"}
+        self.worker.seed()
+        self.assertTrue(self.worker.run_once())
+        retried = subscription_review(self.db, "demo")
+        self.assertEqual((retried["status"], retried["ai"]["state"]), ("candidate", "needs_review"))
 
     def test_provider_unavailable_preserves_data_and_retries_after_restart(self):
         self.add_series("demo", "Spotify")

@@ -1,12 +1,14 @@
 """Read bank observations alongside local spending categories and refund links."""
 
 import re
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 MOSCOW = timezone(timedelta(hours=3))
 CURRENCY = re.compile(r"[A-Z]{3}", re.ASCII)
+MCC = re.compile(r"[0-9]{4}", re.ASCII)
 BANK_KINDS = {"покупка":"purchase", "оплата":"purchase", "возврат":"refund", "возврат покупки":"refund",
               "перевод":"transfer", "пополнение":"income", "снятие наличных":"cash", "комиссия":"fee",
               "проценты":"interest", "проценты по кредиту":"interest"}
@@ -21,12 +23,19 @@ class BankEvidence:
     kind: str | None
     original: str | None
     custom: str | None
+    mcc: str | None = None
 
 
 def initialize_spending(db):
     db.execute("""CREATE TABLE IF NOT EXISTS spending_bank_evidence (
         operation INTEGER PRIMARY KEY REFERENCES operation(id) ON DELETE CASCADE,
-        posted TEXT, kind TEXT, original TEXT, custom TEXT)""")
+        posted TEXT, kind TEXT, original TEXT, custom TEXT, mcc TEXT)""")
+    if not has_mcc_column(db):
+        try:
+            db.execute("ALTER TABLE spending_bank_evidence ADD COLUMN mcc TEXT")
+        except sqlite3.OperationalError:
+            if not has_mcc_column(db):
+                raise
     db.execute("""CREATE TABLE IF NOT EXISTS spending_operation_edit (
         operation INTEGER PRIMARY KEY REFERENCES operation(id) ON DELETE CASCADE,
         category TEXT, refund_of INTEGER REFERENCES operation(id) ON DELETE SET NULL)""")
@@ -36,6 +45,10 @@ def initialize_spending(db):
     db.execute("""CREATE TABLE IF NOT EXISTS spending_receipt_product (
         job TEXT NOT NULL REFERENCES spending_receipt_scope(job) ON DELETE CASCADE,
         product TEXT NOT NULL, PRIMARY KEY(job, product))""")
+
+
+def has_mcc_column(db):
+    return any(row[1] == "mcc" for row in db.execute("PRAGMA table_info(spending_bank_evidence)"))
 
 
 def bank_evidence(row):
@@ -48,16 +61,19 @@ def bank_evidence(row):
         except ValueError:
             continue
     kind = BANK_KINDS.get((row.get("Тип операции") or row.get("Вид операции") or "").casefold().strip())
-    return BankEvidence(posted, kind, row["Категория по-умолчанию"].strip() or None, row["Ваша категория"].strip() or None)
+    mcc = row.get("MCC") or ""
+    return BankEvidence(posted, kind, row["Категория по-умолчанию"].strip() or None, row["Ваша категория"].strip() or None,
+                        mcc if MCC.fullmatch(mcc) else None)
 
 
-def save_bank_evidence(db, operation, evidence, *, clear=False):
+def save_bank_evidence(db, operation, evidence, *, clear=False, clear_mcc=False):
     if clear:
         db.execute("DELETE FROM spending_bank_evidence WHERE operation=?", (operation,))
-    db.execute("""INSERT INTO spending_bank_evidence VALUES (?,?,?,?,?)
+    db.execute("""INSERT INTO spending_bank_evidence (operation,posted,kind,original,custom,mcc) VALUES (?,?,?,?,?,?)
         ON CONFLICT(operation) DO UPDATE SET posted=coalesce(excluded.posted,spending_bank_evidence.posted),
-        kind=coalesce(excluded.kind,spending_bank_evidence.kind), original=excluded.original, custom=excluded.custom""",
-               (operation, evidence.posted, evidence.kind, evidence.original, evidence.custom))
+        kind=coalesce(excluded.kind,spending_bank_evidence.kind), original=excluded.original, custom=excluded.custom,
+        mcc=CASE WHEN ? THEN excluded.mcc ELSE coalesce(excluded.mcc,spending_bank_evidence.mcc) END""",
+               (operation, evidence.posted, evidence.kind, evidence.original, evidence.custom, evidence.mcc, clear_mcc))
 
 
 def record_spending_receipt(db, job, start, end, requested_at=None):

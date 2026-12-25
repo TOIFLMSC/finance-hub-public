@@ -25,7 +25,7 @@ globalThis.financeSubscriptionReview = (() => {
 
   function decisionLabel(item) {
     if (item.decisionSource === "manual") return "Вручную";
-    if (["queued", "running"].includes(item.ai?.refreshState)) return "Определено ИИ · на перепроверке";
+    if (item.ai?.state === "determined" && ["queued", "running"].includes(item.ai.refreshState)) return "Определено ИИ · на перепроверке";
     return researchLabels[item.ai?.state] || "";
   }
 
