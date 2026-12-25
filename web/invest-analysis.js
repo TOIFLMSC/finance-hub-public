@@ -130,7 +130,7 @@ globalThis.financeInvestAnalysis = (() => {
         table([["label","Инструмент"],...columns],rows.map(row=>{
           const shown={...row, income:bucketValue(paid.get(row.key)), realized:bucketValue(realized.get(row.key)),
             weight:denominator>0&&row.value!=null?Number(row.value)/denominator*100:null};
-          return [name(row)+(row.closed?" <small>Закрыта</small>":""),...columns.map(([key])=>{
+          return [`<button type="button" class="link" data-row-details>${name(row)}</button>`+(row.closed?" <small>Закрыта</small>":""),...columns.map(([key])=>{
             if(key==="maturity")return escape(row.bond?.maturity||"—");
             if(key==="effective")return fmt(row.bond?.effective,"%");
             return valueCell(shown[key],key==="units"?"":key==="weight"?"%":"₽",
@@ -140,7 +140,7 @@ globalThis.financeInvestAnalysis = (() => {
       heading("Мои портфели",bars(snapshot.weights.map(row=>[accounts.find(a=>a.id===row.account)?.name||"Портфель",row.value]),"₽"));
   }
 
-  const palette=["#285b47","#9b5829","#557987","#708b56","#825874","#99752a","#a7afa2"];
+  const palette=["#128062","#6092d9","#a28ad7","#df954d","#319a9b","#d77869","#64749d"];
   function concentration(rows,title) {
     const parts=[...rows].filter(([,n])=>n!=null&&Number(n)!==0).sort((a,b)=>Math.abs(b[1])-Math.abs(a[1]));
     const total=parts.reduce((sum,[,n])=>sum+Math.abs(n),0);
@@ -164,7 +164,7 @@ globalThis.financeInvestAnalysis = (() => {
 
   function diversity(data, filters, s) {
     const positions=data.holdings.positions.filter(row=>!filters.asset||row.key===filters.asset);
-    const key = row => s.dimension==="kind"?kinds[row.kind]||"Другие классы":row[s.dimension]||"Не определено";
+    const key = row => ["instrument","kind"].includes(s.dimension)?kinds[row.kind]||"Другие классы":row[s.dimension]||"Не определено";
     const groups = new Map();
     for(const row of positions){
       const label=key(row);
@@ -172,14 +172,16 @@ globalThis.financeInvestAnalysis = (() => {
       groups.get(label).push(row);
     }
     const amounts = map => [...map].map(([group,rows])=>[group,knownSum(rows.map(row=>row[s.basis]))]);
-    return heading("Все активы",toolbar(select("basis","База",{value:"По стоимости",cost:"По себестоимости"},s.basis))+
+    return `<div class="lab-pair breakdown">`+heading("Распределение",toolbar(select("basis","База",{value:"По стоимости",cost:"По себестоимости"},s.basis)+
+      select("dimension","Разрез",sections,s.dimension))+
       aside("Доли считаются от суммы абсолютных значений известных групп. Денежные остатки доступны на вкладке «Общее».")+
-      concentration(positions.map(row=>[row.label,row[s.basis]]),"известные позиции"))+
-      heading("Диверсификация",toolbar(select("dimension","Разрез",Object.fromEntries(Object.entries(sections).filter(([k])=>k!=="instrument")),s.dimension))+
-      concentration(amounts(groups),"известные группы")+
-      `<details><summary>Позиции внутри групп</summary>${[...groups].map(([label,rows])=>
-        `<p><strong>${escape(label)}</strong> · ${rows.map(row=>escape(row.label)).join(", ")}</p>`).join("")}</details>`+
-      aside("Состав фондов требует отдельного источника. Валюта котировки показывает валюту расчётов."));
+      (s.dimension==="instrument" ? concentration(positions.map(row=>[row.label,row[s.basis]]),"известные позиции")
+        : concentration(amounts(groups),"известные группы"))+
+      aside("Состав фондов требует отдельного источника. Валюта котировки показывает валюту расчётов."))+
+      heading("Состав портфеля",amounts(groups).map(([label,value],i)=>
+        `<details class="composition-group"${i===0?" open":""}><summary>${escape(label)} · ${fmt(value,"₽")}</summary>
+        ${groups.get(label).map(row=>`<p class="between"><span>${name(row)}</span><b>${fmt(row[s.basis],"₽")}</b></p>`).join("")}</details>`
+      ).join("")||hide("Нет позиций"))+"</div>";
   }
 
   function income(data,filters,s) {
@@ -316,10 +318,13 @@ globalThis.financeInvestAnalysis = (() => {
     const missing=Object.keys(data.series.points.at(-1)?.unpriced||{}).map(key=>data.instruments[key]||"Бумага без котировки");
     const priceStatus=chartOptions.partialPrice?aside("На графике показан сопоставимый подытог по оценённым позициям и деньгам. Полная оценка в выбранном периоде недоступна.")+
       (missing.length?aside(`На конец периода без оценки: ${missing.join(", ")}.`):""):"";
-    return heading("Стоимость портфеля",(chartOptions.partialPrice?"":toolbar(select("benchmark","Сравнение",{both:"IMOEX и MCFTR",IMOEX:"IMOEX",MCFTR:"MCFTR",none:"Только портфель"},s.benchmark)))+
-      priceStatus+lineBlock("price",chartData,chartOptions)+benchmarkStatus.map(aside).join("")+
+    const profit=s.growthChart==="profit";
+    const switcher=`<div class="periods" role="group" aria-label="График">${["price","profit"].map((key,k)=>
+      `<button id="lab-mode-${key}" data-growth="${key}" aria-pressed="${Boolean(k)===profit}">${k?"Прибыль":"Стоимость"}</button>`).join("")}</div>`;
+    return heading("Динамика портфеля",switcher+(chartOptions.partialPrice&&!profit?"":toolbar(select("benchmark","Сравнение",{both:"IMOEX и MCFTR",IMOEX:"IMOEX",MCFTR:"MCFTR",none:"Только портфель"},s.benchmark)))+
+      (profit ? lineBlock("profit",data,s)+aside("Прибыль портфеля и индексов сопоставляется с момента их первой общей оценки при выбранном сравнении. Чистые внешние потоки вычитаются.") :
+        priceStatus+lineBlock("price",chartData,chartOptions))+benchmarkStatus.map(aside).join("")+
       (chartOptions.partialPrice?"":aside("Бенчмарки моделируют те же внешние денежные потоки в рублях.")))+
-      heading("Прибыль портфеля",lineBlock("profit",data,s)+aside("Прибыль портфеля и индексов сопоставляется с момента их первой общей оценки при выбранном сравнении. Чистые внешние потоки вычитаются."))+
       heading("Динамика прибыли по месяцам",toolbar(select("growthUnit","Единица",{percent:"Проценты",value:"Рубли"},s.growthUnit))+
         (monthly.some(([,amount])=>amount!=null)?bars(monthly,s.growthUnit==="percent"?"%":"₽"):hide(returnGap(data,"incomplete_valuation"))))+
       heading("Прибыльность активов",bars([...current].sort((a,b)=>(b[rankingKey]??-Infinity)-(a[rankingKey]??-Infinity))
@@ -475,8 +480,9 @@ globalThis.financeInvestAnalysis = (() => {
     const notice=analyticsError||statusText(refresh);
     const preset=Object.hasOwn(presets,filters.preset)?filters.preset:
       filters.preset==="custom"?"custom":locationDefaultPeriod(filters);
-    return `<div class="lab-workspace"><div class="invest-title home-route-controls"><h1>Аналитика</h1>
-      <button class="light" type="button" id="home-hide-money" aria-pressed="${Boolean(state.homePrefs?.masked)}">${state.homePrefs?.masked?"Показать суммы":"Скрыть суммы"}</button></div>
+    return `<div class="lab-workspace"><h1>Аналитика</h1>
+      <select id="lab-section" aria-label="Раздел аналитики">${Object.entries(tabs).map(([tab,title])=>
+        `<option value="${tab}"${tab===filters.tab?" selected":""}>${title}</option>`).join("")}</select>
       <nav class="lab-tabs" aria-label="Разделы аналитики">${Object.entries(tabs).map(([tab,title])=>
         `<a href="${escape(link(scope,{...filters,tab,asset:validAsset(data,{...filters,tab})}))}"${tab===filters.tab?' aria-current="page"':""}>${title}</a>`).join("")}</nav>
       <div class="lab-tools lab-filters">
@@ -533,36 +539,51 @@ globalThis.financeInvestAnalysis = (() => {
     for(const marker of view.querySelectorAll("[data-lab-offset]")){
       marker.style.setProperty("--lab-offset",`${Number(marker.dataset.labOffset)}%`);
     }
-    const [scoped,s]=chartScope(data,{...options,...settings},filters?{...filters,asset:validAsset(data,filters)}:filters);
+    const preferences={...options,...settings};
+    const priceScope=chartScope(data,preferences,filters?{...filters,asset:validAsset(data,filters)}:filters);
     for(const canvas of view.querySelectorAll("[data-analysis-line]")){
-      const kind=canvas.dataset.analysisLine, names=legends(kind,s);
+      const kind=canvas.dataset.analysisLine;
+      const [scoped,s]=kind==="profit"?[data,preferences]:priceScope;
+      const names=legends(kind,s);
       const lines=charts[kind](scoped,s);
       const dates=lines[0].map(row=>row.date);
       const lookup=lines.map(line=>new Map((line||[]).map(row=>[row.date,row.value])));
       const values=lines.flatMap(line=>(line||[]).map(row=>row.value)).filter(n=>n!=null).map(Number);
       const min=Math.min(...values), max=Math.max(...values), span=Math.max(1,max-min);
       const ctx=canvas.getContext("2d"), plot=canvas.parentElement, slider=plot.querySelector("input"), output=plot.querySelector("output");
-      const x=i=>88+966*i/Math.max(1,dates.length-1), y=n=>222-(Number(n)-min)*203/span;
+      const scale=Math.min(2.8,Math.max(1,980/(canvas.clientWidth||980)));
+      const left=Math.round(88*scale), width=1054-left;
+      const x=i=>left+width*i/Math.max(1,dates.length-1), y=n=>216-(Number(n)-min)*194/span;
       const selected=Number(slider.value);
+      function axisLabel(text,x,y,maxWidth) {
+        const aspect=canvas.clientHeight?canvas.height*canvas.clientWidth/(canvas.width*canvas.clientHeight):1;
+        if(aspect!==1){
+          ctx.save();
+          ctx.translate(x,y);
+          ctx.scale(1,aspect);
+          ctx.fillText(text,0,0,maxWidth);
+          ctx.restore();
+        }else ctx.fillText(text,x,y,maxWidth);
+      }
       function update() {
         const i=Number(slider.value), day=dates[i];
         output.textContent=`${day} · ${names.map((name,j)=>name+" "+fmt(lookup[j].get(day),"₽")).join(" · ")}`;
         slider.setAttribute("aria-valuetext",day);
         ctx.clearRect(0,0,canvas.width,canvas.height);
-        ctx.font="12px Segoe UI";
+        ctx.font=`${Math.round(12*scale)}px Manrope, sans-serif`;
         for(let level=0;level<=4;level++){
           const n=min+span*level/4, yy=y(n);
-          ctx.fillStyle="#526359";
-          ctx.fillText(fmt(n),6,yy+4);
-          ctx.fillStyle="#dce2d7";
-          ctx.fillRect(88,yy,966,1);
+          ctx.fillStyle="#c6dcd1";
+          axisLabel(fmt(n),6,yy+4,left-15);
+          ctx.fillStyle="#ffffff25";
+          ctx.fillRect(left,yy,width,scale);
         }
         ctx.fillStyle="#8c9b89";
-        ctx.fillRect(x(i),19,1,203);
+        ctx.fillRect(x(i),19,scale,197);
         lookup.forEach((line,j)=>{
-          ctx.strokeStyle=palette[j];
+          ctx.strokeStyle=["#bbf995","#86bdff","#ffc89a"][j];
           ctx.setLineDash(j?[6,4]:[]);
-          ctx.lineWidth=3;
+          ctx.lineWidth=3*scale;
           ctx.beginPath();
           let adjacent=false;
           for(const [k,d] of dates.entries()){
@@ -574,15 +595,17 @@ globalThis.financeInvestAnalysis = (() => {
           }
           ctx.stroke();
         });
-        ctx.fillStyle="#526359";
-        ctx.fillText(dates[0],88,252);
-        ctx.fillText(dates.at(-1),980,252);
+        ctx.fillStyle="#c6dcd1";
+        axisLabel(dates[0],left,255,width/2);
+        ctx.textAlign="right";
+        axisLabel(dates.at(-1),1054,255,width/2);
+        ctx.textAlign="left";
       }
       function reveal(event){
-        if(event.type==="pointermove"&&event.pointerType==="touch")return;
+        if(event.type==="pointermove"&&event.pointerType==="touch"&&!event.buttons)return;
         const rect=canvas.getBoundingClientRect();
         const sample=(event.clientX-rect.left)*canvas.width/rect.width;
-        const next=Math.max(0,Math.min(dates.length-1,Math.round((sample-88)*(dates.length-1)/966)));
+        const next=Math.max(0,Math.min(dates.length-1,Math.round((sample-left)*(dates.length-1)/width)));
         if(next!==Number(slider.value)){slider.value=next;update();}
         globalThis.financeInvestChartDetails?.show(canvas,output.textContent,event);
       }
@@ -591,6 +614,9 @@ globalThis.financeInvestAnalysis = (() => {
       canvas.addEventListener("pointerleave",()=>globalThis.financeInvestChartDetails?.show(canvas,""));
       slider.value=selected;
       slider.addEventListener("input",update);
+      slider.addEventListener("keydown",event=>{
+        if(event.key==="Escape"){slider.value=slider.max;update();}
+      });
       update();
     }
   }

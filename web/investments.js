@@ -60,7 +60,7 @@ globalThis.financeInvestments = (() => {
     if (amountsHidden) return "••••";
     if (!currencies.has(money.currency)) {
       currencies.set(money.currency, new Intl.NumberFormat("ru-RU", {
-        style:"currency", currency:money.currency, maximumFractionDigits:2,
+        style:"currency", currency:money.currency, minimumFractionDigits:0, maximumFractionDigits:2,
       }));
     }
     return escape(currencies.get(money.currency).format(money.value));
@@ -77,6 +77,7 @@ globalThis.financeInvestments = (() => {
     const path = hash.split("?")[0];
     if (path === "#spend/analytics") return {section:"spend-analytics"};
     if (path === "#spend/operations") return {section:"spend-operations"};
+    if (hash === "#settings") return {section:"settings"};
     if (hash === "#subscriptions") return {section:"subscriptions"};
     if (hash === "#invest") return {section:"invest", account:null};
     if (path === "#invest/capital") return {section:"invest", capital:true, account:null};
@@ -102,23 +103,25 @@ globalThis.financeInvestments = (() => {
     return {section:"spend"};
   }
 
-  function renderHero(overview, showLink = false) {
+  function renderHero(overview, state) {
     const asOf = formattedDate(timeFormat, overview.asOf);
     const counts = overview.coverage;
-    const state = label(overview.state);
+    const partial = valuationState(overview) === "partial";
+    const title = partial ? "Подтверждённый подытог" : overview.state==="ready" ? "Текущая стоимость" : label(overview.state);
+    const unavailable = !overview.total && overview.state!=="loading" ? label(overview.state) : "";
     const daily = overview.daily?.amount;
-    const totalTitle = (overview.state === "partial" ||
-      overview.state === "loading" && overview.snapshotState === "partial") ? "Подтверждённый подытог" : "Стоимость";
-    return `<section class="invest-hero" aria-labelledby="invest-overall">
-      <div><h1 id="invest-overall">${showLink ? "Портфели" : "Все портфели"}</h1>
-      <span class="invest-kicker">${showLink ? "Мой капитал · " : ""}${totalTitle}</span><strong class="invest-total">${amount(overview.total)}</strong>
-      <span>${asOf ? `Снимок ${asOf} МСК` : "Время оценки пока неизвестно"}</span></div>
-      <div class="invest-summary"><span class="invest-status">${state}</span>
-      ${counts?.known ? `<span>Оценено ${counts.assessed} из ${counts.known} счетов</span>` : ""}
-      ${daily ? `<span>За день по данным брокера · ${amount(daily)}</span>` : ""}
-      ${overview.lastOutcome === "unchanged" && overview.state === "ready" ? "<span>Без изменений</span>" : ""}
-      ${showLink ? '<a class="invest-capital-link" href="#invest/capital">Открыть «Мой капитал» <span aria-hidden="true">→</span></a>' : ""}
-      </div></section>`;
+    return `<h1>Портфели</h1>
+      <div class="overview">
+      ${globalThis.financeDashboard.graph(state.history,state.days || 91,amount(overview.total),title,unavailable)}
+      ${globalThis.financeDashboard.payouts(state.homeActivity,state.homeError||unavailable,amount)}
+      </div>
+      <div class="overview-status note">
+        ${partial ? label(overview.state) : ""}
+        ${asOf ? "Снимок "+asOf+" МСК" : "Время оценки пока неизвестно"}
+        ${counts?.known ? ` · Оценено ${counts.assessed} из ${counts.known} счетов` : ""}
+        ${daily ? ` · За день по данным брокера · ${amount(daily)}` : ""}
+        ${overview.lastOutcome === "unchanged" && overview.state === "ready" ? " · Без изменений" : ""}
+      </div>`;
   }
 
   function renderCards(overview, options = {}) {
@@ -141,6 +144,25 @@ globalThis.financeInvestments = (() => {
       </tr></thead><tbody>${accounts.map(account=>`<tr><th scope="row"><a href="${accountHref(account.id)}">${escape(account.name)}</a></th>
       <td>${amount(account.total)}</td><td>${amount(account.daily?.amount)}</td>
       <td>${reasonText(account.reason) || label(account.state)}</td></tr>`).join("")}</tbody></table></div>`;
+    if (!options.cards) {
+      const total = Number(overview.total?.value);
+      const complete = overview.state==="ready" && total>0;
+      const icons = ["M3 7h18v13H3z M8 7V4h8v3 M3 12q9 4 18 0 M12 12v3", "M12 2 3 6v5q0 7 9 11 9-4 9-11V6z M8 12l3 3 5-6", "M2 9l10-6 10 6H2z M5 12v6m7-6v6m7-6v6M2 21h20", "M2 14l8-4 1-7q1-2 2 0l1 7 8 4v2l-8-2-1 5 3 2H8l3-2-1-5-8 2z"];
+      return `<div class="accountbook">
+        <div class="arow labels"><span>Счёт</span><span>Доля капитала</span><span>За сессию</span><span>Стоимость</span></div>
+        ${accounts.map(account=>{
+          const share = complete && account.state==="ready" && account.total?.currency===overview.total.currency
+            && validNumber(account.total.value) ? Number(account.total.value)/total : null;
+          const change=account.daily?.amount;
+          const k=overview.accounts.indexOf(account)%icons.length;
+          return `<a class="arow tone-${k}" href="${accountHref(account.id)}">
+            <span class="account-name"><i class="symbol"><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[k]}"/></svg></i>
+            <span>${escape(account.name)}${account.state==="ready"&&!account.reason?"":`<small>${reasonText(account.reason)||label(account.state)}</small>`}</span></span>
+            <span class="share">${share==null?"—":`${share>=0&&share<=1?`<progress value="${share}" max="1" aria-hidden="true"></progress>`:""}${percentage.format(share)}`}</span>
+            <span class="delta ${Number(change?.value)<0?"negative":""}"><span class="visually-hidden">За день · ${amount(change)}</span><span aria-hidden="true">${Number(change?.value)>0?"+":""}${amount(change)}</span></span>
+            <strong>${amount(account.total)}</strong><span aria-hidden="true">›</span></a>`;
+        }).join("")}</div>`;
+    }
     return `<div class="invest-grid">${accounts.map(account => `
       <a class="invest-card" href="${accountHref(account.id)}">
         <span>${escape(accountTypes[account.type] || "Портфель")}</span>
@@ -188,7 +210,7 @@ globalThis.financeInvestments = (() => {
     const coverage = sharesKnown && subtotal < total * 0.99999
       ? `<p class="note">Распределено ${percentage.format(subtotal / total)} стоимости снимка.</p>`
       : sharesKnown ? "" : '<p class="note">Доли не рассчитаны для этого снимка.</p>';
-    const colors = ["#255d47","#64865c","#a96a30","#587c85","#8c6482","#655e4f","#738aaa"];
+    const colors = ["#128062","#6092d9","#a28ad7","#df954d","#319a9b","#d77869","#64749d"];
     let used = 0;
     const tips=[];
     const segments = sharesKnown ? entries.map(([kind,value], index) => {
@@ -239,14 +261,15 @@ globalThis.financeInvestments = (() => {
         <small>Дивиденды и купоны, RUB${regular?.active && !regular.complete ? " · часть истории" : ""}</small></div></dl>`;
   }
 
-  function renderCapital(overview, activity, allocation) {
+  function renderCapital(overview, activity, allocation, goal, error) {
     const asOf = formattedDate(timeFormat, overview.asOf);
     return `<div class="invest-title"><h1>Мой капитал</h1>
       <p>${asOf ? `Снимок Т‑Инвестиций · ${asOf} МСК · ` : ""}${label(valuationState(overview))}
         ${overview.coverage?.known && valuationState(overview) !== "stale" ? ` · Оценено ${overview.coverage.assessed} из ${overview.coverage.known} счетов` : ""}</p></div>
       ${headline(overview,activity)}
       <div class="invest-scope-links"><a href="#invest/analytics">Аналитика всех счетов</a><a href="#invest/payouts">Календарь выплат</a></div>
-      ${renderAllocation(overview,activity,allocation)}
+      <div class="detail-pair">${renderAllocation(overview,activity,allocation)}${goal}</div>
+      ${!amountsHidden && overview.total ? globalThis.financeDashboard.payouts(activity,error,amount) : ""}
       <section class="invest-section"><h2>Счета в обзоре</h2>${renderCards(overview)}</section>`;
   }
 
@@ -266,7 +289,7 @@ globalThis.financeInvestments = (() => {
       </tbody></table></div>`;
   }
 
-  function renderPortfolio(state) {
+  function renderPortfolio(state,goal) {
     const portfolio = state.portfolio;
     if (state.route.invalid || state.missing) return '<h2>Портфель не найден</h2><p>Проверьте ссылку или выберите портфель из списка.</p>';
     if (!portfolio) {
@@ -288,9 +311,11 @@ globalThis.financeInvestments = (() => {
       <a class="invest-back space" href="#invest/operations/${escape(encodeURIComponent(portfolio.id))}">${portfolio.state === "closed" ? "Архив операций" : "Журнал этого счёта"}</a>
       <a class="invest-back" href="#invest/analytics/${escape(encodeURIComponent(portfolio.id))}">Аналитика этого счёта</a>
       <a class="invest-back" href="#invest/payouts/${escape(encodeURIComponent(portfolio.id))}">Календарь выплат</a>
-      ${renderAllocation(portfolio,state.homeActivity,state.homeFilters?.allocation)}
-      <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>
-      <article class="panel space"><h3>Позиции</h3>${renderPositions(portfolio.positions)}</article>`;
+      <article class="panel space positions"><div class="between"><h2>Позиции</h2>
+        ${portfolio.positions?.length ? '<input type="search" id="home-position-search" placeholder="Тикер или код" aria-label="Поиск по позициям">' : ""}
+      </div>${renderPositions(portfolio.positions)}<p class="empty" hidden>Совпадений нет.</p></article>
+      <div class="detail-pair">${renderAllocation(portfolio,state.homeActivity,state.homeFilters?.allocation)}${goal}</div>
+      <article class="panel space"><h3>Денежные остатки</h3>${renderBalances(portfolio)}</article>`;
   }
 
   const visibleAccount = (account,showInactive) => showInactive || (
@@ -312,25 +337,24 @@ globalThis.financeInvestments = (() => {
     const detail = state.route.account || state.route.capital || state.route.invalid;
     const isHome = !state.route.analytic && !state.route.journal;
     amountsHidden = isHome && Boolean(options.masked);
-    const privacy = `<button class="light" type="button" id="home-hide-money" aria-pressed="${amountsHidden}">
-      ${amountsHidden ? "Показать суммы" : "Скрыть суммы"}</button>`;
+
     const hasDetail = isHome && (state.route.capital ? overview.total : state.portfolio?.state === "ready");
     const tools = globalThis.financeInvestHomeTools;
-    let home = "";
+    let home = "", goal = "";
     if (hasDetail && amountsHidden) home = '<p class="note space">Денежные графики, котировки и цель скрыты.</p>';
     if (hasDetail && !amountsHidden && tools) {
       const total = state.route.capital ? overview.total : state.portfolio.total;
       const goalBase = state.route.capital && valuationState(overview) === "partial" ? null : total;
-      const goal = tools.renderGoal(state.homeScope?.goal,goalBase);
+      goal = tools.renderGoal(state.homeScope?.goal,goalBase);
       const market = tools.market(state.homeActivity,state.homeScope?.watch,state.homeFilters?.moverCurrency,state.homeFilters?.rankBy);
       home = market + globalThis.financeInvestHome.render(state.homeActivity,state.route.account,state.homeFilters,
-        state.homeError,state.homeRefreshError,state.homeRefreshing,goal);
+        state.homeError,state.homeRefreshError,state.homeRefreshing,"");
     }
-    const controls = `<div class="home-actions">${privacy}
+    const controls = `<div class="home-actions">
       ${detail ? "" : `<label>Порядок счетов<select id="home-list-sort">
         ${Object.entries({source:"Как у брокера",name:"По названию",value:"По стоимости",daily:"За сессию"})
           .map(([key,label])=>`<option value="${key}"${key===options.sort ? " selected" : ""}>${label}</option>`).join("")}
-        </select></label><button class="light" type="button" id="home-list-mode">${options.table ? "Карточки" : "Таблица"}</button>`}</div>`;
+        </select></label><button class="light" type="button" id="home-list-mode">${options.table ? "Карточки" : options.cards ? "Список" : "Таблица"}</button>`}</div>`;
     const exclusions = overview.coverage?.excluded || [];
     const coverage = exclusions.length
       ? `<details class="invest-coverage"><summary>Счета вне текущей оценки</summary><ul>
@@ -340,16 +364,16 @@ globalThis.financeInvestments = (() => {
         }).join("")}</ul></details>` : "";
     const workspace = state.route.analytic === "analytics" && globalThis.financeInvestAnalysis;
     view.innerHTML = `<div class="invest-view${isHome || workspace ? " invest-overview-home" : ""}">
-      ${!workspace && (!isHome || !detail) ? renderHero(overview, isHome) : ""}
+      ${isHome && !detail ? renderHero(overview, state) : ""}
       ${overview.error ? `<p class="note invest-source-error" role="status">${reasonText(overview.error)}</p>` : ""}
       ${coverage}
-      <section class="invest-section">
+      <section class="invest-section${isHome&&!detail?" panel accounts-panel":""}">
         ${state.route.analytic ? (workspace || globalThis.financeAnalytics).render(state) : state.route.journal ? globalThis.financeJournal.renderJournal({
           accounts:overview.accounts || [], filters:state.filters, journal:state.journal,
           report:state.report, requestError:state.journalError,
-        }) : `<div class="home-route-controls">${detail ? '<a class="invest-back" href="#invest">← Портфели</a>' : "<h2>Брокерские счета</h2>"}
+        }) : `<div class="home-route-controls">${detail ? '<a class="invest-back" href="#invest">← Портфели</a>' : `<h2>Мои счета <sup>${accounts.length}</sup></h2>`}
         ${controls}</div>
-        ${state.route.capital ? renderCapital(overview,state.homeActivity,state.homeFilters?.allocation) : detail ? renderPortfolio(state) : renderCards(overview,options)}${home}`}
+        ${state.route.capital ? renderCapital(overview,state.homeActivity,state.homeFilters?.allocation,goal,state.homeError) : detail ? renderPortfolio(state,goal) : renderCards(overview,options)}${home}`}
       </section></div>`;
   }
 

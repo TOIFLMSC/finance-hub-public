@@ -61,7 +61,11 @@ AMOUNT_FORMAT = re.compile(
     r"[+-]?(?:(?:\d+|\d{1,3}(?:[ \xa0]\d{3})+)(?:[.,]\d*)?|[.,]\d+)", re.ASCII
 )
 BRIDGE_ORIGIN = "chrome-extension://okhhdacjcbflagpdpgdplaolnnafbopo"
-STATIC = {"/": ("web/index.html", "text/html; charset=utf-8"),
+STATIC = {"/OFL.txt": ("web/OFL.txt", "text/plain; charset=utf-8"),
+          "/Manrope.ttf": ("web/Manrope.ttf", "font/ttf"),
+          "/dashboard.js": ("web/dashboard.js", "text/javascript; charset=utf-8"),
+          "/dashboard.css": ("web/dashboard.css", "text/css; charset=utf-8"),
+          "/": ("web/index.html", "text/html; charset=utf-8"),
           "/favicon.ico": ("web/favicon.ico", "image/x-icon"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),

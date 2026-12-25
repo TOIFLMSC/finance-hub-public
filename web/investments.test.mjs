@@ -5,7 +5,7 @@ import {setImmediate} from "node:timers";
 import {URL} from "node:url";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("./investments.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("./dashboard.js",import.meta.url),"utf8")+"\n"+readFileSync(new URL("./investments.js", import.meta.url), "utf8");
 const journalSource = readFileSync(new URL("./invest-journal.js", import.meta.url), "utf8");
 const analyticsSource = readFileSync(new URL("./invest-analytics.js", import.meta.url), "utf8");
 const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -297,4 +297,87 @@ test("successful polling does not erase a failed manual refresh", async () => {
   await refresh();
   await poll();
   assert.equal(status.textContent, "Не удалось запросить обновление");
+});
+
+test("history covers completed Moscow days including leap day and preserves gaps",()=>{
+  const {historyRange,samples,trend,graph}=context.financeDashboard;
+  const range=historyRange(new Date("2024-02-29T21:00:00Z"));
+  assert.equal(range.to,"2024-02-29");
+  assert.equal(range.from,"2023-12-01");
+  const series={...range,points:[{date:"2024-02-27",value:"0"},{date:range.to,value:"23.01"}]};
+  const rows=samples(series,3);
+  assert.deepEqual(Array.from(rows,r=>r.value),[0,null,23.01]);
+  assert.match(trend(rows,1),/Нет оценки/);
+  assert.doesNotMatch(trend(rows,2),/%/);
+  const html=graph(series,3,"23,01","Стоимость");
+  assert.match(html,/Есть пропуски/);
+  assert.doesNotMatch(html,/stroke-linejoin/);
+  assert.match(graph({error:true},7,"—","Стоимость"),/временно недоступна/);
+  assert.doesNotMatch(render("#invest",{overview:{state:"disconnected"}}),/Загружаем/);
+});
+
+test("home forecasts use holdings, separate currencies and skip canceled or defaulted amounts",()=>{
+  const item={kind:"coupon",date:"2026-12-27",label:"<demo>",amount:price("3"),snapshotEstimate:price("30")};
+  const upcoming=[item,{...item,snapshotEstimate:price("5","USD")},{...item,status:"default"},
+    {...item,status:"canceled"},{...item,snapshotEstimate:null},{...item,kind:"redemption"}];
+  const actual=context.financeDashboard.payouts({upcoming},"",m=>m?m.value+" "+m.currency:"—");
+  assert.match(actual,/class="sum">30 RUB · 5 USD</);
+  assert.match(actual,/часть сумм неизвестна/);
+  assert.match(actual,/&lt;demo&gt;/);
+  assert.doesNotMatch(actual,/<demo>/);
+  assert.equal(context.financeDashboard.forecasts({upcoming}).length,4);
+});
+
+test("settings has its own route and partial capital has no misleading account weights",()=>{
+  assert.equal(readRoute("#settings").section,"settings");
+  const html=render("#invest",{overview:{...overview,state:"partial"}});
+  assert.match(html,/Подтверждённый подытог/);
+  assert.doesNotMatch(html,/<progress/);
+});
+
+test("calendar distinguishes missing issuer coverage and saved announcements",()=>{
+  const activity={issuerCoverage:{checked:0,total:3},refresh:{state:"error"},upcoming:[]};
+  const empty=render("#invest",{homeActivity:activity});
+  assert.match(empty,/Не удалось обновить все объявления/);
+  assert.match(empty,/Данных для полного прогноза пока нет/);
+  assert.doesNotMatch(empty,/Ближайших дивидендов и купонов нет/);
+  activity.upcoming.push({date:"2026-11-22",kind:"coupon",label:"Демо"});
+  assert.match(render("#invest",{homeActivity:activity}),/Показаны сохранённые события/);
+});
+
+test("journal search includes the original name and detail uses the matching account",()=>{
+  const row={account:"second",name:"<Название>",ticker:"TEST",type:"OPERATION_TYPE_BUY",
+    date:point,price:price("5"),payment:price("-15"),quantity:"3",commission:price("-0.1")};
+  const html=render("#invest/operations",{filters:context.financeJournal.defaultFilters(),journal:{rows:[row]}});
+  assert.match(html,/data-search="&lt;Название&gt; TEST ИИС &lt;demo&gt;"/);
+  const details=context.financeJournal.operationDetails(row,overview.accounts);
+  assert.match(details,/ИИС &lt;demo&gt;/);
+  assert.match(details,/Количество<\/dt><dd>3/);
+  assert.match(details,/Комиссия<\/dt><dd>-0\.1 RUB/);
+  assert.doesNotMatch(html+details,/<Название>/);
+});
+
+test("privacy invalidates pending operation and subscription details even after unmasking",async()=>{
+  const elements=new Map(),handlers=new Map();
+  let opened=0;
+  const element=id=>{
+    if(!elements.has(id))elements.set(id,{addEventListener(){},focus(){},showModal(){opened++;}});
+    return elements.get(id);
+  };
+  const document={querySelector:element,getElementById:element,querySelectorAll:()=>[],
+    addEventListener:(name,fn)=>handlers.set(name,fn)};
+  const browser=vm.createContext({document,location:{hash:"#settings"},window:{addEventListener(){}},
+    financeSubscriptionReview:{editor:()=>"private"},financeSpending:{operationDetails:()=>"private"},
+    setInterval(){},fetch:async()=>({ok:true,json:async()=>({operations:[],series:[]})})});
+  vm.runInContext(source,browser);
+  vm.runInContext(app,browser);
+  await new Promise(resolve=>setImmediate(resolve));
+  const details=[browser.openSubscription("id"),browser.showOperation(1)];
+  const button={id:"privacy",dataset:{}};
+  const toggle=()=>handlers.get("click")({target:{closest:selector=>selector==="button"?button:null}});
+  toggle();
+  toggle();
+  await Promise.all(details);
+  assert.equal(opened,0);
+  assert.equal(element("details").innerHTML,"");
 });

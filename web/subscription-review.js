@@ -75,15 +75,15 @@ globalThis.financeSubscriptionReview = (() => {
   function render(model, queue, calendarMonth) {
     const items = model.items.filter(item => inQueue(item, queue));
     return `<div class="section-head"><h1>Подписки</h1><button id="review-add" class="light" type="button">Добавить подписку</button></div>
-      ${summary(model)}${calendarView(model, calendarMonth)}<article class="panel space"><h2>Регулярные платежи</h2>
+      ${summary(model)}<div class="review-layout"><article class="panel space"><h2>Регулярные платежи</h2>
       <div class="actions" role="group" aria-label="Очередь подписок">${Object.entries(status).map(([key,label]) =>
         `<button class="light" type="button" data-review-queue="${key}" aria-pressed="${key === queue}">${label} · ${model.items.filter(item => inQueue(item, key)).length}</button>`).join("")}</div>
       <div class="list">${items.map(item => `<button class="series" type="button" data-review-series="${escape(item.id)}">
-        <span><strong>${escape(item.label)}</strong><small>${escape(kind[item.kind])} · ${escape(item.category || "Без категории")}
+        <span class="movement-label"><i class="symbol" aria-hidden="true">↻</i><strong>${escape(item.label)}</strong><small>${escape(kind[item.kind])} · ${escape(item.category || "Без категории")}
         ${decisionLabel(item) ? ` · ${decisionLabel(item)}` : ""}${item.cancelDate ? ` · Отменена с ${day(item.cancelDate)}` : ""}
         ${item.warning ? " · Списание после отмены" : ""}</small></span>
         <span class="end"><b>${amount(item.amount, item.currency)}</b><small>${escape(item.cadence)}</small></span></button>`).join("")
-        || '<p class="empty">В очереди пока нет записей.</p>'}</div></article>`;
+        || '<p class="empty">В очереди пока нет записей.</p>'}</div></article>${calendarView(model, calendarMonth)}</div>`;
   }
 
   function candidates(items, selected = "") {
