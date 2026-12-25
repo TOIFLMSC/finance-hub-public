@@ -86,6 +86,14 @@ test("capital and account allocation keep all five fields, fixed kopecks and exp
   }
 });
 
+test("a small positive allocation is consistent in the chart, caption and row",()=>{
+  const scoped={...overview,total:price("1000000"),classValues:{share:price("10")}};
+  const html=render("#invest/capital",{overview:scoped});
+  assert.match(html,/Распределено &lt;0,1\s% стоимости снимка/);
+  assert.match(html,/<span>&lt;0,1\s%<small>по классам активов/);
+  assert.match(html,/class="allocation-share">&lt;0,1\s%/);
+});
+
 test("allocation keeps unknown returns and uncomputable weights distinct from zero",()=>{
   const scoped={...overview,classValues:{cash:price("-100"),share:price("300100")}};
   const html=render("#invest/capital",{overview:scoped,homeActivity:{allocation:{classes:{share:{cost:null,priceGain:null}}}}});
