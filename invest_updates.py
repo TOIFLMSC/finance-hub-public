@@ -34,6 +34,8 @@ class InvestUpdater:
         self._pause = None
         self._snapshot_version = 0
         self._event = 0
+        self.after_cycle = None
+        self._again = False
 
     def start(self):
         with self._changed:
@@ -109,6 +111,7 @@ class InvestUpdater:
     def request_reconcile(self):
         with self._changed:
             self._next = self.clock()
+            self._again = True
             self._changed.notify_all()
 
     def due(self):
@@ -134,6 +137,7 @@ class InvestUpdater:
                 if self._closed or (self._pause is not None and start < self._pause):
                     return self._status(start)
                 generation, last_success = self._generation, self._success
+                self._again = False
                 self._attempt = start
                 self._notify()
             version, error = None, None
@@ -151,14 +155,16 @@ class InvestUpdater:
                         error = failure.code
                 except sqlite3.Error:
                     error = error or "storage_unavailable"
+            if self.after_cycle and error is None:
+                self.after_cycle(start)
             with self._changed:
                 finished = self.clock() if now is None else now
                 if version is not None:
                     self._snapshot_version = max(version, self._snapshot_version)
                 self._reason = error
                 if generation == self._generation:
-                    interval = RECONCILE_INTERVAL if self._stream and error is None else POLL_INTERVAL
-                    self._next = start + interval
+                    interval = RECONCILE_INTERVAL if self._stream and error is None and not self.after_cycle else POLL_INTERVAL
+                    self._next = finished if self._again else start + interval
                     if error is None:
                         self._verified_generation = generation
                         self._success = start
