@@ -23,7 +23,7 @@ TOKEN = re.compile(r"[!-~]{1,4096}")
 METHODS = {
     "UsersService/GetAccounts", "OperationsService/GetPortfolio", "OperationsService/GetPositions",
     "OperationsService/GetOperationsByCursor", "OperationsService/GetBrokerReport",
-    "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy",
+    "MarketDataService/GetCandles", "InstrumentsService/GetInstrumentBy", "InstrumentsService/FindInstrument",
     "InstrumentsService/GetDividends", "InstrumentsService/GetBondCoupons",
     "InstrumentsService/ShareBy", "InstrumentsService/EtfBy", "InstrumentsService/BondBy", "InstrumentsService/CurrencyBy",
     "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",

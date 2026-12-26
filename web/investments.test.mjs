@@ -434,3 +434,17 @@ test("replenishment percentages preserve manual edits and sum exactly", () => {
   assert.match(render({state:"sync",pending:true,lastOrders:[{created:point,ticker:"<script>",state:"UNKNOWN",lots:1,done:0}]}),/&lt;script&gt;/);
   assert.doesNotMatch(render({state:"ready",name:"<demo>",role:"stocks",rows:[],orders:[],total:1,asOf:point}),/Да, купить|<demo>/);
 });
+
+test("strategy remains editable with empty budget or unavailable valuation", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(readFileSync(new URL("./replenishment.js",import.meta.url),"utf8"),ctx);
+  const {render,badge,balance}=ctx.financePlan;
+  const html=render({state:"empty",rows:[],accountNames:["a","b","c","d"],candidates:[{ticker:"<x>"}]});
+  assert.match(html,/Разобрать позиции/);
+  assert.match(html,/&lt;x&gt;/);
+  assert.match(html,/Счетов в стратегии · 4/);
+  assert.match(badge({state:"empty",new:1}),/Вне стратегии · 1/);
+  assert.match(render({state:"valuation",account:"a"}),/Управлять стратегией/);
+  assert.doesNotMatch(html,/Докупить по стратегии/);
+  assert.deepEqual(Array.from(balance([30000,500000,500000],new Set([0]))),[30000,485000,485000]);
+});

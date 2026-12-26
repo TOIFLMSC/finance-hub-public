@@ -6,8 +6,12 @@
   const rub=v=>num(v)+" ₽", pct=v=>num(v,4)+"%", weight=v=>num(v/10000,4);
   const date=v=>new Date(v).toLocaleString("ru-RU",{timeZone:"Europe/Moscow",dateStyle:"short",timeStyle:"short"})+" МСК";
   const messages={
+    unsupported:"Нужна рублёвая акция, облигация или фонд с подтверждённым лотом и ISIN.",
+    duplicate:"Бумага уже есть в стратегии или в списке скрытых.",
+    unavailable_asset:"Покупка этой бумаги через API недоступна. Её можно учитывать в группе.",
+    invalid:"Проверьте состав целей и счета покупки.",query:"Введите название или тикер.",
     balance:"Сверяем зачисление и доступный остаток у брокера.",sync:"Сверяем позиции и журнал операций.",
-    ledger:"Журнал операций ещё неполный.",valuation:"Не удалось сверить стоимость позиций трёх счетов.",
+    ledger:"Журнал операций ещё неполный.",valuation:"Не удалось сверить стоимость позиций на счетах стратегии.",
     ambiguous:"Похожий вывод на другом счёте. Требуется сверка перевода.",
     account:"Один из счетов стратегии недоступен.",identity:"Проверьте привязку инструментов стратегии.",
     stale:"Обновляем цены и позиции.",disabled:"Для торговли нужен отдельный ключ. Заявки не отправлены.",
@@ -39,6 +43,7 @@
     return value;
   }
   function badge(p){
+    if(p?.new)return '<small class="rp-badge">Вне стратегии · '+num(p.new)+'</small>';
     if(!p || p.state==="empty")return "";
     return '<small class="rp-badge">'+(p.state==="ready"?"На докупку · "+rub(p.budget):message(p.state))+"</small>";
   }
@@ -55,26 +60,28 @@
     return '<details data-rp-index="'+r.index+'"><summary><span><b>'+esc(r.name)+'</b><small>'+lots+'</small></span>'+
       '<span><small>До цели</small>'+rub(r.gap)+'</span><span><small>Доля после / цель</small>'+ratio(r.after)+' / '+ratio(r.target)+
       '<progress max="100" value="'+Math.min(100,r.after*100/r.target)+'" aria-hidden="true"></progress></span><strong>'+rub(r.cost)+'</strong></summary>'+
-      '<div class="rp-extra">'+row("ИИС · Фонды · Акции",r.held.map(rub).join(" · "))+row("Сейчас на трёх счетах",rub(r.value)+" · "+ratio(r.value))+
+      '<div class="rp-extra">'+r.held.map((v,i)=>row(esc(p.accountNames?.[i]||"Счёт"),rub(v))).join("")+row("Сейчас на всех счетах",rub(r.value)+" · "+ratio(r.value))+
       row("После покупки / цель",rub(r.after)+" / "+rub(r.target))+r.orders.map(o=>row(esc(o.ticker)+" · лимит",num(o.limit,9)+(o.kind==="bond"?"% номинала · НКД "+num(o.nkd,9)+" ₽ за бумагу":" ₽ за бумагу"))).join("")+"</div></details>";
   }
   function render(p){
     if(!p)return "";
-    const edit=button("edit","Изменить доли");
+    const edit=button("edit","Управлять стратегией");
+    const discovery=p.candidates?.length?'<div class="rp-line sm-notice"><div><b>Вне стратегии · '+num(p.candidates.length)+'</b><small>'+
+      p.candidates.slice(0,4).map(a=>esc(a.ticker||"Без тикера")).join(", ")+(p.candidates.length>4?"…":"")+
+      ' · Уже входят в стоимость портфеля</small></div>'+button("discover","Разобрать позиции")+'</div>':"";
     const start='<section class="panel rp space"><div class="rp-line"><h2>План докупки</h2>';
     const pending=p.pending?'<p role="status">'+message("pending")+'</p>':"";
-    if(!p.rows)return start+'</div><p role="status">'+message(p.state)+'</p>'+pending+receipts(p.lastOrders)+'</section>';
-    const policy=p.role==="stocks"?"На этом счёте покупаем акции.":p.annual==null?"Нет полной истории ИИС за год.":
-      "Взносы на ИИС за год · "+rub(p.annual)+". "+(p.role==="iis"?"На ИИС покупаем ОФЗ.":
-      p.annual>=400000?"Доступны фонды и ОФЗ.":"На этом счёте пока доступны только фонды.");
-    const footer='<p class="note">'+policy+' Общая стратегия · версия '+p.version+'</p>'+receipts(p.lastOrders)+'<div class="rp-actions">'+edit+'</div></section>';
+    if(!p.rows)return start+'</div><p role="status">'+message(p.state)+'</p>'+pending+receipts(p.lastOrders)+(p.account?edit:"")+'</section>';
+    const policy=(p.annual==null?"Нет полной истории ИИС за год.":"Взносы на основной ИИС за год · "+rub(p.annual)+".")+
+      " Счетов в стратегии · "+(p.accountNames?.length||3)+".";
+    const footer=discovery+'<p class="note">'+policy+' Общая стратегия · версия '+p.version+'</p>'+receipts(p.lastOrders)+'<div class="rp-actions">'+edit+'</div></section>';
     if(p.state!=="ready")return start+'</div><p role="status">'+message(p.state)+'</p>'+pending+footer;
     const buy=p.rows.filter(r=>r.orders.length);
     const empty=!buy.length?'<p>Подходящих лотов нет. Остаток остаётся на счёте.</p>':"";
     return start+'<small>Сверено '+date(p.asOf)+'</small></div><p role="status">Зачислено на «'+esc(p.name)+'» · <b>'+rub(p.deposit)+'</b>'+(p.date?" · "+date(p.date):"")+'</p>'+
       '<div class="rp-metrics">'+metric("На докупку",p.budget)+metric("Бумаги с НКД",p.cost)+metric("Резерв комиссии · "+pct(p.reserve),p.fee)+metric("Останется",p.left)+'</div>'+
       (Number(p.available)>Number(p.budget)?'<p>Недоступно из остатка взносов · '+rub(p.available-p.budget)+'</p>':"")+
-      '<p class="note">Цели по трём счетам · '+rub(p.total)+'. Сначала самые большие недовесы.</p>'+empty+
+      '<p class="note">Общая стоимость счетов · '+rub(p.total)+'. Сначала самые большие недовесы.</p>'+empty+
       (buy.length>1?'<label>Порядок строк <select id="rp-sort"><option value="gap">По недовесу</option>'+(p.orders.some(o=>o.change!=null)?'<option value="day">По снижению за день</option>':'')+'<option value="cost">По сумме покупки</option></select></label>':"")+
       '<div id="rp-buy">'+buy.map(r=>breakdown(r,p)).join("")+'</div><details data-rp-index="outside"><summary>Вне плана</summary>'+p.rows.filter(r=>!r.orders.length).map(r=>row(esc(r.name),message(r.reason))).join("")+'</details>'+
       pending+(buy.length?'<div class="rp-actions">'+button("review","Сверить покупки")+button("buy","Докупить по стратегии",!p.trading)+'</div>':"")+
@@ -111,64 +118,9 @@
       num(o.limit,9)+(o.kind==="bond"?"% номинала · НКД "+num(o.nkd,9)+" ₽/шт.":" ₽/шт.")+"</small>",rub(o.amount))).join("")+
       row("Стоимость с НКД",rub(p.cost))+row("Резерв комиссии",rub(p.fee))+row("Остаток с учётом резерва",rub(p.left));
   }
-  function editor(el,p,active){
-    const entries=p.rows.slice().sort((a,b)=>a.index-b.index);
-    const locked=new Set(),stack=[];
-    let timer,sequence=0;
-    el.innerHTML='<h2 id="dialog-title">Доли общей стратегии</h2><p>Цели для трёх счетов. Изменения пересчитают план на каждом счёте.</p>'+
-      '<label>Версия для черновика <select id="rp-ver">'+p.history.map(h=>'<option value="'+h.version+'">'+h.version+' · '+date(h.date)+'</option>').join("")+'</select></label>'+
-      '<div class="rp-stick"><div class="rp-line"><b id="rp-total"></b><button id="rp-balance">Распределить остаток</button></div><div id="rp-preview" role="status"></div>'+
-      '<div class="rp-actions"><button id="rp-undo">Отменить правку</button><button id="rp-save">Применить ко всем трём счетам</button></div></div>'+
-      entries.map((r,i)=>'<label class="rp-entry"><span>'+esc(r.name)+'<small>'+esc(r.tickers.join(" + "))+' · '+(r.kind==="bond"?"ИИС, затем фонды":r.kind==="etf"?"Счёт фондов":"Счёт акций")+'</small><small>Факт '+pct(r.value*100/p.total)+' · Цель '+weight(p.weights[i])+'%</small></span><input aria-label="'+esc(r.name)+', новая доля в процентах" inputmode="decimal" value="'+weight(p.weights[i])+'"><span class="rp-impact"></span></label>').join("");
-    const get=s=>el.querySelector(s),inputs=[...el.querySelectorAll("input")],impacts=[...el.querySelectorAll(".rp-impact")];
-    const preview=get("#rp-preview"),save=get("#rp-save"),undo=get("#rp-undo"),auto=get("#rp-balance");
-    const version=get("#rp-ver");
-    let last=inputs.map(x=>x.value),source=String(p.version);
-    version.value=source;
-    const remember=()=>{stack.push([last,new Set(locked),source]);};
-    function assign(list){inputs.forEach((x,i)=>x.value=list[i]);refresh();}
-    function refresh(){
-      const id=++sequence;
-      clearTimeout(timer);
-      last=inputs.map(x=>x.value);
-      const weights=last.map(parse),delta=1000000-weights.reduce((a,x)=>a+x,0);
-      const valid=Number.isFinite(delta);
-      save.disabled=true;undo.disabled=!stack.length;auto.disabled=!valid||delta===0||!balance(weights,locked);
-      get("#rp-total").textContent=!valid?"Доля от 0 до 100%, до 4 знаков":delta===0?"Итого 100%":(delta>0?"Добавьте ":"Уберите ")+weight(Math.abs(delta))+" п. п.";
-      inputs.forEach((input,i)=>{
-        const ok=Number.isFinite(weights[i]);
-        input.setAttribute("aria-invalid",String(!ok));
-        impacts[i].textContent=ok?weight(weights[i]-p.weights[i])+" п. п. · До цели "+rub(Math.max(0,p.total*weights[i]/1000000-entries[i].value)):"Проверьте долю";
-      });
-      preview.textContent=delta===0?"Пересчитываем…":"Для применения требуется 100%.";
-      if(delta!==0)return;
-      timer=setTimeout(async()=>{
-        if(!active()||id!==sequence)return;
-        try{
-          const next=await send(p.account,"preview",{version:p.version,weights});
-          if(!active()||id!==sequence)return;
-          preview.textContent="Бумаги "+rub(p.cost)+" → "+rub(next.cost)+" · Резерв "+rub(next.fee)+" · Остаток "+rub(next.left);
-          for(const r of next.rows)impacts[r.index].textContent+=" · "+(r.orders.map(o=>o.ticker+" "+o.lots+" лот.").join(", ")||message(r.reason));
-          save.disabled=!weights.some((v,i)=>v!==p.weights[i]);
-        }catch(e){if(id===sequence)preview.textContent=e.message;}
-      },250);
-    }
-    inputs.forEach((input,i)=>input.oninput=()=>{remember();locked.add(i);refresh();});
-    auto.onclick=()=>{remember();assign(balance(last.map(parse),locked).map(weight));};
-    undo.onclick=()=>{const [prev,keys,id]=stack.pop();version.value=source=id;locked.clear();keys.forEach(i=>locked.add(i));assign(prev);};
-    version.onchange=e=>{remember();source=version.value;locked.clear();assign(p.history.find(h=>h.version===Number(e.target.value)).weights.map(weight));};
-    save.onclick=async()=>{
-      el.inert=true;
-      try{
-        await send(p.account,"save",{version:p.version,weights:last.map(parse)});
-        if(active())el.innerHTML='<h2 id="dialog-title">Общая стратегия сохранена</h2><p>Планы обновлены. Заявки не отправлялись.</p>';
-      }catch(e){preview.textContent=e.message;}
-      finally{el.inert=false;}
-    };
-    refresh();
-  }
   function open(action,p,dialog,refresh){
-    if(!p?.rows||dialog.open)return;
+    const manage=["edit","discover"].includes(action);
+    if(!p||(!p.rows&&!manage)||dialog.open)return;
     const el=dialog.querySelector("#details"),route=location.hash;
     let alive=true,token=null,timer;
     const active=()=>alive&&dialog.open&&location.hash===route;
@@ -181,7 +133,12 @@
     },{once:true});
     el.innerHTML='<h2 id="dialog-title">Сверяем данные с брокером…</h2>';
     dialog.showModal();
-    if(action==="edit"){editor(el,p,active);return;}
+    if(manage){
+      dialog.classList.add("sm-dialog");
+      dialog.addEventListener("close",()=>dialog.classList.remove("sm-dialog"),{once:true});
+      globalThis.strategyManager(el,p,active,action,{send,esc,num,rub,pct,date,weight,balance,parse,message});
+      return;
+    }
     if(action==="review"){
       el.innerHTML='<h2 id="dialog-title">Сверка покупок · '+esc(p.name)+'</h2>'+orders(p)+'<p>Только расчёт. Заявки не отправлены.</p>';return;
     }

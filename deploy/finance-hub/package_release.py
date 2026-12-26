@@ -11,7 +11,7 @@ RUNTIME_MODULES = (
     "invest_store", "invest_streams", "invest_sync", "invest_timeline", "invest_updates", "invest_workspace",
     "ledger_sync", "openai_subscription_research", "spending", "subscription_ai", "subscription_forecast",
     "subscriptions", "sync_service",
-    "invest_plan", "invest_orders", "invest_replenish",
+    "invest_strategy", "invest_plan", "invest_orders", "invest_replenish",
 )
 
 
