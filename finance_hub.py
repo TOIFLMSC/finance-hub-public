@@ -69,6 +69,7 @@ STATIC = {"/OFL.txt": ("web/OFL.txt", "text/plain; charset=utf-8"),
           "/favicon.ico": ("web/favicon.ico", "image/x-icon"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
+          "/strategy.js": ("web/strategy.js", "text/javascript; charset=utf-8"),
           "/replenishment.js": ("web/replenishment.js", "text/javascript; charset=utf-8"),
           "/replenishment.css": ("web/replenishment.css", "text/css; charset=utf-8"),
           "/invest-home.js": ("web/invest-home.js", "text/javascript; charset=utf-8"),
@@ -371,7 +372,8 @@ class Handler(BaseHTTPRequestHandler):
                     for account in overview["accounts"]:
                         plan = planner.read(account["id"])
                         if plan:
-                            account["replenishment"] = {"state":plan["state"], "budget":plan.get("budget")}
+                            account["replenishment"] = {"state":plan["state"], "budget":plan.get("budget"),
+                                                        "new":len(plan.get("candidates", []))}
                 return self.reply(200, overview)
             if target.path == "/api/invest/replenishment":
                 query = invest_query(target.query)
@@ -519,7 +521,7 @@ class Handler(BaseHTTPRequestHandler):
             if not planner or self.headers.get("X-Finance-Action") != "replenishment":
                 return self.reply(403, {"error":"disabled"})
             try:
-                data = self.read_json(16384)
+                data = self.read_json(131072)
                 result = planner.action(data)
             except FAILURES as error:
                 return self.reply(409, {"error":error.code if isinstance(error,InvestError) else "unverified"})

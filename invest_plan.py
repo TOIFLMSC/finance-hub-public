@@ -35,10 +35,10 @@ def rub(value):
 
 def validate(seed):
     accounts = seed["accounts"]
-    check(set(accounts) == set(ROLES) and len(set(accounts.values())) == 3 and all(accounts.values()))
+    check(set(accounts) >= set(ROLES) and len(set(accounts.values())) == len(accounts) and all(accounts.values()))
     ids = set()
     for group in seed["groups"]:
-        check(type(group["weight"]) is int and group["weight"] > 0 and group["name"])
+        check(type(group["weight"]) is int and group["weight"] >= 0 and group["name"])
         assets = group["assets"]
         check(len({a["kind"] for a in assets}) == 1 and any(a["buy"] for a in assets))
         for a in assets:
@@ -51,7 +51,7 @@ def validate(seed):
                 and type(a["buy"]) is bool
             )
             ids.add(a["uid"])
-    check(ids)
+    check(ids and sum(g["weight"] for g in seed["groups"]) > 0)
 
 
 def percentages(weights):
@@ -81,19 +81,29 @@ def cash(detail):
 
 def budgets(accounts, rows, baseline, year):
     """Replay the broker ledger, never the delta between two portfolio totals."""
-    pairs = resolve_pairs(rows, OUTPUTS, INPUTS, cash_terms)
+
+    def member(row):
+        periods = baseline.get("membership", {}).get(row["account"])
+        return periods is None or any(
+            start < row["date"] and (end is None or row["date"] <= end) for start, end in periods
+        )
+
+    transfers = [r for r in rows if member(r)]
+    pairs = resolve_pairs(transfers, OUTPUTS, INPUTS, cash_terms)
     data = {
         key: {"available": ZERO, "deposit": ZERO, "net": ZERO, "annual": ZERO, "date": None} for key in accounts
     }
     outs = [
         (r["account"], cash_terms(r), datetime.fromisoformat(r["date"]))
-        for r in rows
+        for r in transfers
         if r["type"] in OUTPUTS and r["state"] == EXECUTED
     ]
     for r in rows:
         if r["state"] != EXECUTED:
             continue
         k = r["account"]
+        if k not in data or not member(r):
+            continue
         info = data[k]
         kind = r["type"]
         payment = r.get("payment")
@@ -145,7 +155,10 @@ def observations(seed, details):
             d["id"] == key
             and d["state"] == "ready"
             and d["status"] == "ACCOUNT_STATUS_OPEN"
-            and d["type"] == ("ACCOUNT_TYPE_TINKOFF_IIS" if role == "iis" else "ACCOUNT_TYPE_TINKOFF"),
+            and d["type"]
+            == (
+                "ACCOUNT_TYPE_TINKOFF_IIS" if role == "iis" or role.startswith("iis+") else "ACCOUNT_TYPE_TINKOFF"
+            ),
             "account",
         )
         total += money(d["total"])
@@ -187,19 +200,19 @@ def permitted(kind, role, year, priority):
     return role == ("funds" if kind == "etf" else "stocks")
 
 
-def allocate(groups, weights, total, values, role, budget, year, quotes, rate, priority=False):
+def allocate(groups, weights, total, values, role, budget, year, quotes, rate, priority=False, accounts=None):
     """Use remaining aggregate shortfall first. Batch cheap lots up to the next tie."""
     result = []
     candidates = []
     for i, (g, w) in enumerate(zip(groups, weights, strict=True)):
         assets = g["assets"]
-        held = [sum((values.get(a["uid"], {}).get(k, ZERO) for a in assets), ZERO) for k in ROLES]
+        held = [sum((values.get(a["uid"], {}).get(k, ZERO) for a in assets), ZERO) for k in (accounts or ROLES)]
         target = total * w / sum(weights)
         gap = target - sum(held)
         kind = assets[0]["kind"]
-        eligible = permitted(kind, role, year, priority)
+        eligible = accounts[role] == g["route"] if g.get("route") else permitted(kind, role, year, priority)
         reason = "met" if gap <= 0 else ("other" if not eligible else "lot")
-        if kind == "bond" and role == "funds" and not eligible and gap > 0:
+        if kind == "bond" and role == "funds" and not eligible and gap > 0 and not g.get("route"):
             reason = "priority" if priority else "threshold"
         row = {
             "name": g["name"],
