@@ -28,6 +28,7 @@ METHODS = {
     "InstrumentsService/ShareBy", "InstrumentsService/EtfBy", "InstrumentsService/BondBy", "InstrumentsService/CurrencyBy",
     "InstrumentsService/GetAccruedInterests", "InstrumentsService/GetBondEvents",
     "InstrumentsService/GetAssetFundamentals",
+    "MarketDataService/GetOrderBook", "MarketDataService/GetTradingStatus",
 }
 PORTFOLIO_CLASSES = {
     "share": "totalAmountShares",
@@ -275,6 +276,11 @@ class InvestClient:
     def _post(self, method, payload):
         if method not in METHODS:
             raise InvestError("unsupported_method")
+        return self._send(method, payload)
+
+    def _send(self, method, payload):
+        if method not in self.allowed_methods:
+            raise InvestError("unsupported_method")
         if self.paused():
             raise InvestError("broker_pause_active")
         self.before_request(method)
@@ -313,6 +319,8 @@ class InvestClient:
         if not isinstance(parsed, dict):
             raise InvestError("invalid_response")
         return parsed
+
+    allowed_methods = METHODS
 
     def get_accounts(self):
         result = self._post("UsersService/GetAccounts", {"status": "ACCOUNT_STATUS_ALL"})

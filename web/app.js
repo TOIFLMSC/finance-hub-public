@@ -553,7 +553,7 @@ async function updateInvestments() {
   investPendingRoute = requestKey;
   try {
     const overview = await readInvestOverview();
-    let portfolio = null, portfolioError = false;
+    let portfolio = null, portfolioError = false, plan = null;
     let journal = null, report = null;
     let analytics = null, readError = "";
     if (route.journal) {
@@ -572,6 +572,9 @@ async function updateInvestments() {
     } else if (route.account) {
       try {
         portfolio = await readInvestPortfolio(route.account);
+        if (!homeSettings.masked && overview.accounts?.some(a=>a.id===route.account && a.replenishment)) {
+          plan = await globalThis.financePlan?.read(route.account);
+        }
       } catch {
         portfolioError = true;
       }
@@ -586,7 +589,7 @@ async function updateInvestments() {
       analyticsCache = {key:requestKey, data:analytics};
       analyticsNextRead = Date.now() + (analytics.refresh?.state === "loading"||analytics.historicalRefresh?.state==="loading"?5000:60000);
     }
-    const updated = {overview, routeKey, portfolio, missing, portfolioError, journal, report, filters, analytics, readError};
+    const updated = {overview, routeKey, portfolio, plan, missing, portfolioError, journal, report, filters, analytics, readError};
     if (route.analytic && readError !== investState.readError) analyticsError = readError;
     const changed = JSON.stringify(updated) !== JSON.stringify(investState);
     investState = updated;
@@ -792,6 +795,9 @@ async function saveDecision(status) {
     if(openedSeries===s && byId("save-error"))byId("save-error").textContent="Сохранить решение не удалось. Повторите попытку.";
   } finally {buttons.forEach(b=>b.disabled=false);}
 }
+document.addEventListener("change",e=>{
+  if(e.target.id==="rp-sort")globalThis.financePlan.sort(e.target,investState.plan);
+});
 document.addEventListener("input",e=>{
   if(["journal-search","home-position-search","spend-search"].includes(e.target.id))dashboard.filterRows(e.target);
 });
@@ -805,6 +811,10 @@ document.addEventListener("click",e=>{
   const b=e.target.closest("button");
   if(!b)return;
   const d=b.dataset;
+  if(d.planAction && !homeSettings.masked && investState.routeKey===location.hash){
+    globalThis.financePlan.open(d.planAction,investState.plan,dialog,updateInvestments);
+    return;
+  }
   if(b.id==="close")dialog.close();
   else if(b.id==="more"){
     const links=document.querySelector(".rail-links").cloneNode(true);

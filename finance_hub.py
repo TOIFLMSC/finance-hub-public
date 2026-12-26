@@ -69,6 +69,8 @@ STATIC = {"/OFL.txt": ("web/OFL.txt", "text/plain; charset=utf-8"),
           "/favicon.ico": ("web/favicon.ico", "image/x-icon"),
           "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
           "/investments.js": ("web/investments.js", "text/javascript; charset=utf-8"),
+          "/replenishment.js": ("web/replenishment.js", "text/javascript; charset=utf-8"),
+          "/replenishment.css": ("web/replenishment.css", "text/css; charset=utf-8"),
           "/invest-home.js": ("web/invest-home.js", "text/javascript; charset=utf-8"),
           "/invest-chart-details.js": ("web/invest-chart-details.js", "text/javascript; charset=utf-8"),
           "/invest-home-tools.js": ("web/invest-home-tools.js", "text/javascript; charset=utf-8"),
@@ -363,7 +365,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             target = urlsplit(self.path)
             if target.path == "/api/invest/overview" and not target.query:
-                return self.reply(200, self.server.invest.overview())
+                overview = self.server.invest.overview()
+                planner = getattr(self.server, "planner", None)
+                if planner:
+                    for account in overview["accounts"]:
+                        plan = planner.read(account["id"])
+                        if plan:
+                            account["replenishment"] = {"state":plan["state"], "budget":plan.get("budget")}
+                return self.reply(200, overview)
+            if target.path == "/api/invest/replenishment":
+                query = invest_query(target.query)
+                if set(query) != {"account"}:
+                    return self.reply(400, {})
+                planner = getattr(self.server, "planner", None)
+                return self.reply(200, planner.read(query["account"]) if planner else None)
             if target.path == "/api/invest/quote":
                 query = invest_query(target.query)
                 if query.keys() != {"instrument"} or not query["instrument"]:
@@ -498,6 +513,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": "Сервис временно недоступен"})
         if self.headers.get("Origin") != "http://" + self.headers["Host"]:
             return self.reply(403, {})
+        if self.path == "/api/invest/replenishment":
+            from invest_replenish import FAILURES
+            planner = getattr(self.server, "planner", None)
+            if not planner or self.headers.get("X-Finance-Action") != "replenishment":
+                return self.reply(403, {"error":"disabled"})
+            try:
+                data = self.read_json(16384)
+                result = planner.action(data)
+            except FAILURES as error:
+                return self.reply(409, {"error":error.code if isinstance(error,InvestError) else "unverified"})
+            return self.reply(200, result)
         if self.path == "/api/spend/operation":
             return self.write_spending()
         if self.path == "/api/spend/subscription":
@@ -807,6 +833,14 @@ def main():
             return overview["version"]
 
         updates = InvestUpdater(reconcile_snapshot, server.invest_history.reconcile_operations, configured=has_invest_token)
+        from invest_replenish import configured
+        server.planner = configured(args.database, server.invest, server.invest_history, args.invest_ca_file)
+        if server.planner:
+            updates.after_cycle = server.planner.reconcile
+            def publish_plan():
+                updates.data_published()
+                updates.request_reconcile()
+            server.planner.notify = publish_plan
         streams = InvestStreams(client_factory, server.invest, updates)
         server.invest_updates = updates
         server.invest_streams = streams

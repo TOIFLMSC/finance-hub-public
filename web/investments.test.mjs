@@ -419,3 +419,18 @@ test("privacy invalidates pending operation and subscription details even after 
   assert.equal(opened,0);
   assert.equal(element("details").innerHTML,"");
 });
+
+test("replenishment percentages preserve manual edits and sum exactly", () => {
+  const plan = vm.createContext({});
+  vm.runInContext(readFileSync(new URL("./replenishment.js",import.meta.url),"utf8"), plan);
+  const {parse,balance,render,badge} = plan.financePlan;
+  assert.equal(parse("12,3456"),123456);
+  for (const wrong of ["100.1","1e2","", "-1","0.00001"]) assert.ok(Number.isNaN(parse(wrong)));
+  const weights = balance([123456,10,10,10],new Set([0]));
+  assert.equal(weights[0],123456);
+  assert.equal(weights.reduce((sum,n)=>sum+n),1000000);
+  assert.equal(balance([200,300],new Set([0,1])),null);
+  assert.equal(badge({state:"empty"}),"");
+  assert.match(render({state:"sync",pending:true,lastOrders:[{created:point,ticker:"<script>",state:"UNKNOWN",lots:1,done:0}]}),/&lt;script&gt;/);
+  assert.doesNotMatch(render({state:"ready",name:"<demo>",role:"stocks",rows:[],orders:[],total:1,asOf:point}),/Да, купить|<demo>/);
+});

@@ -135,6 +135,7 @@ globalThis.financeInvestments = (() => {
     }
     const sort = options.sort || "source";
     const accounts = [...overview.accounts];
+    const badge = a => amountsHidden ? "" : globalThis.financePlan?.badge(a.replenishment) || "";
     const textSort = (a,b) => a.name.localeCompare(b.name,"ru");
     const numberSort = key => (a,b) => (Number(b[key]?.value ?? -Infinity)-Number(a[key]?.value ?? -Infinity)) || textSort(a,b);
     if (sort === "name") accounts.sort(textSort);
@@ -143,7 +144,7 @@ globalThis.financeInvestments = (() => {
       Number(a.daily?.amount?.value ?? -Infinity)) || textSort(a,b));
     if (options.table) return `<div class="invest-sheet invest-table"><table><thead><tr>
       <th scope="col">Портфель</th><th scope="col">Стоимость</th><th scope="col">За сессию</th><th scope="col">Состояние</th>
-      </tr></thead><tbody>${accounts.map(account=>`<tr><th scope="row"><a href="${accountHref(account.id)}">${escape(account.name)}</a></th>
+      </tr></thead><tbody>${accounts.map(account=>`<tr><th scope="row"><a href="${accountHref(account.id)}">${escape(account.name)}${badge(account)}</a></th>
       <td>${amount(account.total)}</td><td>${amount(account.daily?.amount)}</td>
       <td>${reasonText(account.reason) || label(account.state)}</td></tr>`).join("")}</tbody></table></div>`;
     if (!options.cards) {
@@ -159,7 +160,7 @@ globalThis.financeInvestments = (() => {
           const k=overview.accounts.indexOf(account)%icons.length;
           return `<a class="arow tone-${k}" href="${accountHref(account.id)}">
             <span class="account-name"><i class="symbol"><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[k]}"/></svg></i>
-            <span>${escape(account.name)}${account.state==="ready"&&!account.reason?"":`<small>${reasonText(account.reason)||label(account.state)}</small>`}</span></span>
+            <span>${escape(account.name)}${badge(account)}${account.state==="ready"&&!account.reason?"":`<small>${reasonText(account.reason)||label(account.state)}</small>`}</span></span>
             <span class="share">${share==null?"—":`${share>=0&&share<=1?`<progress value="${share}" max="1" aria-hidden="true"></progress>`:""}${percentage.format(share)}`}</span>
             <span class="delta ${Number(change?.value)<0?"negative":""}"><span class="visually-hidden">За день · ${amount(change)}</span><span aria-hidden="true">${Number(change?.value)>0?"+":""}${amount(change)}</span></span>
             <strong>${amount(account.total)}</strong><span aria-hidden="true">›</span></a>`;
@@ -168,7 +169,7 @@ globalThis.financeInvestments = (() => {
     return `<div class="invest-grid">${accounts.map(account => `
       <a class="invest-card" href="${accountHref(account.id)}">
         <span>${escape(accountTypes[account.type] || "Портфель")}</span>
-        <h3>${escape(account.name)}</h3>
+        <h3>${escape(account.name)}</h3>${badge(account)}
         <strong>${amount(account.total)}</strong>
         ${account.state === "ready" ? `<span class="invest-card-note">За день · ${amount(account.daily?.amount)}</span>` : ""}
         <span class="invest-card-note">${reasonText(account.reason) || label(account.state)}</span>
@@ -317,6 +318,7 @@ globalThis.financeInvestments = (() => {
       ${reasonText(portfolio.reason) ? `<p class="note">${reasonText(portfolio.reason)}</p>` : ""}
       ${asOf ? `<p class="note">Снимок Т‑Инвестиций · ${asOf} МСК</p>` : ""}
       ${portfolio.state === "ready" ? headline(portfolio,state.homeActivity) : portfolio.total ? `<p>${amount(portfolio.total)}</p>` : ""}
+      ${amountsHidden || portfolio.state!=="ready" || state.error ? "" : globalThis.financePlan?.render(state.plan) || ""}
       <a class="invest-back space" href="#invest/operations/${escape(encodeURIComponent(portfolio.id))}">${portfolio.state === "closed" ? "Архив операций" : "Журнал этого счёта"}</a>
       <a class="invest-back" href="#invest/analytics/${escape(encodeURIComponent(portfolio.id))}">Аналитика этого счёта</a>
       <a class="invest-back" href="#invest/payouts/${escape(encodeURIComponent(portfolio.id))}">Календарь выплат</a>

@@ -231,7 +231,10 @@ class InvestStreams:
         is_position = kind == "positions" and name == "position"
         if (is_portfolio or is_position) and payload.get("accountId") in allowed:
             if not self.updater.broker_paused():
-                self.sync.request_refresh(again=True)
+                if is_position and self.updater.after_cycle:
+                    self.updater.request_reconcile()
+                else:
+                    self.sync.request_refresh(again=True)
             return True
         instrument = payload.get("instrumentUid")
         if kind == "market" and instrument in allowed:
