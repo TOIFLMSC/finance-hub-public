@@ -6,6 +6,7 @@
   },
   "include": [
     "web/**/*.js",
+    "toinex/**/*.js",
     "web/**/*.mjs",
     "chrome-sync/**/*.js",
     "chrome-sync/**/*.mjs",

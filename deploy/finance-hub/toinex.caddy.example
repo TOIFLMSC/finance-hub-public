@@ -1,0 +1,49 @@
+# Replace all finance.example.com entries with the configured DNS name before installation.
+(finance_toinex_proxy) {
+    request_header -X-Forwarded-*
+    reverse_proxy 127.0.0.1:18765 {
+        header_up -Forwarded
+        header_up -X-Real-IP
+        header_up -X-Finance-IP
+        header_up -X-Original-*
+        header_up -X-Rewrite-*
+        header_up -X-HTTP-*
+        header_up X-Forwarded-Proto https
+        header_up X-Forwarded-Host finance.example.com
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+
+# Import into the shared Caddyfile. Automatic HTTPS. Do not enable request logging here.
+finance.example.com {
+    @read {
+        host finance.example.com
+        method GET
+        path / /access.js /access.css /Manrope.ttf /access/state /access/overview /access/devices
+    }
+    @write {
+        host finance.example.com
+        method POST
+        path /access/unlock /access/active /access/check /access/sleep /access/resume /access/lock /access/logout /access/revoke
+    }
+    route {
+        handle @read {
+            import finance_toinex_proxy
+        }
+        handle @write {
+            request_body {
+                max_size 4KB
+            }
+            import finance_toinex_proxy
+        }
+        respond 403
+    }
+    handle_errors {
+        @upstream expression `{err.status_code} in [502, 504]`
+        handle @upstream {
+            header Cache-Control "no-store"
+            respond "Service unavailable" 503
+        }
+        respond "" {err.status_code}
+    }
+}

@@ -4,7 +4,7 @@ import globals from "globals";
 export default [
   js.configs.recommended,
   {
-    files: ["web/**/*.js", "chrome-sync/**/*.js"],
+    files: ["web/**/*.js", "chrome-sync/**/*.js", "toinex/**/*.js"],
     languageOptions: { globals: globals.browser }
   },
   {
