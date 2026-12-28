@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pyotp
 
 from toinex.auth import COOKIE, DAY, LOCK, TRUST, Denied, digest
-from toinex.cli import load
+from toinex.cli import load, setup
 from toinex.overview import overview
 from toinex.portal import Portal, main
 
@@ -106,6 +106,44 @@ class OwnerTests(unittest.TestCase):
         self.owner.enroll(*LOGIN.values(), next_otp.secret, next_otp.at(self.now), LOGIN | {"code": self.codes[1]})
         self.assertEqual(self.owner.mode(cookie), "full")
         self.assertIsNone(self.unlock(LOGIN | {"code": self.codes[2]}))
+
+    def test_nonprintable_credentials_rejected_before_rotation(self):
+        cookie, token = self.unlock(LOGIN | {"code": self.codes[0]})
+        new_otp = pyotp.TOTP(pyotp.random_base32())
+        old = LOGIN | {"code": self.codes[1]}
+        for field, value in (("password", "a" * 13 + "\u00a0"), ("login", "owner\u00a0name")):
+            with self.subTest(field=field), self.assertRaises(Denied):
+                self.owner.enroll(*(LOGIN | {field: value}).values(), new_otp.secret, new_otp.at(self.now), old)
+        self.owner.control(cookie, token, "check")
+        self.assertIsNotNone(self.unlock(old))
+
+    def test_cli_rotation_requests_current_code_after_slow_qr_scan(self):
+        new_otp = pyotp.TOTP(pyotp.random_base32())
+        cookie, _ = self.unlock(LOGIN | {"code": self.codes[0]})
+        prompts = []
+
+        def scan(*, compact):
+            prompts.append("scan")
+            self.now += 90
+
+        def enter(prompt):
+            if "код" in prompt.lower():
+                prompts.append("old" if "резервный" in prompt else "new")
+                otp = self.otp if "резервный" in prompt else new_otp
+                return otp.at(self.now)
+            return LOGIN["pin"] if "PIN" in prompt else LOGIN["password"]
+
+        with (patch("builtins.input", side_effect=[LOGIN["login"], LOGIN["login"], "да"]),
+              patch("builtins.print"), patch("toinex.cli.getpass.getpass", side_effect=enter),
+              patch("toinex.cli.pyotp.random_base32", return_value=new_otp.secret),
+              patch("toinex.cli.segno.make") as qr):
+            qr.return_value.terminal.side_effect = scan
+            setup(self.owner)
+
+        self.assertEqual(prompts, ["scan", "new", "old"])
+        self.assertEqual(self.owner.mode(cookie), "full")
+        self.now += 30
+        self.assertIsNotNone(self.unlock(LOGIN | {"code": new_otp.at(self.now)}))
 
     def test_concurrent_replays(self):
         for code in (self.otp.at(self.now), self.codes[0]):
@@ -251,6 +289,12 @@ class PortalTests(unittest.TestCase):
             with closing(HTTPConnection(*self.server.server_address)) as conn:
                 conn.request("GET", "/", headers={k: v for k, v in PROXY.items() if k != header})
                 self.assertEqual(conn.getresponse().status, 403)
+
+    def test_nonprintable_credentials_rejected_at_login(self):
+        for field, value in (("password", "a" * 13 + "\u00a0"), ("login", "owner\u00a0name")):
+            with self.subTest(field=field):
+                data = LOGIN | {"code": self.codes[0], field: value}
+                self.assertEqual(self.request("/access/unlock", json.dumps(data))[0], 400)
 
     def test_navigation_and_denials(self):
         sibling = {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}

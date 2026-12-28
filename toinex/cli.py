@@ -11,7 +11,7 @@ from pathlib import Path
 import pyotp
 import segno
 
-from .auth import OWNER_ID, Owner
+from .auth import OWNER_ID, Owner, valid_credentials
 
 
 def private_file(path):
@@ -49,15 +49,20 @@ def setup(owner):
     old = None
     if owner.configured():
         old = {"login": input("Текущий логин: "), "password": getpass.getpass("Текущий пароль: "),
-               "pin": getpass.getpass("Текущий PIN: "), "code": getpass.getpass("Текущий или резервный код: ")}
-    login = input("Новый логин: ").strip()
+               "pin": getpass.getpass("Текущий PIN: ")}
+        print("Сохраните старую запись в Google Authenticator до успешного завершения смены защиты.")
+    login = input("Новый логин: ").strip(" ")
     password = confirmed("пароль (от 14 символов):")
+    if not valid_credentials(login, password):
+        raise ValueError()
     pin = confirmed("PIN (6 цифр):")
     secret = pyotp.random_base32()
     uri = pyotp.TOTP(secret).provisioning_uri(name=OWNER_ID, issuer_name="Finance Hub")
     deadline = time.monotonic() + 600
     segno.make(uri, micro=False).terminal(compact=True)
     code = getpass.getpass("Код из Google Authenticator: ")
+    if old is not None:
+        old["code"] = getpass.getpass("Текущий или резервный код: ")
     if time.monotonic() >= deadline or input("Завершить все сеансы и сохранить? [да] ") != "да":
         raise ValueError()
     codes = owner.enroll(login, password, pin, secret, code, old)

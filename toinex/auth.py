@@ -58,10 +58,15 @@ def counter(secret, code, now):
     return -1
 
 
+def valid_credentials(login, password):
+    return (1 <= len(login) <= 96 and login.isprintable()
+            and 14 <= len(password) <= 512 and password.isprintable())
+
+
 def valid_form(mode, data):
     return (data.keys() == FIELDS[mode] and all(isinstance(v, str) and len(v) <= 512 for v in data.values())
             and PIN.fullmatch(data["pin"]) and (mode == "pin" or re.fullmatch(r"[0-9]{6}|[0-9a-f]{24}", data["code"]))
-            and (mode != "full" or 1 <= len(data["login"]) <= 96))
+            and (mode != "full" or valid_credentials(data["login"], data["password"])))
 
 
 class Owner:
@@ -129,7 +134,7 @@ class Owner:
             mode == "pin" or self.factor(db, row, data["code"], now))
 
     def enroll(self, login, password, pin, secret, code, old=None):
-        if not (1 <= len(login) <= 96 and 14 <= len(password) <= 512 and PIN.fullmatch(pin)):
+        if not valid_credentials(login, password) or not PIN.fullmatch(pin):
             raise Denied()
         codes = [secrets.token_hex(12) for _ in range(8)]
         with self.tx() as db:
