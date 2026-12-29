@@ -13,31 +13,46 @@ import pyotp
 from toinex.cli import load
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "391386ecc5b5c7fb7e76ba112ce0a375feb535d4"
 
 
 def checksum(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def source(name):
-    return subprocess.check_output(["git", "show", BASE + ":" + name], cwd=ROOT)
+def package(destination):
+    subprocess.run([sys.executable, "-B", ROOT / "deploy/finance-hub/package_release.py", destination],
+                   check=True, cwd=ROOT)
 
 
 def stage_linux(destination):
-    """Extract just the previous runtime from its pinned Git tree for the disposable VM."""
-    from runpy import run_path
+    """Use the previous main tree, never the candidate's list of files or a historical pin."""
+    import ast
+    import re
 
-    modules = run_path(str(ROOT / "deploy/finance-hub/package_release.py"))["RUNTIME_MODULES"]
-    files = [name + ".py" for name in modules] + ["requirements.txt", "web/OFL.txt"]
-    files += [file.relative_to(ROOT).as_posix() for file in (ROOT / "web").iterdir()
-              if file.suffix in (".js", ".css", ".html", ".ico", ".ttf")]
-    files += ["toinex/" + name for name in ("__init__.py", "access.css", "access.js", "auth.py", "cli.py",
-                                           "index.html", "overview.py", "portal.py", "steps.py")]
+    base = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^1"], cwd=ROOT, text=True).strip()
+
+    def source(name):
+        return subprocess.check_output(["git", "show", base + ":" + name], cwd=ROOT)
+
+    spec = ast.parse(source("deploy/finance-hub/package_release.py"))
+    modules, = [ast.literal_eval(node.value) for node in spec.body if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "RUNTIME_MODULES" for t in node.targets)]
+    if not all(re.fullmatch(r"[a-z_][a-z0-9_]*", name) for name in modules):
+        raise ValueError("Invalid previous runtime")
+    names = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", base, "--", "web", "toinex"],
+                                    cwd=ROOT, text=True).splitlines()
+    files = [name + ".py" for name in modules] + ["requirements.txt"]
+    files += [name for name in names if re.fullmatch(
+        r"(?:web/[a-zA-Z0-9_-]+\.(?:js|css|html|ico|ttf|txt)|toinex/[a-zA-Z0-9_-]+\.(?:py|html|css|js))", name)]
     previous = {name: source(name) for name in files}
     destination.mkdir()
     replace(destination, previous)
     verify_runtime(destination, {name: checksum(data) for name, data in previous.items()})
+
+
+def portal_files(folder):
+    return {path.relative_to(folder).as_posix(): path.read_bytes()
+            for name in ("web", "toinex") for path in (folder / name).iterdir() if path.is_file()}
 
 
 def verify_runtime(folder, files):
@@ -85,8 +100,6 @@ print(issued)
 
 
 def main():
-    from pins import FILES
-
     from test_toinex import LOGIN, NOW
 
     with tempfile.TemporaryDirectory(dir=ROOT / ".tools") as temp:
@@ -100,28 +113,24 @@ def main():
         owner = load(profile, create=True)
         owner.clock = lambda: NOW
         codes = owner.enroll(*LOGIN.values(), otp.secret, otp.at(NOW))
-        old = {name: source(name) for name in FILES}
+        previous = root / "previous"
+        stage_linux(previous)
+        old = portal_files(previous)
+        expected = {name: checksum(data) for name, data in old.items()}
         replace(runtime, old)
-        verify_runtime(runtime, FILES)
+        verify_runtime(runtime, expected)
         cookie = login(runtime, profile, {"now": NOW, "cookie": "", "steps": [
             {"login": LOGIN["login"], "password": LOGIN["password"]}, {"code": codes[0]}, {"pin": LOGIN["pin"]}]})
         session = {"now": NOW, "cookie": cookie, "steps": [{"pin": LOGIN["pin"]}]}
         state = {file.name: file.stat().st_ino for file in profile.iterdir()}
-        candidate = {}
-        for folder in ("toinex", "web"):
-            for file in (ROOT / folder).iterdir():
-                if file.suffix not in (".py", ".js", ".css", ".html", ".ico", ".ttf", ".txt"):
-                    continue
-                name = file.relative_to(ROOT).as_posix()
-                data = file.read_bytes()
-                if file.suffix not in (".ttf", ".ico"):
-                    data = data.replace(b"\r\n", b"\n")
-                if folder == "web" and data != source(name):
-                    raise ValueError("Changed original client")
-                candidate[name] = data
-        verify_runtime(runtime, FILES)
+        release = root / "release"
+        package(release)
+        candidate = portal_files(release)
+        verify_runtime(runtime, expected)
         backup = root / "backup"
         shutil.copytree(runtime, backup)
+        for name in old.keys() - candidate.keys():
+            (runtime / name).unlink()
         replace(runtime, candidate)
         verify_runtime(runtime, {name: checksum(data) for name, data in candidate.items()})
         assert login(runtime, profile, session) == cookie
@@ -139,21 +148,21 @@ def main():
                 assert error.status == 503
             else:
                 raise ValueError("Owner channel still available")
-        verify_runtime(backup, FILES)
+        verify_runtime(backup, expected)
         for name in candidate.keys() - old.keys():
             (runtime / name).unlink()
         replace(runtime, {name: (backup / name).read_bytes() for name in old})
-        verify_runtime(runtime, FILES)
+        verify_runtime(runtime, expected)
         assert login(runtime, profile, session) == cookie
         assert runtime.stat().st_ino == identity
         assert {file.name: file.stat().st_ino for file in profile.iterdir()} == state
         assert {file.relative_to(runtime).as_posix() for file in runtime.rglob("*") if file.is_file()} == old.keys()
-        print("Old login → new PIN → restored PIN. Original pins, profile and runtime identity verified.")
+        print("Old login → new PIN → restored PIN. Previous package, profile and runtime identity verified.")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--stage-linux":
         stage_linux(Path(sys.argv[2]))
     else:
-        sys.path.insert(0, str(ROOT.parent / "finance-release-01"))
+        (ROOT / ".tools").mkdir(exist_ok=True)
         main()

@@ -30,6 +30,7 @@ class Controller:
         self.predeploy = self.root / "predeploy"
         self.adapter = Path(f"/etc/pull-cd/{self.name}/adapter.py")
         self.state_file = self.root / "state.json"
+        self.approval = Path(f"/run/{self.name}-release/requested")
 
     def state(self):
         if self.state_file.exists():
@@ -311,7 +312,18 @@ class Controller:
                 src["prefix"],
                 token_file.read_text().strip(),
             )
+        # The coordinator may restrict this poll to its independently checked
+        # CI artifact. Read once before the feed lookup. A later tip change is
+        # also checked below, after stage and before stopping the application.
+        try:
+            expected = self.approval.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            if os.environ.get("FINANCE_COORDINATED") == "1":
+                raise RuntimeError("start the coordinated release service")
+            expected = None
         sha = feed.tip()
+        if expected is not None and (not re.fullmatch("[a-f0-9]{40}", expected) or sha != expected):
+            raise ValueError("branch tip is not the requested release")
         if sha in {state["live"], state["rejected"]}:
             return
         artifact = feed.artifact(sha)

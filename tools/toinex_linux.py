@@ -293,19 +293,16 @@ class Lab:
         raise RuntimeError(f"Rehearsal startup timeout: {status}")
 
     def start_main(self, *, old=False):
-        env = {"PULL_CD_REVISION": "a" * 40}
-        if old:
-            args = [self.python, "-B", "-m", "finance_hub"]
-        else:
-            env["FINANCE_OWNER_GRANTS"] = GRANTS
-            code = "import sys,finance_hub; from toinex import workspace; workspace.SOCKET=sys.argv.pop(1); finance_hub.main()"
-            args = [self.python, "-B", "-c", code, str(self.ops)]
+        env = {"PULL_CD_REVISION": ("b" if old else "a") * 40}
+        env["FINANCE_OWNER_GRANTS"] = GRANTS
+        code = "import sys,finance_hub; from toinex import workspace; workspace.SOCKET=sys.argv.pop(1); finance_hub.main()"
+        args = [self.python, "-B", "-c", code, str(self.ops)]
         args += ["--database", str(self.database),
                 "--downloads", str(self.data / "downloads"), "--port", "8765"]
-        writable = str(self.data) if old else f"{self.data} -{self.ops.parent}"
+        writable = f"{self.data} -{self.ops.parent}"
         self.start(self.service, APP, GROUP, self.previous if old else ROOT, args,
                    [f"ReadWritePaths={writable}", "UMask=0007"], env)
-        if old or not self.ops.parent.exists():
+        if not self.ops.parent.exists():
             self.wait(lambda: self.local("/healthz")[0] == 200)
             return
         def ready():
@@ -328,13 +325,11 @@ class Lab:
             response = client.getresponse()
             return response.status, json.loads(response.read())
 
-    def start_portal(self, new):
+    def start_portal(self):
         env = {"FINANCE_TOINEX_ENABLED": "1", "FINANCE_TOINEX_HOST": HOST,
                "FINANCE_TOINEX_STATE": self.profile, "FINANCE_TOINEX_DATABASE": self.database}
-        args = [self.python, "-B", "-m", "toinex.portal"]
-        if new:
-            code = "import sys; from toinex import workspace,portal; workspace.SOCKET=sys.argv[1]; portal.main()"
-            args = [self.python, "-B", "-c", code, str(self.ops)]
+        code = "import sys; from toinex import workspace,portal; workspace.SOCKET=sys.argv[1]; portal.main()"
+        args = [self.python, "-B", "-c", code, str(self.ops)]
         self.start(self.portal, OWNER, OWNER, self.runtime, args,
                    ["PrivateNetwork=yes", "UMask=0077", f"ReadWritePaths={self.profile}"], env)
         self.start(self.proxy, None, None, self.root, [PROXY, "127.0.0.1:18765"],
@@ -360,39 +355,57 @@ class Lab:
                 return
             raise ValueError("Foreign gateway access")
         run_as(OTHER, OTHER, denied)
-        if new:
-            rows = Path(f"/proc/{portal}/net/tcp").read_text().splitlines()[1:]
-            require(not any(line.split()[1].endswith(":223D") for line in rows), "Port 8765 inside portal")
-            require(any(line.split()[1].endswith(":494D") and line.split()[3] == "0A" for line in rows),
-                    "Missing isolated portal listener")
-            require(self.local("/healthz")[0] == 200, "Main listener outside portal unavailable")
-            def wrong_peer():
-                with socket.socket(socket.AF_UNIX) as conn:
-                    conn.settimeout(3)
-                    conn.connect(str(self.ops))
-                    require(conn.recv(1) == b"", "Foreign UID accepted")
-            run_as(OTHER, OWNER, wrong_peer)
+        rows = Path(f"/proc/{portal}/net/tcp").read_text().splitlines()[1:]
+        require(not any(line.split()[1].endswith(":223D") for line in rows), "Port 8765 inside portal")
+        require(any(line.split()[1].endswith(":494D") and line.split()[3] == "0A" for line in rows),
+                "Missing isolated portal listener")
+        require(self.local("/healthz")[0] == 200, "Main listener outside portal unavailable")
+        def wrong_peer():
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(3)
+                conn.connect(str(self.ops))
+                require(conn.recv(1) == b"", "Foreign UID accepted")
+        run_as(OTHER, OWNER, wrong_peer)
         print("PASS isolated portal, shared proxy namespace and gateway permissions")
 
     def run(self):
         self.setup()
         gateway = Gateway(self.gate)
         self.start_main(old=True)
-        self.start_portal(False)
+        self.start_portal()
         gateway.login([("full", self.login), ("code", {"code": self.codes[0]}), ("pin", self.pin)])
-        require(gateway.call("/access/overview")[0] == 200, "Old owner access")
+        require(gateway.call("/api/snapshot")[0] == 200, "Old owner access")
         self.stop(self.proxy, self.portal, self.service)
-        self.ops.parent.rmdir()
+        # A clean shutdown retains operations.lock. SIGTERM may also leave
+        # operations.sock. Preserve the entire fixture and let bind_socket
+        # validate and recover a stale socket on the next real start.
+        suspended = self.root / "ops-suspended"
+        original = self.ops.parent
+        contents = {item.name: item.lstat().st_ino for item in original.iterdir()}
+        require({"operations.lock"} <= contents.keys() <= {"operations.lock", "operations.sock"},
+                "Unexpected owner socket directory")
+        original.rename(suspended)
+        try:
+            self.start_main()
+            require(self.local("/api/spend/operation?id=1")[0] == 200, "Local API without owner directory")
+            require(not self.ops.exists(), "Unexpected owner socket")
+        finally:
+            self.stop(self.service)
+            suspended.rename(original)
+        require({item.name: item.lstat().st_ino for item in original.iterdir()} == contents, "Owner files changed")
         self.start_main()
-        require(self.local("/api/spend/operation?id=1")[0] == 200, "Local API without owner directory")
-        require(not self.ops.exists(), "Unexpected owner socket")
-        self.stop(self.service)
-        self.ops.parent.mkdir()
-        mode(self.ops.parent, APP, OWNER, 0o2710)
-        self.start_main()
-        replace(self.runtime, self.new)
+        from portal_sync import packaged, reconcile
+
+        revision = (ROOT / "REVISION").read_text().strip()
+        target = packaged(ROOT, revision)
+        target.pop("requirements.txt")
+        previous = {name: data for name, data in self.old.items() if "/" in name}
+        require(self.old["requirements.txt"] == self.new["requirements.txt"], "Review changed portal dependencies")
+        reconcile(self.runtime, target, previous, lambda: None, lambda: None,
+                  lambda files: verify_runtime(self.runtime, {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}))
+        replace(self.runtime, {"spending.py": self.new["spending.py"]})
         verify_runtime(self.runtime, {name: hashlib.sha256(data).hexdigest() for name, data in self.new.items()})
-        self.start_portal(True)
+        self.start_portal()
         gateway.token = ""
         require(gateway.call("/workspace")[0] == 303, "Anonymous workspace")
         require(gateway.call("/api/snapshot")[0] == 401, "Access before PIN")
@@ -417,7 +430,7 @@ class Lab:
         status, result = self.local("/api/bridge/result", {"id": job["id"], "status": "login"})
         require(status == 200 and result["state"] == "login", "Original export lost after restart")
         print("PASS active export, heartbeat, no duplicate claim and completion after restart")
-        self.start_portal(True)
+        self.start_portal()
         gateway.login([("pin", self.pin)])
         require(gateway.call("/api/snapshot")[0] == 200, "Restart after SIGTERM")
         self.stop(self.service)
@@ -438,12 +451,11 @@ class Lab:
         replace(self.runtime, self.old)
         verify_runtime(self.runtime, {name: hashlib.sha256(data).hexdigest() for name, data in self.old.items()})
         self.start_main(old=True)
-        run_as(OWNER, OWNER, disabled)
         status, row = self.local("/api/spend/operation?id=1")
         require(status == 200 and row["localCategory"] == "Updated", "Previous server lost the change")
-        self.start_portal(False)
+        self.start_portal()
         gateway.login([("pin", self.pin)])
-        require(gateway.call("/access/overview")[0] == 200 and gateway.call("/api/snapshot")[0] == 404, "Old portal")
+        require(gateway.call("/access/overview")[0] == 404 and gateway.call("/api/snapshot")[0] == 200, "Old portal")
         require(installed(self.runtime) == self.old, "Unexpected files after rollback")
         require(self.inode == self.runtime.stat().st_ino and
                 self.profile_inodes == {p.name: p.stat().st_ino for p in self.profile.iterdir()}, "Profile identity")

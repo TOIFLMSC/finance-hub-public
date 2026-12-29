@@ -1,0 +1,28 @@
+[Unit]
+Description=Finance Hub verified server and Toinex rollout
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/finance-toinex/enabled
+
+[Service]
+Type=oneshot
+TimeoutStartSec=40min
+UMask=0077
+RuntimeDirectory=finance-hub-release
+RuntimeDirectoryMode=0755
+StateDirectory=finance-hub-release
+StateDirectoryMode=0700
+LoadCredential=github-token:/etc/pull-cd/finance-hub/github-token
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/finance-hub-release/deploy/finance-hub/portal_sync.py --auto finance.example.com finance-toinex-proxy.socket finance-toinex-proxy.service
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/finance-toinex/web /opt/finance-toinex/toinex
+InaccessiblePaths=/var/lib/finance-toinex /var/lib/pull-cd-finance-hub/data
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER
