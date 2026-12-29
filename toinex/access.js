@@ -69,7 +69,7 @@ function field(form, name, title, type, autocomplete, max = 512) {
   const input = element("input");
   Object.assign(input, {type, name, autocomplete, maxLength: max, required: true, spellcheck: false,
     autocapitalize: "none"});
-  if (max === 6) {
+  if (max === 6 || name === "pin") {
     input.inputMode = "numeric";
     input.pattern = "[0-9]{6}";
   }
@@ -100,13 +100,21 @@ function formFor() {
     }, "switch");
     form.append(toggle);
   }
-  if (mode === "pin") field(form, "pin", "PIN · 6 цифр", "password", "off", 6);
+  const pin = mode === "pin" && field(form, "pin", "PIN · 6 цифр", "password", "off");
+  if (pin) {
+    // Keep the entire paste so an overlong value cannot become a valid PIN by truncation.
+    pin.oninput = pin.onchange = event => {
+      if (!event.isComposing && pin.validity.valid) form.requestSubmit();
+    };
+  }
   const submit = element("button", {full: "Войти", code: "Продолжить", pin: "Разблокировать"}[mode]);
   form.append(submit);
   form.onsubmit = event => {
     event.preventDefault();
-    if (submit.disabled) return;
+    if (submit.disabled || form.parentNode !== content || hiddenAt || document.hidden) return;
+    if (pin && !pin.validity.valid) return;
     const data = Object.fromEntries(new FormData(form));
+    if (pin) pin.value = "";
     if (form.elements.password) form.elements.password.value = "";
     for (const field of form.elements) field.disabled = true;
     alert.textContent = "";

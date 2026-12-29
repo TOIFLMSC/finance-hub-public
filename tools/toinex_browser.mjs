@@ -242,7 +242,6 @@ try {
     assert.equal((await ctx.cookies()).length, 0);
     assert.equal(await pin.evaluate(el => getComputedStyle(el).fontSize), "16px");
     await pin.fill("123456");
-    await pin.press("Enter");
     await frame.locator('a[href^="/api/invest/operations.csv"]').first().waitFor();
     await page.evaluate(() => { location.hash = "#spend"; });
     await dashboard();
@@ -290,7 +289,6 @@ try {
     await page.reload();
     await title("Разблокировать");
     await pin.fill("123456");
-    await pin.press("Enter");
     await frame.getByText("Суммы скрыты", {exact:true}).waitFor();
     assert.equal(await frame.locator("body").evaluate(() => location.hash), route);
     await frame.locator("#privacy").click();
@@ -322,7 +320,6 @@ try {
     await click("Заблокировать");
     await title("Разблокировать");
     await pin.fill("123456");
-    await pin.press("Enter");
     await dashboard();
     await settings();
     await page.route("**/access/logout", async route => {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {webcrypto} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {test} from "node:test";
 import {setImmediate} from "node:timers";
@@ -6,10 +7,86 @@ import {URL, URLSearchParams} from "node:url";
 import vm from "node:vm";
 
 const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+const access = readFileSync(new URL("../toinex/access.js", import.meta.url), "utf8");
 const investments = readFileSync(new URL("./investments.js", import.meta.url), "utf8");
 const spending = readFileSync(new URL("./spending.js", import.meta.url), "utf8");
 const receipt = {state:"ok", bridge_seen:new Date().toISOString(), start:"2026-12-07",
   end:"2026-12-13", last_success:"2026-12-13T12:30:00+03:00"};
+
+test("PIN auto-submit uses only the current form and sends one request per attempt", async () => {
+  const content = {
+    replaceChildren() { this.form = null; },
+    append(form) { form.parentNode = this; this.form = form; }
+  };
+  const requests = [];
+  const document = {
+    querySelector: selector => selector === "#content" ? content : {},
+    addEventListener() {},
+    createElement(tag) {
+      if (tag === "input") return {
+        focus() {},
+        get validity() { return {valid: new RegExp(`^(?:${this.pattern})$`).test(this.value)}; }
+      };
+      if (tag !== "form") return {tag, append(input) { this.input = input; }};
+      return {
+        elements: [],
+        append(child) {
+          if (child.tag === "h1") return;
+          const field = child.input ?? child;
+          if (field.name) this.elements[field.name] = field;
+          this.elements.push(field);
+        },
+        querySelector() { return this.elements[0]; },
+        requestSubmit() { this.onsubmit({preventDefault() {}}); }
+      };
+    }
+  };
+  const context = vm.createContext({
+    document, window: {addEventListener() {}}, crypto: webcrypto, setInterval() {},
+    FormData: class {
+      constructor(form) { return new Map([["pin", form.elements.pin.value]]); }
+    },
+    async fetch(url, options) {
+      if (url === "/access/start") return {ok: true, json: async () => ({mode: "pin", step: "initial"})};
+      requests.push(options.headers["X-Step"]);
+      if (requests.length === 1) return {ok: false, status: 401, json: async () => ({step: "retry"})};
+      throw new Error("offline");
+    }
+  });
+  vm.runInContext(access, context);
+  await new Promise(resolve => setImmediate(resolve));
+  const {form} = content;
+  const pin = form.elements.pin;
+  assert.equal(pin.inputMode, "numeric");
+  assert.ok(pin.maxLength > 6, "an overlong paste must not be truncated to a valid PIN");
+  for (const value of ["", "1", "12345", "12345x", "1234567"]) {
+    pin.value = value;
+    pin.oninput({});
+  }
+  assert.equal(requests.length, 0);
+  pin.value = "123456";
+  pin.oninput({});
+  assert.equal(form.elements.at(-1).disabled, true);
+  pin.onchange({});
+  form.requestSubmit();
+  form.requestSubmit();
+  assert.deepEqual(requests, ["initial"]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pin.value, "");
+  pin.value = "654321";
+  pin.onchange({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ["initial", "retry"]);
+  assert.equal(pin.value, "");
+  assert.equal(pin.disabled, false);
+  pin.value = "123456";
+  document.hidden = true;
+  pin.oninput({});
+  document.hidden = false;
+  form.parentNode = null;
+  pin.oninput({});
+  assert.equal(requests.length, 2);
+});
 
 async function screen(sync, snapshot = {operations:[], series:[]}, hash = "#subscriptions") {
   const elements = new Map();
