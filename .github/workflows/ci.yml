@@ -63,7 +63,7 @@ jobs:
         run: |
           umask 022
           python -m pip install --only-binary=:all: -r requirements.txt
-          python -m unittest -v test_toinex
+          python -m unittest -v test_toinex test_portal_sync
       - name: Package verified sources and Linux dependencies
         run: |
           python deploy/finance-hub/package_release.py dist/release
@@ -86,7 +86,7 @@ jobs:
           sudo cp -R dist/release/. "$lab/"
           sudo cp -R "$RUNNER_TEMP/previous" "$lab/"
           sudo install -m 0644 tools/toinex_{linux,transition}.py "$lab/tools/"
-          sudo install -m 0644 deploy/finance-hub/adapter.py "$lab/deploy/finance-hub/"
+          sudo install -m 0644 deploy/finance-hub/{adapter,portal_sync}.py "$lab/deploy/finance-hub/"
           cd "$lab"
           sudo /usr/bin/python3 -m venv runtime
           sudo runtime/bin/python -m pip install --disable-pip-version-check --no-index --only-binary=:all: --find-links install-inputs -r requirements.txt
