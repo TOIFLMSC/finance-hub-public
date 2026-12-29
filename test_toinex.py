@@ -502,7 +502,17 @@ class PortalTests(unittest.TestCase):
         sibling = {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
         with closing(HTTPConnection(*self.server.server_address)) as conn:
             conn.request("GET", "/", headers=sibling | PROXY)
-            self.assertEqual(conn.getresponse().status, 200)
+            page = conn.getresponse()
+            self.assertEqual(page.status, 200)
+            self.assertIn(b'<link rel="icon" href="/favicon.ico" type="image/x-icon">', page.read())
+            self.assertIn("img-src 'self'", page.getheader("Content-Security-Policy"))
+        with closing(HTTPConnection(*self.server.server_address)) as conn:
+            conn.request("GET", "/favicon.ico", headers=PROXY)
+            icon = conn.getresponse()
+            self.assertEqual(icon.status, 200)
+            self.assertEqual(icon.getheader("Content-Type"), "image/x-icon")
+            self.assertIn("no-store", icon.getheader("Cache-Control"))
+            self.assertEqual(icon.read(), (Path(__file__).parent / "web/favicon.ico").read_bytes())
         for path in ("/api/bridge/job", "/api/bridge/upload", "/api/protection/start", "/bridge", "/web/index.html",
                      "/access/overview?x=1", "//access/state", "/%2e%2e/", "/web/app.js"):
             self.assertIn(self.request(path)[0], (403, 404))
