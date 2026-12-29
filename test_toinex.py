@@ -177,6 +177,52 @@ class OwnerTests(unittest.TestCase):
         with self.assertRaises(Denied):
             steps.access(flow, retry["step"], "", ip, PIN)
 
+    def test_password_and_recovery_retries_keep_current_step(self):
+        steps = Steps(self.owner)
+        flow, ip = "a" * 64, "192.0.2.1"
+        credentials = {"login": LOGIN["login"], "password": LOGIN["password"]}
+        current = steps.start(flow, "", ip)
+        for mode, wrong, correct, delay, next_mode in (
+            ("full", credentials | {"password": "incorrect password"}, credentials, 1, "code"),
+            ("code", {"code": "0" * 24}, {"code": self.codes[0]}, 2, "pin"),
+        ):
+            status, retry, cookie = steps.access(flow, current["step"], "", ip, wrong)
+            self.assertEqual((status, retry["mode"], cookie), (401, mode, None))
+            self.assertNotEqual(retry["step"], current["step"])
+            self.assertEqual(steps.access(flow, retry["step"], "", ip, correct)[0], 429)
+            self.now += delay
+            status, current, cookie = steps.access(flow, retry["step"], "", ip, correct)
+            self.assertEqual((status, current["mode"], cookie), (200, next_mode, None))
+
+    def test_step_expires_at_thirty_days_of_inactivity(self):
+        steps = Steps(self.owner)
+        cookie, _ = self.unlock(LOGIN | {"code": self.codes[0]})
+        flow, ip = "a" * 64, "192.0.2.1"
+        self.now += TRUST - 1
+        start = steps.start(flow, cookie, ip)
+        self.assertEqual(start["mode"], "code")
+        _, pin, _ = steps.access(flow, start["step"], cookie, ip, {"code": self.codes[1]})
+        self.now += 1
+        with self.assertRaises(Denied) as error:
+            steps.access(flow, pin["step"], cookie, ip, PIN)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(steps.start(flow, cookie, ip)["mode"], "full")
+
+    def test_profile_rotation_invalidates_anonymous_attempt(self):
+        steps = Steps(self.owner)
+        flow, ip = "a" * 64, "192.0.2.1"
+        start = steps.start(flow, "", ip)
+        credentials = {"login": LOGIN["login"], "password": LOGIN["password"]}
+        _, code, _ = steps.access(flow, start["step"], "", ip, credentials)
+        _, pin, _ = steps.access(flow, code["step"], "", ip, {"code": self.codes[0]})
+        replacement = pyotp.TOTP(pyotp.random_base32())
+        self.owner.enroll(*LOGIN.values(), replacement.secret, replacement.at(self.now),
+                          LOGIN | {"code": self.codes[1]})
+        with self.assertRaises(Denied) as error:
+            steps.access(flow, pin["step"], "", ip, PIN)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(steps.start(flow, "", ip)["mode"], "full")
+
     def test_step_limits_and_expiry(self):
         steps = Steps(self.owner)
         ip = "192.0.2.1"
