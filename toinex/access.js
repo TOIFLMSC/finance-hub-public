@@ -14,7 +14,9 @@ let step = "";
 let frame;
 window.financeSettings = {};
 const preferenceKey = "finance-hub.device";
+const settingsKey = "finance-hub.investment-home";
 let saving = Promise.resolve();
+let pendingSettings;
 const flow = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, "0")).join("");
 
 function element(tag, text = "") {
@@ -187,6 +189,7 @@ async function exit(action = "lock") {
   token = "";
   history.replaceState(null, "", location.pathname);
   window.financeSettings = {};
+  pendingSettings = undefined;
   hiddenAt = 0;
   try {
     await call(action, {}, key);
@@ -208,16 +211,37 @@ async function exit(action = "lock") {
   begin();
 }
 
+function saveSettings(data) {
+  const key = token;
+  pendingSettings = data;
+  saving = saving.then(async () => {
+    if (key !== token || hiddenAt || pendingSettings !== data) return;
+    const result = await call("preferences", {save: data}, key);
+    if (token === key && pendingSettings === data) {
+      localStorage.setItem(preferenceKey, result.sealed);
+      pendingSettings = undefined;
+    }
+  }).catch(() => {
+    if (frame?.contentDocument) frame.contentDocument.querySelector("#notice").textContent = "Настройки не сохранены.";
+  });
+}
+
 async function dashboard() {
   const version = generation;
   await saving;
   if (generation !== version || hiddenAt) return;
   try {
-    const sealed = localStorage.getItem(preferenceKey);
+    // A queued save may have lost the race with sleep. The current window's
+    // privacy setting takes priority over an older copy on disk.
+    if (pendingSettings !== undefined) saveSettings(pendingSettings);
+    let sealed;
+    if (window.financeSettings[settingsKey] === undefined) {
+      try { sealed = localStorage.getItem(preferenceKey); } catch { /* Keep settings in memory. */ }
+    }
     if (sealed) {
       const result = await call("preferences", {open: sealed});
       if (generation !== version || hiddenAt) return;
-      window.financeSettings["finance-hub.investment-home"] = result.settings;
+      window.financeSettings[settingsKey] = result.settings;
     }
   } catch (error) {
     if (generation !== version || hiddenAt) return;
@@ -227,7 +251,7 @@ async function dashboard() {
       content.append(button("Повторить", () => show()));
       return;
     }
-    localStorage.removeItem(preferenceKey);
+    try { localStorage.removeItem(preferenceKey); } catch { /* Storage unavailable. */ }
   }
   document.querySelector("main").hidden = true;
   frame = element("iframe");
@@ -269,16 +293,7 @@ window.addEventListener("hashchange", () => {
 
 window.addEventListener("message", event => {
   if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
-  if (event.data?.settings) {
-    const key = token;
-    const data = event.data.settings;
-    saving = saving.then(async () => {
-      const result = await call("preferences", {save: data}, key);
-      if (token === key) localStorage.setItem(preferenceKey, result.sealed);
-    }).catch(() => {
-      if (frame) frame.contentDocument.querySelector("#notice").textContent = "Настройки не сохранены.";
-    });
-  }
+  if (event.data?.settings) saveSettings(event.data.settings);
   if (event.data === "devices") show(true);
   if (event.data === "lock" || event.data === "logout") exit(event.data);
 });

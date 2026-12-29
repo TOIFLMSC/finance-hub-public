@@ -49,7 +49,7 @@ python -m tools.toinex_transition
 
 ```ini
 [Service]
-ReadWritePaths=/run/finance-hub-owner
+ReadWritePaths=-/run/finance-hub-owner
 Environment=FINANCE_OWNER_GRANTS=read,operations,subscriptions,statement,quote,investment-refresh,plan,strategy-read,strategy-market,strategy-save,reconcile-orders,orders
 ```
 
@@ -58,6 +58,8 @@ Environment=FINANCE_OWNER_GRANTS=read,operations,subscriptions,statement,quote,i
 ```text
 d /run/finance-hub-owner 2710 pca-finance-hub finance-toinex -
 ```
+
+Проверить создание каталога tmpfiles при загрузке и до включения канала. Префикс `-` допускает старт основного сервера при отсутствии каталога. В этом случае доступ на 8765 сохраняется, удалённые операции возвращают 503. После исправления tmpfiles повторить запуск только в согласованное окно.
 
 При повторном запуске приложение проверяет блокировку и принадлежность оставшегося сокета. Удаляется только собственный файл сокета без слушателя. Отказ канала оставляет основной сервер доступным локально. Внутренний интерфейс исключает служебные маршруты и загрузку CSV. При наличии FINANCE_HUB_ORDER_TOKEN_PATH сочетание investment-refresh без reconcile-orders блокирует канал. Штатное обновление может вызвать сверку прежних заявок. Портал не получает торговых ключей.
 

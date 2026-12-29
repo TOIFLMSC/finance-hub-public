@@ -302,10 +302,10 @@ class Lab:
             args = [self.python, "-B", "-c", code, str(self.ops)]
         args += ["--database", str(self.database),
                 "--downloads", str(self.data / "downloads"), "--port", "8765"]
-        writable = str(self.data) if old else f"{self.data} {self.ops.parent}"
+        writable = str(self.data) if old else f"{self.data} -{self.ops.parent}"
         self.start(self.service, APP, GROUP, self.previous if old else ROOT, args,
                    [f"ReadWritePaths={writable}", "UMask=0007"], env)
-        if old:
+        if old or not self.ops.parent.exists():
             self.wait(lambda: self.local("/healthz")[0] == 200)
             return
         def ready():
@@ -382,6 +382,13 @@ class Lab:
         gateway.login([("full", self.login), ("code", {"code": self.codes[0]}), ("pin", self.pin)])
         require(gateway.call("/access/overview")[0] == 200, "Old owner access")
         self.stop(self.proxy, self.portal, self.service)
+        self.ops.parent.rmdir()
+        self.start_main()
+        require(self.local("/api/spend/operation?id=1")[0] == 200, "Local API without owner directory")
+        require(not self.ops.exists(), "Unexpected owner socket")
+        self.stop(self.service)
+        self.ops.parent.mkdir()
+        mode(self.ops.parent, APP, OWNER, 0o2710)
         self.start_main()
         replace(self.runtime, self.new)
         verify_runtime(self.runtime, {name: hashlib.sha256(data).hexdigest() for name, data in self.new.items()})

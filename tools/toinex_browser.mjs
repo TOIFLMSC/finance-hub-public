@@ -24,7 +24,7 @@ const browser = await chromium.launch({
 });
 try {
   const orders = process.env.FINANCE_TEST_ORDERS === "1";
-  for (const width of orders ? [820] : [390, 820, 1366]) {
+  async function run(width) {
     const ctx = await browser.newContext({viewport: {width, height: 850}, serviceWorkers: "block"});
     await ctx.route("**/*", route => route.request().url().startsWith(base + "/") ? route.continue() : route.abort());
     await ctx.addInitScript(() => {
@@ -165,7 +165,7 @@ try {
         await operation.getByText(/Демо-категория/).waitFor();
         await navigate(root, "#subscriptions");
         await root.locator('[data-review-queue="confirmed"]').click();
-        await root.locator(".series").first().click();
+        await root.locator(".series").filter({hasText: "Кинотеатр"}).click();
         await root.locator('#review-edit [name="amount"]').fill("420");
         await root.locator('#review-edit [type="submit"]').click();
         await root.getByText("Изменения сохранены.").waitFor();
@@ -260,7 +260,10 @@ try {
     assert.equal(await page.locator("iframe").count(), 0);
     await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
     await frame.getByText("Суммы скрыты", {exact:true}).waitFor();
+    const unmasked = page.waitForResponse(response => response.url().endsWith("/access/preferences") &&
+      response.request().postDataJSON().save?.includes('"masked":false'));
     await frame.locator("#privacy").click();
+    await unmasked;
     await dashboard();
     const other = await ctx.newPage();
     await other.goto(base);
@@ -268,10 +271,20 @@ try {
     assert.equal(await other.locator("iframe").count(), 0);
     await other.close();
     await page.bringToFront();
-    const saved = page.waitForResponse(response => response.url().endsWith("/access/preferences") &&
-      response.request().postDataJSON().save?.includes('"masked":true'));
+    // Force the first mask update to arrive after the server has put the window to sleep.
+    await page.route("**/access/preferences", async route => {
+      const sleeping = page.waitForResponse(base + "/access/sleep");
+      await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+      await sleeping;
+      await route.continue();
+    }, {times: 1});
+    const rejected = page.waitForResponse(base + "/access/preferences");
     await frame.locator("#privacy").click();
-    await saved;
+    assert.equal((await rejected).status(), 401);
+    const saved = page.waitForResponse(base + "/access/preferences");
+    await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+    assert.equal((await saved).status(), 200);
+    await frame.getByText("Суммы скрыты", {exact:true}).waitFor();
     const route = new URL(page.url()).hash;
     assert.ok(route);
     await page.reload();
@@ -306,6 +319,7 @@ try {
     console.log(width + "px OK");
     await ctx.close();
   }
+  await run(Number(process.env.FINANCE_TEST_WIDTH));
 } finally {
   await browser.close();
 }

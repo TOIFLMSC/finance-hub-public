@@ -129,11 +129,18 @@ def persisted(server):
 
 def main():
     (ROOT / ".tools").mkdir(exist_ok=True)
+    orders = "--orders" in sys.argv
+    for width in ([820] if orders else [390, 820, 1366]):
+        run_pair(width, orders)
+
+
+def run_pair(width, orders):
+    # A manual subscription gets a random ID. Each viewport needs a fresh
+    # pair of ledgers so the previous run cannot change the next selection.
     with tempfile.TemporaryDirectory(dir=ROOT / ".tools") as folder:
         root = Path(folder)
         database = root / "finance.sqlite3"
         now = datetime.now(UTC).replace(microsecond=0)
-        orders = "--orders" in sys.argv
         owner = load(root, create=True)
         owner.clock = lambda: NOW
         otp = pyotp.TOTP(pyotp.random_base32())
@@ -147,7 +154,9 @@ def main():
             local_url = f"http://127.0.0.1:{server.server_port}"
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                env = os.environ | {"FINANCE_TEST_ORDERS": str(int(orders)), "FINANCE_LOCAL": f"http://127.0.0.1:{local.server_port}", "TMP": folder, "TEMP": folder, "TMPDIR": folder}
+                env = os.environ | {"FINANCE_TEST_WIDTH": str(width), "FINANCE_TEST_ORDERS": str(int(orders)),
+                                    "FINANCE_LOCAL": f"http://127.0.0.1:{local.server_port}",
+                                    "TMP": folder, "TEMP": folder, "TMPDIR": folder}
                 subprocess.run(["node", ROOT / "tools/toinex_browser.mjs", local_url],
                                input="\n".join(codes), text=True, check=True, env=env, timeout=300)
                 reference, actual = persisted(local), persisted(remote)
@@ -156,7 +165,7 @@ def main():
                 if orders:
                     assert len(actual[3]) == 2
                 else:
-                    assert actual[0] and len(actual[1]) == 4 and len(actual[2]) == 2
+                    assert actual[0] and len(actual[1]) == 2 and len(actual[2]) == (2 if width == 1366 else 1)
                 print("Paired persistent state verified")
             finally:
                 server.shutdown()
