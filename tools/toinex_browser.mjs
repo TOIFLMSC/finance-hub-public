@@ -295,6 +295,27 @@ try {
     assert.equal(await frame.locator("body").evaluate(() => location.hash), route);
     await frame.locator("#privacy").click();
     await dashboard();
+    if (orders) {
+      // Block storage and delay the frame until the failed save has settled.
+      await page.evaluate(() => {
+        Object.defineProperty(window, "localStorage", {configurable: true, get() { throw new DOMException("Blocked"); }});
+      });
+      await frame.locator("#privacy").click();
+      await frame.getByText("Суммы скрыты", {exact:true}).waitFor();
+      for (let i = 0; i < 2; i++) {
+        const retried = page.waitForResponse(base + "/access/preferences");
+        await page.route("**/workspace", async route => {
+          await retried;
+          await route.continue();
+        }, {times: 1});
+        await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+        await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+        await frame.getByText("Суммы скрыты", {exact:true}).waitFor();
+      }
+      await page.evaluate(() => { delete window.localStorage; });
+      await frame.locator("#privacy").click();
+      await dashboard();
+    }
     await settings();
     await frame.getByText("Устройства", {exact:true}).click();
     await page.getByText("Это устройство").waitFor();

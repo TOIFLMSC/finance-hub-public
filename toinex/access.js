@@ -222,7 +222,8 @@ function saveSettings(data) {
       pendingSettings = undefined;
     }
   }).catch(() => {
-    if (frame?.contentDocument) frame.contentDocument.querySelector("#notice").textContent = "Настройки не сохранены.";
+    const notice = frame?.contentDocument?.querySelector("#notice");
+    if (notice) notice.textContent = "Настройки не сохранены.";
   });
 }
 
