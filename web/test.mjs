@@ -25,7 +25,7 @@ test("PIN auto-submit uses only the current form and sends one request per attem
     createElement(tag) {
       if (tag === "input") return {
         focus() {},
-        get validity() { return {valid: /^[0-9]{6}$/.test(this.value)}; }
+        get validity() { return {valid: new RegExp(`^(?:${this.pattern})$`).test(this.value)}; }
       };
       if (tag !== "form") return {tag, append(input) { this.input = input; }};
       return {
@@ -57,6 +57,8 @@ test("PIN auto-submit uses only the current form and sends one request per attem
   await new Promise(resolve => setImmediate(resolve));
   const {form} = content;
   const pin = form.elements.pin;
+  assert.equal(pin.inputMode, "numeric");
+  assert.ok(pin.maxLength > 6, "an overlong paste must not be truncated to a valid PIN");
   for (const value of ["", "1", "12345", "12345x", "1234567"]) {
     pin.value = value;
     pin.oninput({});
