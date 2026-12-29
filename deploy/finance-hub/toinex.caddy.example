@@ -31,12 +31,23 @@ finance.example.com {
         method POST
         path /access/preferences
     }
+    @workspace {
+        host finance.example.com
+        method POST
+        path /workspace
+    }
     @dashboard {
         host finance.example.com
         method POST
         path /api/decision /api/invest/analysis/refresh /api/invest/analytics/refresh /api/invest/home/events/refresh /api/invest/market /api/invest/operations/refresh /api/invest/payouts/refresh /api/invest/refresh /api/invest/replenishment /api/invest/report /api/spend/operation /api/spend/subscription /api/sync
     }
     route {
+        handle @workspace {
+            request_body {
+                max_size 512
+            }
+            import finance_toinex_proxy
+        }
         handle @preferences {
             request_body {
                 max_size 32768

@@ -12,7 +12,6 @@ let pendingError = "";
 let mode;
 let step = "";
 let frame;
-let route = "";
 window.financeSettings = {};
 const preferenceKey = "finance-hub.device";
 let saving = Promise.resolve();
@@ -186,7 +185,7 @@ async function exit(action = "lock") {
   clear();
   const key = token;
   token = "";
-  route = "";
+  history.replaceState(null, "", location.pathname);
   window.financeSettings = {};
   hiddenAt = 0;
   try {
@@ -233,17 +232,31 @@ async function dashboard() {
   document.querySelector("main").hidden = true;
   frame = element("iframe");
   frame.title = "Finance Hub";
-  frame.src = "/workspace" + route;
+  frame.name = "finance-workspace";
   const current = frame;
   frame.onload = () => {
     if (current !== frame) return;
+    if (!frame.contentDocument) return exit();
     const child = frame.contentWindow;
+    if (child.location.href === "about:blank") return;
     if (child.location.pathname !== "/workspace") return exit();
     child.postMessage({windowToken: token}, location.origin);
-    child.addEventListener("hashchange", () => { route = child.location.hash; });
+    child.addEventListener("hashchange", () => {
+      history.replaceState(null, "", location.pathname + child.location.hash);
+    });
     listenForActivity(child.document);
   };
   document.body.append(frame);
+  // A native frame navigation cannot carry custom headers. Keep the window
+  // credential in the same-origin request body, outside the URL.
+  const form = element("form");
+  Object.assign(form, {hidden: true, method: "post", action: "/workspace" + location.hash, target: frame.name});
+  const field = element("input");
+  Object.assign(field, {type: "hidden", name: "window", value: token});
+  form.append(field);
+  document.body.append(form);
+  form.submit();
+  form.remove();
 }
 
 window.addEventListener("message", event => {

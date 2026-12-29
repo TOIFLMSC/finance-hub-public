@@ -204,8 +204,9 @@ try {
     await background.goto(base);
     await returnToForeground(background, 0);
     await background.close();
-    await page.goto(base);
+    await page.goto(base + "/workspace#invest/operations");
     await title("Вход");
+    assert.equal(new URL(page.url()).pathname, "/");
     assert.equal(await code.count(), 0);
     assert.equal(await pin.count(), 0);
     assert.equal(await login.evaluate(el => getComputedStyle(el).fontSize), "16px");
@@ -242,6 +243,8 @@ try {
     assert.equal(await pin.evaluate(el => getComputedStyle(el).fontSize), "16px");
     await pin.fill("123456");
     await pin.press("Enter");
+    await frame.locator('a[href^="/api/invest/operations.csv"]').first().waitFor();
+    await navigate(frame, "#spend");
     await dashboard();
     await compare();
     await frame.locator("#privacy").click();
@@ -269,11 +272,14 @@ try {
       response.request().postDataJSON().save?.includes('"masked":true'));
     await frame.locator("#privacy").click();
     await saved;
+    const route = new URL(page.url()).hash;
+    assert.ok(route);
     await page.reload();
     await title("Разблокировать");
     await pin.fill("123456");
     await pin.press("Enter");
     await frame.getByText("Суммы скрыты", {exact:true}).waitFor();
+    assert.equal(await frame.locator("body").evaluate(() => location.hash), route);
     await frame.locator("#privacy").click();
     await dashboard();
     await settings();

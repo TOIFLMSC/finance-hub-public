@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import workspace
-from .auth import COOKIE, TRUST, Denied
+from .auth import COOKIE, TOKEN, TRUST, Denied
 from .cli import load
 from .steps import Steps
 
@@ -19,7 +19,6 @@ ASSETS = {
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
     "/access.css": ("access.css", "text/css; charset=utf-8"),
     "/workspace.js": ("workspace.js", "text/javascript; charset=utf-8"),
-    "/workspace": ("../web/index.html", "text/html; charset=utf-8"),
     "/favicon.ico": ("../web/favicon.ico", "image/x-icon"),
     "/Manrope.ttf": ("../web/Manrope.ttf", "font/ttf"),
 }
@@ -106,14 +105,19 @@ class Handler(BaseHTTPRequestHandler):
         payload = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
         self.send_response_only(status)
         for name, value in SECURITY.items():
+            if name == "Referrer-Policy" and self.path == "/":
+                # A no-referrer form navigation sends Origin: null in Chromium.
+                value = "same-origin"
             if name == "Content-Security-Policy" and self.path == "/":
-                value += "; frame-src 'self'"
-            if self.path == "/workspace":
+                value = value.replace("form-action 'none'", "form-action 'self'") + "; frame-src 'self'"
+            if self.path == "/workspace" and status == 200:
                 if name == "Content-Security-Policy":
                     value = value.replace("frame-ancestors 'none'", "frame-ancestors 'self'") + "; img-src 'self' data:"
                 if name == "X-Frame-Options":
                     value = "SAMEORIGIN"
             self.send_header(name, value)
+        if status == 303:
+            self.send_header("Location", "/")
         self.send_header("Connection", "close")
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(payload)))
@@ -146,6 +150,16 @@ class Handler(BaseHTTPRequestHandler):
             raise Denied(403) from None
         if self.command == "GET" and h.get("Content-Length", "0") != "0":
             raise Denied(400)
+        if self.path == "/workspace":
+            if self.command == "GET":
+                return
+            if (self.command != "POST" or h.get("Origin") != self.server.origin
+                    or h.get("Sec-Fetch-Dest") != "iframe" or h.get("Sec-Fetch-Site") != "same-origin"
+                    or h.get("Content-Type") != "application/x-www-form-urlencoded"):
+                raise Denied(403)
+            if h.get("Content-Length") != "50":
+                raise Denied(400)
+            return
         if self.command == "GET" and self.path in ASSETS:
             return
         if self.path.startswith("/api/"):
@@ -213,14 +227,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ASSETS:
             filename, mime = ASSETS[self.path]
             payload = (Path(__file__).parent / filename).read_bytes()
-            if self.path == "/workspace":
-                payload = payload.replace(b"<head>", b'<head><script src="/workspace.js"></script>', 1)
             return self.reply(200, payload, mime)
         values = [v.partition("=")[2] for v in self.headers.get("Cookie", "").split(";")
                   if v.partition("=")[0].strip() == COOKIE]
         if len(values) > 1:
             raise Denied(403)
         cookie = values[0] if values else ""
+        if self.path == "/workspace":
+            if self.command == "GET":
+                return self.reply(303, {})
+            field, _, token = self.rfile.read(50).decode("ascii", errors="replace").partition("=")
+            if field != "window" or not TOKEN.fullmatch(token):
+                raise Denied(400)
+            self.server.owner.control(cookie, token, "check")
+            page = (Path(__file__).parent.parent / "web/index.html").read_bytes()
+            page = page.replace(b"<head>", b'<head><script src="/workspace.js"></script>', 1)
+            return self.reply(200, page, "text/html; charset=utf-8")
         token = self.headers.get("X-Window", "")
         if self.path.startswith("/api/"):
             return self.dashboard(cookie, token)

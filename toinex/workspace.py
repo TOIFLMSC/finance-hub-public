@@ -132,7 +132,7 @@ def execute(method, path, data, *, orders=False):
         if len(body) > WRITE[route]:
             raise Denied(413)
     client = OwnerConnection()
-    if orders and route == PLAN and data.get("action") == "confirm":
+    if orders and route == PLAN and data.get("action") in {"prepare", "confirm"}:
         client.timeout = 60
     try:
         client.request(method, path, body=body, headers=headers)

@@ -387,6 +387,7 @@ class Lab:
         verify_runtime(self.runtime, {name: hashlib.sha256(data).hexdigest() for name, data in self.new.items()})
         self.start_portal(True)
         gateway.token = ""
+        require(gateway.call("/workspace")[0] == 303, "Anonymous workspace")
         require(gateway.call("/api/snapshot")[0] == 401, "Access before PIN")
         gateway.login([("pin", self.pin)])
         require(gateway.call("/api/snapshot")[0] == 200, "Dashboard after PIN")

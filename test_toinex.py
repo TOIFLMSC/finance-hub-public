@@ -464,8 +464,10 @@ class PortalTests(unittest.TestCase):
             res = conn.getresponse()
             body = res.read()
             self.assertIn("no-store", res.getheader("Cache-Control"))
-            self.assertEqual(res.getheader("X-Frame-Options"), "DENY")
-            self.assertIn("frame-ancestors 'none'", res.getheader("Content-Security-Policy"))
+            embedded = path == "/workspace" and res.status == 200
+            self.assertEqual(res.getheader("X-Frame-Options"), "SAMEORIGIN" if embedded else "DENY")
+            self.assertIn("frame-ancestors 'self'" if embedded else "frame-ancestors 'none'",
+                          res.getheader("Content-Security-Policy"))
             self.assertIsNone(res.getheader("Access-Control-Allow-Origin"))
             return res.status, body, res.getheader("Set-Cookie")
 
@@ -513,6 +515,20 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.request("/access/step", b"{}" * 2049)[0], 413)
         self.assertEqual(self.request("/access/step", b'{"pin":"123456","pin":"123456"}')[0], 400)
         self.assertEqual(self.request("/access/step", b"{}", **{"Content-Type": "text/plain"})[0], 403)
+
+    def test_workspace_requires_authenticated_frame_navigation(self):
+        cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "Content-Type": "application/x-www-form-urlencoded",
+                   "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"}
+        self.assertEqual(self.request("/workspace", **headers)[0], 303)
+        self.assertEqual(self.request("/workspace", "window=" + "x" * 43, **headers)[0], 401)
+        self.assertEqual(self.request("/workspace", "window=" + token, **(headers | {"Sec-Fetch-Dest": "document"}))[0], 403)
+        status, body, _ = self.request("/workspace", "window=" + token, **headers)
+        self.assertEqual(status, 200)
+        self.assertIn(b"/workspace.js", body)
+        self.assertNotIn(token.encode(), body)
+        self.owner.control(cookie, token, "lock")
+        self.assertEqual(self.request("/workspace", "window=" + token, **headers)[0], 401)
 
     def test_dashboard_requires_window_and_never_exposes_bridge_or_trading(self):
         cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
