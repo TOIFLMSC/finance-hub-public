@@ -1,7 +1,7 @@
 # Replace all finance.example.com entries with the configured DNS name before installation.
 (finance_toinex_proxy) {
     request_header -X-Forwarded-*
-    reverse_proxy 127.0.0.1:18765 {
+    reverse_proxy unix//run/finance-toinex.sock {
         header_up -Forwarded
         header_up -X-Real-IP
         header_up -X-Finance-IP
@@ -19,14 +19,36 @@ finance.example.com {
     @read {
         host finance.example.com
         method GET
-        path / /access.js /access.css /Manrope.ttf /access/state /access/overview /access/devices
+        path / /Manrope.ttf /access.css /access.js /access/devices /access/state /api/invest/analysis /api/invest/analytics /api/invest/home/activity /api/invest/market /api/invest/operations /api/invest/operations.csv /api/invest/overview /api/invest/payouts /api/invest/portfolio /api/invest/quote /api/invest/replenishment /api/invest/report /api/invest/status /api/snapshot /api/spend/operation /api/spend/operations /api/spend/overview /api/spend/subscription /api/spend/subscriptions /api/sync /app.js /dashboard.css /dashboard.js /favicon.ico /invest-analysis.js /invest-analytics.js /invest-chart-details.js /invest-home-tools.js /invest-home.js /invest-journal.js /investments.js /replenishment.css /replenishment.js /spending.js /strategy.js /styles.css /subscription-review.js /workspace /workspace.js
     }
     @write {
         host finance.example.com
         method POST
         path /access/start /access/step /access/active /access/check /access/sleep /access/resume /access/lock /access/logout /access/revoke
     }
+    @preferences {
+        host finance.example.com
+        method POST
+        path /access/preferences
+    }
+    @dashboard {
+        host finance.example.com
+        method POST
+        path /api/decision /api/invest/analysis/refresh /api/invest/analytics/refresh /api/invest/home/events/refresh /api/invest/market /api/invest/operations/refresh /api/invest/payouts/refresh /api/invest/refresh /api/invest/replenishment /api/invest/report /api/spend/operation /api/spend/subscription /api/sync
+    }
     route {
+        handle @preferences {
+            request_body {
+                max_size 32768
+            }
+            import finance_toinex_proxy
+        }
+        handle @dashboard {
+            request_body {
+                max_size 131072
+            }
+            import finance_toinex_proxy
+        }
         handle @read {
             import finance_toinex_proxy
         }

@@ -1,21 +1,31 @@
 import json
 import os
+import socket
 import sqlite3
+import struct
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from datetime import datetime
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pyotp
 
+import test_invest_plan
+from finance_hub import BRIDGE_ORIGIN, connect
+from sync_service import SyncService
+from test_invest_sync import local_server
+from test_spending import bank_csv, bank_row
+from toinex import workspace
 from toinex.auth import COOKIE, DAY, LOCK, TRUST, Denied, digest
 from toinex.cli import load, setup
 from toinex.overview import overview
+from toinex.owner_socket import OwnerHandler, bind_socket, service_grants
 from toinex.portal import Portal, main
 from toinex.steps import MAX_PER_IP, TTL, Steps
 
@@ -24,6 +34,29 @@ HOST = "finance.example.com"
 PROXY = {"Host": HOST, "X-Forwarded-Proto": "https", "X-Forwarded-Host": HOST, "X-Forwarded-For": "192.0.2.1"}
 LOGIN = {"login": "example", "password": "synthetic password", "pin": "123456"}
 PIN = {"pin": LOGIN["pin"]}
+
+
+@contextmanager
+def owner_fixture(app, policy):
+    """Socket pairs exercise the real protocol and handlers without a host listener."""
+    server = SimpleNamespace(application=app, grants=workspace.permissions(policy))
+    threads = []
+
+    def connect_client(client):
+        client.sock, peer = socket.socketpair()
+        def serve():
+            with peer:
+                OwnerHandler(peer, None, server)
+        thread = threading.Thread(target=serve)
+        threads.append(thread)
+        thread.start()
+
+    with patch.object(workspace.OwnerConnection, "connect", connect_client):
+        try:
+            yield server
+        finally:
+            for thread in threads:
+                thread.join()
 
 
 def fixture(path):
@@ -468,8 +501,8 @@ class PortalTests(unittest.TestCase):
         with closing(HTTPConnection(*self.server.server_address)) as conn:
             conn.request("GET", "/", headers=sibling | PROXY)
             self.assertEqual(conn.getresponse().status, 200)
-        for path in ("/api/snapshot", "/api/spend/operations", "/api/protection/start", "/bridge", "/web/index.html",
-                     "/access/overview?x=1", "//access/state", "/%2e%2e/", "/app.js"):
+        for path in ("/api/bridge/job", "/api/bridge/upload", "/api/protection/start", "/bridge", "/web/index.html",
+                     "/access/overview?x=1", "//access/state", "/%2e%2e/", "/web/app.js"):
             self.assertIn(self.request(path)[0], (403, 404))
         for headers in (sibling, {"Host": HOST + ":443"}, {"Origin": "https://sibling.example.com"},
                         {"X-Finance": "0"}, {"Authorization": "Bearer secret"}, {"X-Forwarded-For": "192.0.2.1, 198.51.100.2"},
@@ -481,9 +514,236 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.request("/access/step", b'{"pin":"123456","pin":"123456"}')[0], 400)
         self.assertEqual(self.request("/access/step", b"{}", **{"Content-Type": "text/plain"})[0], 403)
 
-    def test_projection_and_logout(self):
+    def test_dashboard_requires_window_and_never_exposes_bridge_or_trading(self):
+        cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
+        with patch("toinex.workspace.execute", return_value=(200, b"{}", "application/json")) as execute:
+            self.assertEqual(self.request("/api/snapshot")[0], 401)
+            self.assertEqual(self.request("/api/snapshot", Cookie=headers["Cookie"])[0], 401)
+            self.assertEqual(self.request("/api/snapshot", **headers, Origin="https://sibling.example.com")[0], 403)
+            for path in ("/api/bridge/job", "/api/bridge/result", "/api/bridge/upload", "/api/health",
+                         "/api/invest/updates", "/api/snapshot?x=1", "/api/spend/operation?id=1&id=2",
+                         "/api/spend/operation?%69d=1&next=/api/bridge/job", "/api/../api/snapshot"):
+                self.assertIn(self.request(path, **headers)[0], (400, 404))
+            execute.assert_not_called()
+            self.assertEqual(self.request("/api/snapshot", **headers)[0], 200)
+            self.request("/access/sleep", "{}", **headers)
+            self.assertEqual(self.request("/api/snapshot", **headers)[0], 401)
+            self.request("/access/resume", "{}", **headers)
+            self.request("/access/lock", "{}", **headers)
+            self.assertEqual(self.request("/api/snapshot", **headers)[0], 401)
+            self.assertEqual(execute.call_count, 1)
+        cookie, token = self.owner.unlock(cookie, PIN, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
+        with patch("toinex.workspace.HTTPConnection") as client:
+            for action in ("prepare", "cancel", "confirm", "unknown"):
+                self.assertEqual(self.request("/api/invest/replenishment", json.dumps({"action": action}), **headers)[0], 403)
+            self.assertEqual(self.request("/api/invest/replenishment", '{"action":"manage","action":"confirm"}', **headers)[0], 400)
+            client.assert_not_called()
+
+    def test_sync_import_and_edit_through_owner_window(self):
+        cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
+        database = self.root / "synthetic.sqlite3"
+        with connect(database):
+            pass
+        sync = SyncService(database, downloads=self.root, clock=lambda: datetime.fromtimestamp(NOW))
+        with local_server(None) as app:
+            app.sync = sync
+            app.database = database
+            app.bridge_upload = True
+            self.enterContext(owner_fixture(app, "read,operations,statement"))
+            first = sync.claim()
+            before = database.read_bytes()
+            sync.clock = lambda: datetime.fromtimestamp(NOW) + timedelta(minutes=30)
+            status = json.loads(self.request("/api/sync", **headers)[1])
+            self.assertEqual(status["state"], "unavailable")
+            self.assertEqual(database.read_bytes(), before)
+            sync.clock = lambda: datetime.fromtimestamp(NOW)
+            sync.finish({"id": first["id"], "status": "login"})
+            self.assertFalse(sync.claim())
+            self.assertEqual(self.request("/api/sync", "{}", **headers)[0], 200)
+            with closing(HTTPConnection(*app.server_address, timeout=5)) as bridge:
+                bridge.request("POST", "/api/bridge/job", headers={"Origin": BRIDGE_ORIGIN})
+                job = json.loads(bridge.getresponse().read())
+                data = bank_csv(bank_row("12.06.2026", "Демо", "-125"))
+                upload = {"Origin": BRIDGE_ORIGIN, "Content-Type": "text/csv", "X-Finance-Hub-Job": job["id"]}
+                for _ in range(2):
+                    bridge.request("POST", "/api/bridge/upload", data, upload)
+                    self.assertTrue(json.loads(bridge.getresponse().read())["uploadReceived"])
+            self.assertEqual(self.request("/api/bridge/upload", "{}", **headers)[0], 404)
+            rows = json.loads(self.request("/api/snapshot", **headers)[1])["operations"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["cents"], -12500)
+            edit = {"id": rows[0]["id"], "category": "Книги"}
+            self.assertEqual(self.request("/api/spend/operation", json.dumps(edit), **headers)[0], 200)
+            result = self.request("/api/spend/operation?id=" + str(rows[0]["id"]), **headers)
+            self.assertEqual(json.loads(result[1])["localCategory"], "Книги")
+            with closing(sqlite3.connect(database)) as reopened:
+                self.assertEqual(reopened.execute("SELECT category FROM spending_operation_edit").fetchone()[0], "Книги")
+
+    def test_preferences_need_same_device_and_unlocked_window(self):
+        cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
+        path = "/access/preferences"
+        settings = json.dumps({"masked": True, "scopes": {"demo": {"goal": 12345}}})
+        status, body, _ = self.request(path, json.dumps({"save": settings}), **headers)
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"12345", body)
+        payload = json.dumps({"open": json.loads(body)["sealed"]})
+        self.assertEqual(self.request(path, payload)[0], 401)
+        self.request("/access/lock", "{}", **headers)
+        self.assertEqual(self.request(path, payload, **headers)[0], 401)
+        _, token = self.owner.unlock(cookie, PIN, "192.0.2.1", "Linux")
+        headers["X-Window"] = token
+        self.assertEqual(json.loads(self.request(path, payload, **headers)[1])["settings"], settings)
+        other, token = self.owner.unlock("", LOGIN | {"code": self.codes[1]}, "192.0.2.1", "Linux")
+        self.assertEqual(self.request(path, payload, Cookie=COOKIE + "=" + other, **{"X-Window": token})[0], 403)
+        self.assertEqual(self.request(path, '{"open":"invalid"}', **headers)[0], 400)
+
+    def test_guest_denied_before_mutation(self):
+        cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
+        app = Mock()
+        with owner_fixture(app, "read"):
+            for path, data in [("/api/spend/operation", {"id": 1, "category": "Книги"}),
+                               ("/api/spend/subscription", {"action": "create"}), ("/api/sync", {}),
+                               ("/api/invest/refresh", {}), (workspace.PLAN, {"action": "apply"})]:
+                self.assertEqual(self.request(path, json.dumps(data), **headers)[0], 403)
+            self.assertEqual(self.request("/api/invest/quote?instrument=demo", **headers)[0], 403)
+        app.assert_not_called()
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux filesystem sockets")
+    def test_owner_socket_restart_and_foreign_files(self):
+        path = self.root / "ops.sock"
+        args = (Mock(), workspace.permissions("read"), os.getuid(), os.getuid(), os.getgid())
+        with patch.object(workspace, "SOCKET", str(path)):
+            path.write_bytes(b"foreign")
+            with self.assertRaises(ValueError):
+                bind_socket(*args)
+            self.assertEqual(path.read_bytes(), b"foreign")
+            path.unlink()
+            with socket.socket(socket.AF_UNIX) as active:
+                active.bind(str(path))
+                active.listen()
+                with self.assertRaises(ValueError):
+                    bind_socket(*args)
+            self.assertTrue(path.is_socket())
+            with bind_socket(*args), self.assertRaises(BlockingIOError):
+                bind_socket(*args)
+
+    def test_no_tcp_or_implicit_access(self):
+        with patch("socket.create_connection") as tcp, patch("socket.socket", side_effect=OSError):
+            with self.assertRaises(Denied) as error:
+                workspace.execute("GET", "/api/snapshot", {})
+            self.assertEqual(error.exception.status, 503)
+            tcp.assert_not_called()
+        with patch("socket.SO_PEERCRED", 17, create=True):
+            socket_mock = Mock()
+            socket_mock.getsockopt.return_value = struct.pack("3i", 100, 502, 502)
+            workspace.check_peer(socket_mock, 502)
+            with self.assertRaises(Denied):
+                workspace.check_peer(socket_mock, 503)
+        for invalid in ("", "read,orders", "read,reconcile-orders", "read,trade", "read,unknown", "read,strategy-save", "read,strategy-market"):
+            with self.assertRaises(ValueError):
+                workspace.permissions(invalid)
+
+    def test_read_only_endpoint_rejects_actions_before_handlers(self):
+        app = Mock()
+        with owner_fixture(app, "read"):
+            for route in workspace.WRITE:
+                data = {"action": "apply"} if route == workspace.PLAN else {}
+                self.assertEqual(workspace.execute("POST", route, data)[0], 403)
+            for route in (workspace.PLAN, "/api/invest/quote"):
+                self.assertEqual(workspace.execute("GET", route, {})[0], 403)
+            app.assert_not_called()
+        with owner_fixture(app, ",".join(workspace.GRANTS)):
+            for action in ("prepare", "confirm", "cancel"):
+                with self.assertRaises(Denied):
+                    workspace.execute("POST", workspace.PLAN, {"action": action})
+        app.assert_not_called()
+
+    def test_reconciliation_is_an_independent_capability(self):
+        policy = "read,plan,investment-refresh"
+        with patch.dict(os.environ, {"FINANCE_HUB_ORDER_TOKEN_PATH": "synthetic-only"}, clear=True):
+            for value in (policy, policy + ",orders"):
+                with self.assertRaises(ValueError):
+                    service_grants(value)
+            self.assertNotIn("orders", service_grants(policy + ",reconcile-orders"))
+            self.assertIn("orders", service_grants(policy + ",reconcile-orders,orders"))
+            self.assertEqual(service_grants("read"), {"read"})
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIn("orders", service_grants(policy + ",orders"))
+
+    def test_orders_require_two_grants_and_a_window_bound_ticket(self):
+        policy = "read,plan,investment-refresh"
+        path = workspace.PLAN
+        plan = test_invest_plan.PlanTest()
+        plan.setUp()
+        self.addCleanup(plan.doCleanups)
+        cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
+        _, other = self.owner.unlock(cookie, PIN, "192.0.2.1", "Linux")
+        headers = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
+
+        def submit(action, **data):
+            return self.request(path, json.dumps({"action": action, "account": "A", **data}), **headers)
+
+        def prepare():
+            status, raw, _ = submit("prepare", plan=plan.p.read("A")["id"])
+            self.assertEqual(status, 200)
+            ticket = json.loads(raw)["token"]
+            self.assertNotEqual(ticket, plan.p.ticket[0])
+            return ticket
+
+        with local_server(plan.sync) as app, owner_fixture(app, policy) as channel:
+            app.planner = plan.p
+            self.server.orders = True
+            headers["X-Finance-Action"] = "replenishment"
+            self.assertFalse(json.loads(self.request(path + "?account=A", **headers)[1])["trading"])
+            self.assertEqual(submit("prepare", plan=plan.p.read("A")["id"])[0], 403)
+            channel.grants = workspace.permissions(policy + ",orders")
+            self.server.orders = False
+            self.assertFalse(json.loads(self.request(path + "?account=A", **headers)[1])["trading"])
+            self.assertEqual(submit("prepare", plan=plan.p.read("A")["id"])[0], 403)
+            self.server.orders = True
+            self.assertTrue(json.loads(self.request(path + "?account=A", **headers)[1])["trading"])
+            headers.pop("X-Finance-Action")
+            self.assertEqual(submit("prepare", plan=plan.p.read("A")["id"])[0], 403)
+            headers["X-Finance-Action"] = "incorrect"
+            self.assertEqual(submit("prepare", plan=plan.p.read("A")["id"])[0], 403)
+            headers["X-Finance-Action"] = "replenishment"
+            ticket = prepare()
+            self.assertEqual(submit("confirm", token=ticket, price=1)[0], 400)
+            self.assertEqual(submit("confirm", token=plan.p.ticket[0])[0], 403)
+            self.assertEqual(submit("confirm", account="B", token=ticket)[0], 403)
+            headers["X-Window"] = other
+            self.assertEqual(submit("confirm", token=ticket)[0], 403)
+            headers["X-Window"] = token
+            self.assertEqual(submit("cancel", token=ticket)[0], 200)
+            self.assertEqual(submit("confirm", token=ticket)[0], 409)
+            ticket = prepare()
+            self.request("/access/lock", "{}", **headers)
+            self.assertEqual(submit("confirm", token=ticket)[0], 401)
+            headers["X-Window"] = other
+            self.assertEqual(submit("confirm", token=ticket)[0], 403)
+            ticket = prepare()
+            plan.now += timedelta(seconds=45)
+            self.assertEqual(submit("confirm", token=ticket)[0], 409)
+            plan.p.reconcile(plan.now)
+            self.assertFalse(plan.broker.posts)
+            ticket = prepare()
+            with ThreadPoolExecutor(2) as pool:
+                outcomes = list(pool.map(lambda _: submit("confirm", token=ticket)[0], range(2)))
+            self.assertEqual(sorted(outcomes), [200, 409])
+            self.assertEqual([row["quantity"] for row in plan.broker.posts], ["3", "2"])
+            self.assertTrue(all(row["orderType"] == "ORDER_TYPE_LIMIT" and not row["confirmMarginTrade"]
+                                for row in plan.broker.posts))
+            self.assertEqual(submit("confirm", token=ticket)[0], 409)
+            self.assertEqual(len(plan.broker.posts), 2)
+
+    def test_login_and_logout_without_owner_channel(self):
         original = self.db.read_bytes()
-        self.assertEqual(self.request("/access/overview")[0], 401)
+        self.assertEqual(self.request("/api/snapshot")[0], 401)
         self.assertEqual(self.request("/access/unlock", json.dumps(LOGIN | {"code": self.codes[0]}))[0], 404)
         headers = {"X-Flow": "a" * 64}
         status, result, cookie = self.request("/access/start", "{}", **headers)
@@ -497,25 +757,30 @@ class PortalTests(unittest.TestCase):
         self.assertIn("Path=/; Secure; HttpOnly; SameSite=Strict", cookie)
         self.assertNotIn("Domain", cookie)
         h = {"Cookie": cookie.split(";")[0]}
-        self.assertEqual(self.request("/access/overview", **h)[0], 401)
+        self.assertEqual(self.request("/api/snapshot", **h)[0], 401)
         h["X-Window"] = json.loads(result)["window"]
-        status, body, _ = self.request("/access/overview", **h)
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {
+        self.assertEqual(self.request("/access/overview", **h)[0], 404)
+        with patch.object(workspace, "SOCKET", str(self.root / "absent.sock")):
+            self.assertEqual(self.request("/api/snapshot", **h)[0], 503)
+        self.assertEqual(original, self.db.read_bytes())
+        self.assertIn("Max-Age=0", self.request("/access/logout", "{}", **h)[2])
+        self.assertEqual(self.request("/api/snapshot", **h)[0], 401)
+
+    def test_legacy_projection(self):
+        original = self.db.read_bytes()
+        self.assertEqual(overview(self.db, NOW), {
             "spending": {"from": "2026-06-01", "through": "2026-06-03", "net": 12000},
             "subscriptions": {"count": 1, "edited": "2026-06-12"},
             "investments": {"asOf": "2026-06-12T02:00:00+03:00", "total": "14200.99"},
             "received": None, "stale": True})
         self.assertEqual(original, self.db.read_bytes())
-        self.assertIn("Max-Age=0", self.request("/access/logout", "{}", **h)[2])
-        self.assertEqual(self.request("/access/overview", **h)[0], 401)
 
     def test_logout_after_expiry_and_lost_response(self):
         cookie, token = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
         other, other_token = self.owner.unlock("", LOGIN | {"code": self.codes[1]}, "192.0.2.2", "Linux")
         self.owner.clock = lambda: NOW + LOCK
         h = {"Cookie": COOKIE + "=" + cookie, "X-Window": token}
-        self.assertEqual(self.request("/access/overview", **h)[0], 401)
+        self.assertEqual(self.request("/api/snapshot", **h)[0], 401)
         self.assertEqual(self.request("/access/revoke", json.dumps({"target": "others"}), **h)[0], 401)
         self.assertEqual(self.request("/access/logout", "{}", **h, Origin="https://sibling.example.com")[0], 403)
         self.assertEqual(self.request("/access/logout", "{}", **h, **{"X-Finance": "0"})[0], 403)
@@ -536,10 +801,9 @@ class PortalTests(unittest.TestCase):
             db.execute("INSERT INTO export_receipt VALUES (?)", (NOW - DAY,))
         self.assertTrue(overview(self.db, NOW)["stale"])
         self.assertFalse(overview(self.db, NOW - 1)["stale"])
-        cookie, window = self.owner.unlock("", LOGIN | {"code": self.codes[0]}, "192.0.2.1", "Linux")
         self.db.unlink()
-        status, body, _ = self.request("/access/overview", **{"Cookie": COOKIE + "=" + cookie, "X-Window": window})
-        self.assertEqual((status, body), (503, b"{}"))
+        with self.assertRaises(FileNotFoundError):
+            overview(self.db, NOW)
         self.assertFalse(self.db.exists())
 
     def test_missing_database_and_legacy_schema(self):

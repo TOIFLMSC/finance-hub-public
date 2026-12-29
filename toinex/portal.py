@@ -1,4 +1,4 @@
-"""Dedicated loopback listener. No private application imports or route forwarding."""
+"""Dedicated loopback listener for the authenticated Finance Hub dashboard."""
 import ipaddress
 import json
 import os
@@ -7,9 +7,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import workspace
 from .auth import COOKIE, TRUST, Denied
 from .cli import load
-from .overview import overview
 from .steps import Steps
 
 DNS_NAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
@@ -18,10 +18,19 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/access.js": ("access.js", "text/javascript; charset=utf-8"),
     "/access.css": ("access.css", "text/css; charset=utf-8"),
+    "/workspace.js": ("workspace.js", "text/javascript; charset=utf-8"),
+    "/workspace": ("../web/index.html", "text/html; charset=utf-8"),
+    "/favicon.ico": ("../web/favicon.ico", "image/x-icon"),
     "/Manrope.ttf": ("../web/Manrope.ttf", "font/ttf"),
 }
-GET = {"/access/state", "/access/overview", "/access/devices"}
-POST = {"/access/" + action for action in ("start", "step", "active", "check", "sleep", "resume", "lock", "logout", "revoke")}
+for name in ("app", "dashboard", "strategy", "replenishment", "invest-journal", "invest-analytics",
+             "invest-analysis", "invest-home", "invest-home-tools", "invest-chart-details", "investments",
+             "spending", "subscription-review"):
+    ASSETS[f"/{name}.js"] = (f"../web/{name}.js", "text/javascript; charset=utf-8")
+for name in ("styles", "dashboard", "replenishment"):
+    ASSETS[f"/{name}.css"] = (f"../web/{name}.css", "text/css; charset=utf-8")
+GET = {"/access/state", "/access/devices"}
+POST = {"/access/" + action for action in ("preferences", "start", "step", "active", "check", "sleep", "resume", "lock", "logout", "revoke")}
 SECURITY = {
     "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
                                 "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
@@ -46,12 +55,14 @@ class Portal(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, owner, database, *, host, port=18765):
+    def __init__(self, owner, database, *, host, port=18765, orders=False):
         if not DNS_NAME.fullmatch(host):
             raise ValueError("Invalid portal host")
         self.owner = owner
         self.steps = Steps(owner)
         self.database = database
+        self.orders = orders
+        self.api_slots = threading.BoundedSemaphore(6)
         self.host = host
         self.origin = "https://" + host
         self.slots = threading.BoundedSemaphore(16)
@@ -95,6 +106,13 @@ class Handler(BaseHTTPRequestHandler):
         payload = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
         self.send_response_only(status)
         for name, value in SECURITY.items():
+            if name == "Content-Security-Policy" and self.path == "/":
+                value += "; frame-src 'self'"
+            if self.path == "/workspace":
+                if name == "Content-Security-Policy":
+                    value = value.replace("frame-ancestors 'none'", "frame-ancestors 'self'") + "; img-src 'self' data:"
+                if name == "X-Frame-Options":
+                    value = "SAMEORIGIN"
             self.send_header(name, value)
         self.send_header("Connection", "close")
         self.send_header("Content-Type", mime)
@@ -130,14 +148,17 @@ class Handler(BaseHTTPRequestHandler):
             raise Denied(400)
         if self.command == "GET" and self.path in ASSETS:
             return
-        if self.path not in (GET if self.command == "GET" else POST):
+        if self.path.startswith("/api/"):
+            self.target = workspace.target(self.command, self.path)
+        elif self.path not in (GET if self.command == "GET" else POST):
             raise Denied(404)
         if h.get("X-Finance") != "1":
             raise Denied(403)
         if self.command == "POST":
             if h.get("Origin") != self.server.origin or h.get("Content-Type") != "application/json":
                 raise Denied(403)
-            if not re.fullmatch("[1-9][0-9]{0,3}", h.get("Content-Length", "")) or int(h["Content-Length"]) > 4096:
+            limit = 32768 if self.path == "/access/preferences" else workspace.WRITE.get(self.path, 4096)
+            if not re.fullmatch("[1-9][0-9]{0,5}", h.get("Content-Length", "")) or int(h["Content-Length"]) > limit:
                 raise Denied(413)
 
     def payload(self):
@@ -149,27 +170,67 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode(), object_pairs_hook=unique)
         except (ValueError, RecursionError):
             raise Denied(400) from None
-        if len(raw) != size or not isinstance(data, dict) or any(
-                not isinstance(v, str) or not v.isprintable() for v in data.values()):
+        if len(raw) != size or not isinstance(data, dict):
+            raise Denied(400)
+        if self.path.startswith("/access/") and any(not isinstance(v, str) or not v.isprintable() for v in data.values()):
             raise Denied(400)
         return data
+
+    def dashboard(self, cookie, token):
+        owner = self.server.owner
+        owner.control(cookie, token, "check")
+        if not self.server.api_slots.acquire(blocking=False):
+            raise Denied(429)
+        try:
+            data = self.payload()
+            owner.control(cookie, token, "check")
+            if self.server.orders and self.target.partition("?")[0] == workspace.PLAN:
+                result = self.plan(cookie, token, data)
+            else:
+                result = workspace.execute(self.command, self.target, data)
+            owner.control(cookie, token, "check")
+            return self.reply(*result)
+        finally:
+            self.server.api_slots.release()
+
+    def plan(self, cookie, token, data):
+        owner = self.server.owner
+        workspace.authorize(self.command, self.target, data, workspace.GRANTS)
+        action = data.get("action")
+        if action in ("prepare", "confirm", "cancel") and self.headers.get("X-Finance-Action") != "replenishment":
+            raise Denied(403)
+        if action in ("confirm", "cancel"):
+            data["token"] = owner.order_ticket(cookie, token, data["account"], data["token"], issue=False)
+        status, payload, mime = workspace.execute(self.command, self.target, data, orders=True)
+        if status == 200 and action == "prepare":
+            result = json.loads(payload)
+            result["token"] = owner.order_ticket(cookie, token, data["account"], result["token"], issue=True)
+            return status, result, mime
+        return status, payload, mime
 
     def route(self):
         self.validate()
         if self.path in ASSETS:
             filename, mime = ASSETS[self.path]
-            return self.reply(200, (Path(__file__).parent / filename).read_bytes(), mime)
+            payload = (Path(__file__).parent / filename).read_bytes()
+            if self.path == "/workspace":
+                payload = payload.replace(b"<head>", b'<head><script src="/workspace.js"></script>', 1)
+            return self.reply(200, payload, mime)
         values = [v.partition("=")[2] for v in self.headers.get("Cookie", "").split(";")
                   if v.partition("=")[0].strip() == COOKIE]
         if len(values) > 1:
             raise Denied(403)
         cookie = values[0] if values else ""
         token = self.headers.get("X-Window", "")
+        if self.path.startswith("/api/"):
+            return self.dashboard(cookie, token)
         owner = self.server.owner
         action = self.path.removeprefix("/access/")
         data = self.payload()
         flow = self.headers.get("X-Flow", "")
         ticket = self.headers.get("X-Step", "")
+        if action == "preferences":
+            return self.reply(200, owner.preferences(cookie, token, data))
         if action == "start":
             if data or ticket or token:
                 raise Denied(400)
@@ -191,9 +252,6 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.steps.logout(cookie, token)
         else:
             result = owner.control(cookie, token, action, data.get("target", ""))
-        if action == "overview":
-            result = overview(self.server.database, owner.clock())
-            owner.control(cookie, token, "check")
         renewed = None
         if action == "logout":
             renewed = cookie_header("", 0)
@@ -223,7 +281,10 @@ def main():
         database = Path(os.environ["FINANCE_TOINEX_DATABASE"])
         if not database.is_absolute() or not database.is_file() or database.samefile(owner.path):
             raise ValueError()
-        with Portal(owner, database, host=host) as server:
+        orders = os.environ.get("FINANCE_TOINEX_TRADING") or "0"
+        if orders not in ("0", "1"):
+            raise ValueError("Invalid orders setting")
+        with Portal(owner, database, host=host, orders=orders == "1") as server:
             server.serve_forever()
     except Exception:  # noqa: BLE001 - never log secret or database paths
         raise SystemExit("Portal unavailable") from None

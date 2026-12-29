@@ -84,8 +84,15 @@ def apply(source, data):
     empty = not verify(source)
     if empty:
         (data / EMPTY).touch()
-    copy_database(source / DB, data / DB)
-    (data / DB).chmod(0o660)
+    target = data / DB
+    # SQLite backs up in place. chmod on an existing file would rewrite its ACL mask
+    # and can fail when the application owns the file and the controller uses its group.
+    try:
+        with target.open("xb"):
+            target.chmod(0o660)
+    except FileExistsError:
+        pass
+    copy_database(source / DB, target)
     if not empty:
         (data / EMPTY).unlink(missing_ok=True)
 

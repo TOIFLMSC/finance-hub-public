@@ -22,7 +22,7 @@ def package(destination):
     shutil.copyfile(ROOT / "requirements.txt", destination / "requirements.txt")
     (destination / "toinex").mkdir()
     for name in ("__init__.py", "auth.py", "cli.py", "overview.py", "portal.py", "steps.py",
-                 "access.js", "access.css", "index.html"):
+                 "access.js", "access.css", "index.html", "workspace.py", "workspace.js", "owner_socket.py"):
         shutil.copyfile(ROOT / "toinex" / name, destination / "toinex" / name)
     (destination / "web").mkdir()
     shutil.copyfile(ROOT / "web/OFL.txt", destination / "web/OFL.txt")
