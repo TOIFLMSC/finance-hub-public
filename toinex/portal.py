@@ -109,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                 # A no-referrer form navigation sends Origin: null in Chromium.
                 value = "same-origin"
             if name == "Content-Security-Policy" and self.path == "/":
-                value = value.replace("form-action 'none'", "form-action 'self'") + "; frame-src 'self'"
+                value = value.replace("form-action 'none'", "form-action 'self'") + "; frame-src 'self'; img-src 'self'"
             if self.path == "/workspace" and status == 200:
                 if name == "Content-Security-Policy":
                     value = value.replace("frame-ancestors 'none'", "frame-ancestors 'self'") + "; img-src 'self' data:"
