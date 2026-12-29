@@ -37,7 +37,11 @@ class SyncServiceTests(unittest.TestCase):
         job = self.service.claim()
         self.assertEqual((job["start"], job["end"]), ("2026-11-27", "2026-12-03"))
         self.assertEqual(self.service.request_now()["state"], "working")
-        self.service = self.new_service()
+        with closing(sqlite3.connect(self.db)) as db:
+            before = db.execute("SELECT * FROM export_sync").fetchone()
+            self.assertIsNotNone(before)
+            self.service = self.new_service()
+            self.assertEqual(db.execute("SELECT * FROM export_sync").fetchone(), before)
         self.assertEqual(self.service.claim(), {})
         self.assertEqual(self.finish(job, status="login")["state"], "login")
         self.now += timedelta(minutes=59)

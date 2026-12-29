@@ -11,6 +11,12 @@ let submission;
 let pendingError = "";
 let mode;
 let step = "";
+let frame;
+window.financeSettings = {};
+const preferenceKey = "finance-hub.device";
+const settingsKey = "finance-hub.investment-home";
+let saving = Promise.resolve();
+let pendingSettings;
 const flow = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, "0")).join("");
 
 function element(tag, text = "") {
@@ -49,6 +55,11 @@ async function call(action, data, windowToken = token) {
 
 function clear() {
   generation++;
+  if (frame) {
+    frame.remove();
+    frame = null;
+  }
+  document.querySelector("main").hidden = false;
   content.replaceChildren();
   alert.textContent = "";
 }
@@ -176,9 +187,15 @@ async function exit(action = "lock") {
   clear();
   const key = token;
   token = "";
+  history.replaceState(null, "", location.pathname);
+  window.financeSettings = {};
+  pendingSettings = undefined;
   hiddenAt = 0;
   try {
     await call(action, {}, key);
+    if (action === "logout") {
+      try { localStorage.removeItem(preferenceKey); } catch { /* Device already revoked. */ }
+    }
   } catch {
     if (action === "logout") {
       alert.textContent = "Выход не подтверждён.";
@@ -194,47 +211,106 @@ async function exit(action = "lock") {
   begin();
 }
 
-function date(value) {
-  return new Date(value).toLocaleDateString("ru-RU", {timeZone: "Europe/Moscow"});
+function saveSettings(data) {
+  const key = token;
+  pendingSettings = data;
+  saving = saving.then(async () => {
+    if (key !== token || hiddenAt || pendingSettings !== data) return;
+    const result = await call("preferences", {save: data}, key);
+    if (token === key && pendingSettings === data) {
+      localStorage.setItem(preferenceKey, result.sealed);
+      pendingSettings = undefined;
+    }
+  }).catch(() => {
+    const notice = frame?.contentDocument?.querySelector("#notice");
+    if (notice) notice.textContent = "Настройки не сохранены.";
+  });
 }
 
-function money(value) {
-  return Number(value).toLocaleString("ru-RU", {style: "currency", currency: "RUB"});
+async function dashboard() {
+  const version = generation;
+  await saving;
+  if (generation !== version || hiddenAt) return;
+  try {
+    // A queued save may have lost the race with sleep. The current window's
+    // privacy setting takes priority over an older copy on disk.
+    if (pendingSettings !== undefined) saveSettings(pendingSettings);
+    let sealed;
+    if (window.financeSettings[settingsKey] === undefined) {
+      try { sealed = localStorage.getItem(preferenceKey); } catch { /* Keep settings in memory. */ }
+    }
+    if (sealed) {
+      const result = await call("preferences", {open: sealed});
+      if (generation !== version || hiddenAt) return;
+      window.financeSettings[settingsKey] = result.settings;
+    }
+  } catch (error) {
+    if (generation !== version || hiddenAt) return;
+    if (error.status === 401) return exit();
+    if (error.status !== 403 && error.status !== 400) {
+      alert.textContent = "Не удалось загрузить настройки.";
+      content.append(button("Повторить", () => show()));
+      return;
+    }
+    try { localStorage.removeItem(preferenceKey); } catch { /* Storage unavailable. */ }
+  }
+  document.querySelector("main").hidden = true;
+  frame = element("iframe");
+  frame.title = "Finance Hub";
+  frame.name = "finance-workspace";
+  const current = frame;
+  frame.onload = () => {
+    if (current !== frame) return;
+    if (!frame.contentDocument) return exit();
+    const child = frame.contentWindow;
+    if (child.location.href === "about:blank") return;
+    if (child.location.pathname !== "/workspace") return exit();
+    child.postMessage({windowToken: token}, location.origin);
+    child.addEventListener("hashchange", () => {
+      history.replaceState(null, "", location.pathname + child.location.hash);
+    });
+    listenForActivity(child.document);
+  };
+  document.body.append(frame);
+  // A native frame navigation cannot carry custom headers. Keep the window
+  // credential in the same-origin request body, outside the URL.
+  const form = element("form");
+  Object.assign(form, {hidden: true, method: "post", action: "/workspace" + location.hash, target: frame.name});
+  const field = element("input");
+  Object.assign(field, {type: "hidden", name: "window", value: token});
+  form.append(field);
+  document.body.append(form);
+  form.submit();
+  form.remove();
 }
 
-function card(title, value, caption) {
-  const section = element("section");
-  section.append(element("h2", title), element("strong", value), element("p", caption));
-  return section;
-}
+window.addEventListener("hashchange", () => {
+  if (!frame?.contentDocument) return;
+  const child = frame.contentWindow;
+  if (child.location.pathname === "/workspace" && child.location.hash !== location.hash) {
+    child.location.hash = location.hash;
+  }
+});
 
-function render({spending, subscriptions, investments, received, stale}) {
-  const cards = element("div");
-  cards.className = "cards";
-  cards.append(
-    card("Траты за месяц", spending ? money(spending.net / 100) : "Нет данных",
-      spending ? date(spending.from) + " — " + date(spending.through) + " · с учётом возвратов" : "Нет проведённых трат"),
-    card("Подписки", subscriptions ? String(subscriptions.count) : "Нет данных",
-      subscriptions?.edited ? "Подтверждены · правки " + date(subscriptions.edited) : "Подтверждённые подписки"),
-    card("Инвестиции", investments ? money(investments.total) : "Нет данных",
-      investments ? "Полный снимок от " + date(investments.asOf) : "Нет полного снимка")
-  );
-  content.append(element("p", received ? "Данные банка получены " + date(received) +
-    (stale ? " · обновлений больше суток нет" : "") : "Нет сведений об обновлении банка"), cards);
-}
+window.addEventListener("message", event => {
+  if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
+  if (event.data?.settings) saveSettings(event.data.settings);
+  if (event.data === "devices") show(true);
+  if (event.data === "lock" || event.data === "logout") exit(event.data);
+});
 
 async function show(devices = false, target = "") {
   clear();
+  if (!devices) return dashboard();
   const current = generation;
   const actions = element("div");
   actions.className = "actions";
-  actions.append(button(devices ? "Обзор" : "Устройства", () => show(!devices)),
+  actions.append(button("Вернуться в Finance Hub", () => show()),
     button("Заблокировать", () => exit()), button("Выйти", () => exit("logout")));
-  content.append(element("h1", devices ? "Устройства" : "Обзор"), actions);
+  content.append(element("h1", "Устройства"), actions);
   try {
-    const result = target ? await call("revoke", {target}) : await call(devices ? "devices" : "overview");
+    const result = target ? await call("revoke", {target}) : await call("devices");
     if (current !== generation || document.hidden) return;
-    if (!devices) return render(result);
     const list = element("section");
     for (const device of result.devices) {
       const row = element("div");
@@ -306,14 +382,23 @@ async function resume() {
 document.addEventListener("visibilitychange", () => document.hidden ? hide() : resume());
 window.addEventListener("pagehide", hide);
 window.addEventListener("pageshow", resume);
-for (const type of ["pointerdown", "keydown", "wheel", "touchmove", "scroll"]) {
-  document.addEventListener(type, event => {
-    if (!event.isTrusted || !token || hiddenAt || document.hidden || Date.now() - lastAction < 12000) return;
-    lastAction = Date.now();
-    call("active", {}).catch(() => { if (!hiddenAt) exit(); });
-  }, {capture: true, passive: true});
+function checkWindow(action) {
+  const current = generation;
+  call(action, {}).catch(() => {
+    if (current === generation && !hiddenAt) exit();
+  });
 }
+function listenForActivity(doc) {
+  for (const type of ["pointerdown", "keydown", "wheel", "touchmove", "scroll"]) {
+    doc.addEventListener(type, event => {
+      if (!event.isTrusted || !token || hiddenAt || document.hidden || Date.now() - lastAction < 12000) return;
+      lastAction = Date.now();
+      checkWindow("active");
+    }, {capture: true, passive: true});
+  }
+}
+listenForActivity(document);
 setInterval(() => {
-  if (token && !hiddenAt && !document.hidden) call("check", {}).catch(() => { if (!hiddenAt) exit(); });
+  if (token && !hiddenAt && !document.hidden) checkWindow("check");
 }, 30000);
 begin();

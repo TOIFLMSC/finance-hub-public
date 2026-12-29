@@ -47,9 +47,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Require a disposable GitHub-hosted Linux runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(cat /proc/1/comm)" = systemd
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
@@ -64,6 +70,29 @@ jobs:
           python -m pip download --only-binary=:all: -r requirements.txt -d dist/release/install-inputs
           python deploy/pull-cd/bundle.py dist/release "$GITHUB_SHA"
           python deploy/finance-hub/check_release.py dist/release "$GITHUB_SHA"
+      - name: Exercise systemd, ACL, owner sockets and rollback on synthetic data
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v setfacl || ! command -v getfacl || ! /usr/bin/python3 -c 'import ensurepip'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends acl python3.12-venv
+          fi
+          umask 022
+          lab=/opt/finance-rehearsal
+          python -B -m tools.toinex_transition --stage-linux "$RUNNER_TEMP/previous"
+          sudo install -d -m 0755 "$lab/tools" "$lab/deploy/finance-hub"
+          sudo cp -R dist/release/. "$lab/"
+          sudo cp -R "$RUNNER_TEMP/previous" "$lab/"
+          sudo install -m 0644 tools/toinex_{linux,transition}.py "$lab/tools/"
+          sudo install -m 0644 deploy/finance-hub/adapter.py "$lab/deploy/finance-hub/"
+          cd "$lab"
+          sudo /usr/bin/python3 -m venv runtime
+          sudo runtime/bin/python -m pip install --disable-pip-version-check --no-index --only-binary=:all: --find-links install-inputs -r requirements.txt
+          sudo runtime/bin/python -m pip check
+          sudo env -i PATH=/usr/bin:/bin GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            runtime/bin/python -B -m tools.toinex_linux --github-hosted
       - name: Publish release for the VPS controller
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

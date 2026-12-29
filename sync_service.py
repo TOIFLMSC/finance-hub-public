@@ -84,11 +84,10 @@ class SyncService:
                           SELECT active_id FROM export_sync WHERE active_id IS NOT NULL""")
             db.execute("""INSERT OR IGNORE INTO export_pending
                           SELECT last_id FROM export_sync WHERE state='error' AND last_id IS NOT NULL""")
-            # Preserve a live lease across a server restart. A previous browser
-            # request may still deliver this exact export to the new process.
+            # A previous browser request may still deliver this exact export.
+            # Preserve the entire lease, including the last bridge heartbeat.
             if not row["active_id"]:
-                db.execute("UPDATE export_sync SET state='waiting',next_check=?,problem=NULL", (now,))
-            db.execute("UPDATE export_sync SET bridge_seen=NULL")
+                db.execute("UPDATE export_sync SET state='waiting',next_check=?,problem=NULL,bridge_seen=NULL", (now,))
 
     @contextmanager
     def _db(self):
@@ -121,6 +120,13 @@ class SyncService:
         return {**{key: row[key] for key in ("state", "start", "end", "problem")},
                 **{key: iso_time(row[key]) for key in ("last_check", "last_success", "next_check", "bridge_seen")},
                 "counts": json.loads(row["counts"]) if row["counts"] else None}
+
+    def read_status(self, db):
+        """Read-only projection of a stale lease without advancing the actual queue."""
+        row = dict(self._row(db))
+        if row["state"] == "working" and row["last_check"] <= self._now() - LEASE:
+            row.update(state="unavailable", problem="Chrome не подтвердил завершение выгрузки")
+        return self._status(row)
 
     def status(self):
         with self._db() as db:

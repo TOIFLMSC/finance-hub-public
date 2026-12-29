@@ -12,7 +12,7 @@ from pathlib import Path
 import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 OWNER_ID = "finance-hub-owner"
 DAY = 86400
@@ -200,6 +200,37 @@ class Owner:
             token = secrets.token_urlsafe(32)
             db.execute("INSERT INTO window VALUES (?,?,?,0)", (digest(token), device, now + LOCK))
             return cookie, token
+
+    def order_ticket(self, cookie, window, account, ticket, *, issue):
+        """The stock planner owns expiry, revalidation and atomic consumption."""
+        self.control(cookie, window, "check")
+        prefix = ("finance-order:" + digest(cookie) + ":" + digest(window) + ":" + digest(account) + ":").encode()
+        if issue:
+            if not TOKEN.fullmatch(ticket):
+                raise Denied(503)
+            return self.seal.encrypt(prefix + ticket.encode()).decode()
+        try:
+            data = self.seal.decrypt(ticket.encode(), ttl=45)
+        except InvalidToken:
+            raise Denied(403) from None
+        if not data.startswith(prefix):
+            raise Denied(403)
+        return data[len(prefix):].decode()
+
+    def preferences(self, cookie, token, data):
+        self.control(cookie, token, "check")
+        prefix = ("finance-settings:" + digest(cookie) + ":").encode()
+        if data.keys() == {"save"} and len(data["save"].encode()) <= 16000:
+            return {"sealed": self.seal.encrypt(prefix + data["save"].encode()).decode()}
+        if data.keys() == {"open"}:
+            try:
+                raw = self.seal.decrypt(data["open"].encode())
+            except InvalidToken:
+                raise Denied(400) from None
+            if not raw.startswith(prefix):
+                raise Denied(403)
+            return {"settings": raw[len(prefix):].decode()}
+        raise Denied(400)
 
     def control(self, cookie, token, action, target=""):
         with self.tx() as db:

@@ -1,5 +1,7 @@
 import importlib.util
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,19 @@ class FinanceHubDeploymentTests(unittest.TestCase):
             self.adapter.apply(self.snapshot, self.live)
         with connect(self.database) as db:
             self.assertEqual(db.execute("SELECT status FROM decision").fetchone()[0], "confirmed")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_apply_keeps_existing_database_identity_and_mode(self):
+        with connect(self.database):
+            pass
+        self.database.chmod(0o640)
+        before = self.database.stat()
+        self.adapter.take_snapshot(self.live, self.snapshot)
+        self.adapter.apply(self.snapshot, self.live)
+        after = self.database.stat()
+        self.assertEqual((after.st_dev, after.st_ino, after.st_uid, after.st_gid),
+                         (before.st_dev, before.st_ino, before.st_uid, before.st_gid))
+        self.assertEqual(stat.S_IMODE(after.st_mode), 0o640)
 
     def test_first_snapshot_is_explicit_and_migrates_with_the_application(self):
         self.adapter.take_snapshot(self.live, self.snapshot)
@@ -92,5 +107,5 @@ class FinanceHubDeploymentTests(unittest.TestCase):
         self.assertTrue((release / "invest_history.py").is_file())
         self.assertEqual({path.name for path in (release / "toinex").iterdir()},
                          {"__init__.py", "auth.py", "cli.py", "overview.py", "portal.py", "steps.py",
-                          "access.js", "access.css", "index.html"})
+                          "access.js", "access.css", "index.html", "workspace.py", "workspace.js", "owner_socket.py"})
         self.assertFalse((release / "test_finance_hub.py").exists())

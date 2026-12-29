@@ -287,6 +287,9 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_port
         return self.headers.get("Host") in {f"localhost:{port}", f"127.0.0.1:{port}"}
 
+    def read_database(self):
+        return connect(self.server.database)
+
     def do_GET(self):
         if not self.valid_host():
             return self.reply(403, {})
@@ -309,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
             name, mime = STATIC[self.path]
             return self.reply(200, (ROOT / name).read_bytes(), mime)
         if self.path == "/api/snapshot":
-            with connect(self.server.database) as db:
+            with self.read_database() as db:
                 return self.reply(200, snapshot(db))
         return self.reply(404, {})
 
@@ -317,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         try:
             fields = invest_query(target.query)
-            with connect(self.server.database) as db:
+            with self.read_database() as db:
                 db.execute("BEGIN")
                 if target.path.endswith("/subscriptions") and not fields.keys() - {"start", "months"}:
                     start = validate_date(fields["start"]) if fields.get("start") else datetime.now(MOSCOW).date().isoformat()
@@ -340,7 +343,7 @@ class Handler(BaseHTTPRequestHandler):
         if request.path not in {"/api/spend/overview", "/api/spend/operations", "/api/spend/operation"}:
             return self.reply(404, {})
         try:
-            with connect(self.server.database) as db:
+            with self.read_database() as db:
                 db.execute("BEGIN")
                 if request.path.endswith("/operation"):
                     fields = invest_query(request.query)
@@ -368,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             if target.path == "/api/invest/overview" and not target.query:
                 overview = self.server.invest.overview()
                 planner = getattr(self.server, "planner", None)
-                if planner:
+                if planner and getattr(self, "show_plan", True):
                     for account in overview["accounts"]:
                         plan = planner.read(account["id"])
                         if plan:
@@ -380,7 +383,10 @@ class Handler(BaseHTTPRequestHandler):
                 if set(query) != {"account"}:
                     return self.reply(400, {})
                 planner = getattr(self.server, "planner", None)
-                return self.reply(200, planner.read(query["account"]) if planner else None)
+                plan = planner.read(query["account"]) if planner else None
+                if plan and not getattr(self, "allow_orders", True):
+                    plan = plan | {"trading": False}
+                return self.reply(200, plan)
             if target.path == "/api/invest/quote":
                 query = invest_query(target.query)
                 if query.keys() != {"instrument"} or not query["instrument"]:
@@ -515,6 +521,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": "Сервис временно недоступен"})
         if self.headers.get("Origin") != "http://" + self.headers["Host"]:
             return self.reply(403, {})
+        return self.write_dashboard()
+
+    def write_dashboard(self):
         if self.path == "/api/invest/replenishment":
             from invest_replenish import FAILURES
             planner = getattr(self.server, "planner", None)
@@ -858,7 +867,14 @@ def main():
             updates.data_published(version)
 
         server.invest.on_published = notify_snapshot
+        owner_socket = None
         try:
+            if "FINANCE_OWNER_GRANTS" in os.environ:
+                from toinex.owner_socket import start
+                try:
+                    owner_socket = start(server, os.environ["FINANCE_OWNER_GRANTS"])
+                except (OSError, ValueError, KeyError):
+                    print("Канал удалённого доступа недоступен.", file=sys.stderr, flush=True)
             if ai:
                 ai.start()
             if has_invest_token():
@@ -871,6 +887,9 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if owner_socket:
+                owner_socket.shutdown()
+                owner_socket.server_close()
             if ai:
                 ai.close()
             server.invest_history.stop()

@@ -1,6 +1,5 @@
 [Unit]
-Description=Finance Hub read-only portal
-After=network.target
+Description=Finance Hub owner portal
 ConditionPathExists=/etc/finance-toinex/enabled
 
 [Service]
@@ -20,10 +19,10 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateNetwork=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 IPAddressDeny=any
 IPAddressAllow=localhost
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
+Restart=no
+StandardOutput=null
+StandardError=null
