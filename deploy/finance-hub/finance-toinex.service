@@ -1,0 +1,29 @@
+[Unit]
+Description=Finance Hub read-only portal
+After=network.target
+ConditionPathExists=/etc/finance-toinex/enabled
+
+[Service]
+User=finance-toinex
+Group=finance-toinex
+WorkingDirectory=/opt/finance-toinex
+Environment=FINANCE_TOINEX_ENABLED=1
+Environment=FINANCE_TOINEX_HOST=finance.example.com
+Environment=FINANCE_TOINEX_STATE=/var/lib/finance-toinex
+Environment=FINANCE_TOINEX_DATABASE=/var/lib/pull-cd-finance-hub/data/finance-hub.sqlite3
+ExecStart=/opt/finance-toinex/runtime/bin/python -B -m toinex.portal
+StateDirectory=finance-toinex
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

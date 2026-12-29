@@ -90,4 +90,7 @@ class FinanceHubDeploymentTests(unittest.TestCase):
         subprocess.run([sys.executable, ROOT / "deploy/finance-hub/package_release.py", release], check=True)
         self.assertTrue(all((release / filename).is_file() for filename, _ in STATIC.values()))
         self.assertTrue((release / "invest_history.py").is_file())
+        self.assertEqual({path.name for path in (release / "toinex").iterdir()},
+                         {"__init__.py", "auth.py", "cli.py", "overview.py", "portal.py", "steps.py",
+                          "access.js", "access.css", "index.html"})
         self.assertFalse((release / "test_finance_hub.py").exists())

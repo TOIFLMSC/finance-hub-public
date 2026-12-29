@@ -53,6 +53,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
+      - name: Check portal access and POSIX file permissions
+        run: |
+          umask 022
+          python -m pip install --only-binary=:all: -r requirements.txt
+          python -m unittest -v test_toinex
       - name: Package verified sources and Linux dependencies
         run: |
           python deploy/finance-hub/package_release.py dist/release
