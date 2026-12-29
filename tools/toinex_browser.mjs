@@ -31,7 +31,7 @@ try {
       const read = Response.prototype.json;
       Response.prototype.json = async function () {
         const result = await read.call(this);
-        if (this.url.endsWith("/access/state")) {
+        if (this.url.endsWith("/access/start")) {
           // Run after the microtasks that consume this response.
           setTimeout(() => { window.processedStates++; }, 0);
         }
@@ -53,20 +53,40 @@ try {
     await background.close();
     await page.goto(base);
     await title("Вход");
-    assert.equal(await code.getAttribute("inputmode"), "numeric");
-    assert.equal(await code.getAttribute("autocomplete"), "one-time-code");
-    assert.equal(await pin.evaluate(el => getComputedStyle(el).fontSize), "16px");
+    assert.equal(await code.count(), 0);
+    assert.equal(await pin.count(), 0);
+    assert.equal(await login.evaluate(el => getComputedStyle(el).fontSize), "16px");
     assert.ok(await page.locator("button").evaluateAll(nodes => nodes.every(el => el.clientHeight >= 44)));
     await login.fill("example");
     await page.locator('[name="password"]').fill("synthetic password");
+    await click("Войти");
+    await title("Подтверждение");
+    assert.equal(await login.count(), 0);
+    assert.equal(await page.locator('[name="password"]').count(), 0);
+    assert.equal(await pin.count(), 0);
+    assert.equal(await code.getAttribute("inputmode"), "numeric");
+    assert.equal(await code.getAttribute("autocomplete"), "one-time-code");
     await click("Использовать резервный код");
     await code.fill(codes.shift());
     await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
     assert.equal(await page.locator("form").count(), 0);
     await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
     await code.waitFor();
-    assert.equal(await login.inputValue(), "example");
+    assert.equal(await login.count(), 0);
     assert.equal((await code.inputValue()).length, 24);
+    // Force a background round trip while the recovery code is still in flight.
+    await page.route("**/access/step", async route => {
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("pagehide"));
+        window.dispatchEvent(new Event("pageshow"));
+      });
+      await route.continue();
+    }, {times: 1});
+    await code.press("Enter");
+    await title("Разблокировать");
+    assert.equal(await code.count(), 0);
+    assert.equal((await ctx.cookies()).length, 0);
+    assert.equal(await pin.evaluate(el => getComputedStyle(el).fontSize), "16px");
     await pin.fill("123456");
     await pin.press("Enter");
     await title("Траты за месяц");

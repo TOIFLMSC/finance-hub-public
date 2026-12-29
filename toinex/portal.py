@@ -10,6 +10,7 @@ from pathlib import Path
 from .auth import COOKIE, TRUST, Denied
 from .cli import load
 from .overview import overview
+from .steps import Steps
 
 DNS_NAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
                       r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -20,7 +21,7 @@ ASSETS = {
     "/Manrope.ttf": ("../web/Manrope.ttf", "font/ttf"),
 }
 GET = {"/access/state", "/access/overview", "/access/devices"}
-POST = {"/access/" + action for action in ("unlock", "active", "check", "sleep", "resume", "lock", "logout", "revoke")}
+POST = {"/access/" + action for action in ("start", "step", "active", "check", "sleep", "resume", "lock", "logout", "revoke")}
 SECURITY = {
     "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
                                 "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
@@ -49,6 +50,7 @@ class Portal(ThreadingHTTPServer):
         if not DNS_NAME.fullmatch(host):
             raise ValueError("Invalid portal host")
         self.owner = owner
+        self.steps = Steps(owner)
         self.database = database
         self.host = host
         self.origin = "https://" + host
@@ -166,20 +168,29 @@ class Handler(BaseHTTPRequestHandler):
         owner = self.server.owner
         action = self.path.removeprefix("/access/")
         data = self.payload()
-        if action == "state":
+        flow = self.headers.get("X-Flow", "")
+        ticket = self.headers.get("X-Step", "")
+        if action == "start":
+            if data or ticket or token:
+                raise Denied(400)
+            return self.reply(200, self.server.steps.start(flow, cookie, self.address))
+        if action == "state" and not flow and not ticket:
             return self.reply(200, {"mode": owner.mode(cookie)})
-        if action == "unlock":
+        if action in {"state", "step"}:
+            if token:
+                raise Denied(400)
             agent = self.headers.get("User-Agent", "")
             name = next((s for s in ("iPad", "iPhone", "Android", "Windows", "Macintosh", "Linux") if s in agent),
                         "Браузер")
-            result = owner.unlock(cookie, data, self.address, name)
-            if not result:
-                raise Denied()
-            cookie, token = result
-            return self.reply(200, {"window": token}, cookie=cookie_header(cookie, TRUST))
+            status, result, issued = self.server.steps.access(
+                flow, ticket, cookie, self.address, data if action == "step" else None, name)
+            return self.reply(status, result, cookie=cookie_header(issued, TRUST) if issued else None)
         if data.keys() != ({"target"} if action == "revoke" else set()):
             raise Denied(400)
-        result = owner.control(cookie, token, action, data.get("target", ""))
+        if action == "logout":
+            result = self.server.steps.logout(cookie, token)
+        else:
+            result = owner.control(cookie, token, action, data.get("target", ""))
         if action == "overview":
             result = overview(self.server.database, owner.clock())
             owner.control(cookie, token, "check")

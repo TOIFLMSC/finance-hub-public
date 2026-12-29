@@ -17,6 +17,7 @@ from toinex.auth import COOKIE, DAY, LOCK, TRUST, Denied, digest
 from toinex.cli import load, setup
 from toinex.overview import overview
 from toinex.portal import Portal, main
+from toinex.steps import MAX_PER_IP, TTL, Steps
 
 NOW = int(datetime.fromisoformat("2026-06-12T12:00:00+03:00").timestamp())
 HOST = "finance.example.com"
@@ -144,6 +145,126 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(self.owner.mode(cookie), "full")
         self.now += 30
         self.assertIsNotNone(self.unlock(LOGIN | {"code": new_otp.at(self.now)}))
+
+    def test_staged_login_and_retry(self):
+        steps = Steps(load(self.root))
+        steps.owner.clock = lambda: self.now
+        flow, ip = "a" * 64, "192.0.2.1"
+        start = steps.start(flow, "", ip)
+        self.assertEqual(start["mode"], "full")
+        credentials = {"login": LOGIN["login"], "password": LOGIN["password"]}
+        status, code, cookie = steps.access(flow, start["step"], "", ip, credentials)
+        self.assertEqual((status, code["mode"], cookie), (200, "code", None))
+        with self.assertRaises(Denied):
+            steps.access(flow, start["step"], "", ip, credentials)
+        with self.assertRaises(Denied):
+            steps.access("b" * 64, code["step"], "", ip, {"code": self.codes[0]})
+        status, pin, cookie = steps.access(flow, code["step"], "", ip, {"code": self.otp.at(self.now)})
+        self.assertEqual((status, pin["mode"], cookie), (200, "pin", None))
+        with self.owner.tx() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM device").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM window").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT last_counter FROM owner").fetchone()[0], self.now // 30)
+        self.now += 90
+        status, retry, _ = steps.access(flow, pin["step"], "", ip, {"pin": "111111"})
+        self.assertEqual((status, retry["mode"]), (401, "pin"))
+        self.assertNotEqual(retry["step"], pin["step"])
+        self.assertEqual(steps.access(flow, retry["step"], "", ip, PIN)[0], 429)
+        self.now += 1
+        status, result, cookie = steps.access(flow, retry["step"], "", ip, PIN)
+        self.assertEqual(status, 200)
+        self.owner.control(cookie, result["window"], "check")
+        with self.assertRaises(Denied):
+            steps.access(flow, retry["step"], "", ip, PIN)
+
+    def test_step_limits_and_expiry(self):
+        steps = Steps(self.owner)
+        ip = "192.0.2.1"
+        for n in range(MAX_PER_IP):
+            steps.start(f"{n:064x}", "", ip)
+        steps.logout("", "")
+        self.assertEqual(len(steps.pending), MAX_PER_IP)
+        steps.start("f" * 64, "", ip)
+        self.assertEqual(len(steps.pending), MAX_PER_IP)
+        self.assertNotIn(digest("0" * 64), steps.pending)
+        self.now += TTL
+        flow = "f" * 64
+        start = steps.start(flow, "", ip)
+        self.assertEqual(len(steps.pending), 1)
+        self.now += TTL
+        with self.assertRaises(Denied) as error:
+            steps.access(flow, start["step"], "", ip)
+        self.assertEqual(error.exception.status, 409)
+
+    def test_step_revocation_and_time_boundary(self):
+        steps = Steps(self.owner)
+        cookie, _ = self.unlock(LOGIN | {"code": self.codes[0]})
+        flow, ip = "a" * 64, "192.0.2.1"
+        self.now += 7 * DAY - 1
+        first = steps.start(flow, cookie, ip)
+        self.assertEqual(first["mode"], "pin")
+        self.now += 1
+        with self.assertRaises(Denied):
+            steps.access(flow, first["step"], cookie, ip, PIN)
+        second = steps.start(flow, cookie, ip)
+        self.assertEqual(second["mode"], "code")
+        _, pin, _ = steps.access(flow, second["step"], cookie, ip, {"code": self.codes[1]})
+        self.owner.revoke_all()
+        with self.assertRaises(Denied):
+            steps.access(flow, pin["step"], cookie, ip, PIN)
+        self.assertEqual(steps.start(flow, cookie, ip)["mode"], "full")
+
+    def test_step_trusted_reload_does_not_evict_verified_attempt(self):
+        steps = Steps(self.owner)
+        cookie, _ = self.unlock(LOGIN | {"code": self.codes[0]})
+        ip = "192.0.2.1"
+        self.now += 7 * DAY
+        flow = "a" * 64
+        issued = steps.start(flow, cookie, ip)
+        _, pin, _ = steps.access(flow, issued["step"], cookie, ip, {"code": self.codes[1]})
+        for n in range(MAX_PER_IP + 1):
+            self.assertEqual(steps.start(f"{n:064x}", cookie, ip)["mode"], "code")
+        self.assertEqual(len(steps.pending), MAX_PER_IP)
+        self.assertEqual(steps.access(flow, pin["step"], cookie, ip, PIN)[0], 200)
+
+    def test_step_binding_and_five_failures(self):
+        steps = Steps(self.owner)
+        cookie, _ = self.unlock(LOGIN | {"code": self.codes[0]})
+        flow, ip = "a" * 64, "192.0.2.1"
+        for bad_cookie, bad_ip in (("", ip), (cookie, "192.0.2.2")):
+            issued = steps.start(flow, cookie, ip)
+            with self.assertRaises(Denied) as error:
+                steps.access(flow, issued["step"], bad_cookie, bad_ip, PIN)
+            self.assertEqual(error.exception.status, 409)
+        issued = steps.start(flow, cookie, ip)
+        with self.assertRaises(Denied) as error:
+            steps.access(flow, issued["step"], cookie, ip, LOGIN)
+        self.assertEqual(error.exception.status, 400)
+        for count in range(5):
+            status, issued, _ = steps.access(flow, issued["step"], cookie, ip, {"pin": "111111"})
+            self.assertEqual(status, 409 if count == 4 else 401)
+            self.now += 32
+        self.assertEqual(self.owner.mode(cookie), "full")
+        self.assertNotIn(digest(flow), steps.pending)
+
+    def test_step_concurrent_ticket_and_recovery(self):
+        steps = Steps(self.owner)
+        ip = "192.0.2.1"
+        flow = "a" * 64
+        start = steps.start(flow, "", ip)
+        _, code, _ = steps.access(flow, start["step"], "", ip,
+                                  {"login": LOGIN["login"], "password": LOGIN["password"]})
+
+        def submit(_):
+            try:
+                return steps.access(flow, code["step"], "", ip, {"code": self.codes[0]})[0]
+            except Denied as error:
+                return error.status
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(submit, range(2))), [200, 409])
+        with self.owner.tx() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM recovery").fetchone()[0], 7)
 
     def test_concurrent_replays(self):
         for code in (self.otp.at(self.now), self.codes[0]):
@@ -294,7 +415,7 @@ class PortalTests(unittest.TestCase):
         for field, value in (("password", "a" * 13 + "\u00a0"), ("login", "owner\u00a0name")):
             with self.subTest(field=field):
                 data = LOGIN | {"code": self.codes[0], field: value}
-                self.assertEqual(self.request("/access/unlock", json.dumps(data))[0], 400)
+                self.assertEqual(self.request("/access/step", json.dumps(data))[0], 400)
 
     def test_navigation_and_denials(self):
         sibling = {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
@@ -310,14 +431,21 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(self.request("/access/state", **headers)[0], 403)
         for method in ("HEAD", "OPTIONS", "PATCH", "PUT", "DELETE"):
             self.assertNotEqual(self.request("/", method=method)[0], 200)
-        self.assertEqual(self.request("/access/unlock", b"{}" * 2049)[0], 413)
-        self.assertEqual(self.request("/access/unlock", b'{"pin":"123456","pin":"123456"}')[0], 400)
-        self.assertEqual(self.request("/access/unlock", b"{}", **{"Content-Type": "text/plain"})[0], 403)
+        self.assertEqual(self.request("/access/step", b"{}" * 2049)[0], 413)
+        self.assertEqual(self.request("/access/step", b'{"pin":"123456","pin":"123456"}')[0], 400)
+        self.assertEqual(self.request("/access/step", b"{}", **{"Content-Type": "text/plain"})[0], 403)
 
     def test_projection_and_logout(self):
         original = self.db.read_bytes()
         self.assertEqual(self.request("/access/overview")[0], 401)
-        status, result, cookie = self.request("/access/unlock", json.dumps(LOGIN | {"code": self.codes[0]}))
+        self.assertEqual(self.request("/access/unlock", json.dumps(LOGIN | {"code": self.codes[0]}))[0], 404)
+        headers = {"X-Flow": "a" * 64}
+        status, result, cookie = self.request("/access/start", "{}", **headers)
+        for mode, fields in (("full", {"login": LOGIN["login"], "password": LOGIN["password"]}),
+                             ("code", {"code": self.codes[0]}), ("pin", PIN)):
+            self.assertEqual((status, cookie, json.loads(result)["mode"]), (200, None, mode))
+            headers["X-Step"] = json.loads(result)["step"]
+            status, result, cookie = self.request("/access/step", json.dumps(fields), **headers)
         self.assertEqual(status, 200)
         self.assertTrue(cookie.startswith(COOKIE + "="))
         self.assertIn("Path=/; Secure; HttpOnly; SameSite=Strict", cookie)

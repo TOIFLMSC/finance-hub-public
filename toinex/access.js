@@ -7,7 +7,11 @@ let lastAction = 0;
 let sleep;
 let leaving = false;
 let pendingForm;
+let submission;
+let pendingError = "";
 let mode;
+let step = "";
+const flow = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, "0")).join("");
 
 function element(tag, text = "") {
   const node = document.createElement(tag);
@@ -26,6 +30,10 @@ function button(text, handler, style = "secondary") {
 async function call(action, data, windowToken = token) {
   const headers = {"X-Finance": "1"};
   if (windowToken) headers["X-Window"] = windowToken;
+  if (["start", "step", "state"].includes(action)) {
+    headers["X-Flow"] = flow;
+    if (step) headers["X-Step"] = step;
+  }
   const options = {headers, cache: "no-store", mode: "same-origin", redirect: "error"};
   if (data) {
     options.method = "POST";
@@ -34,8 +42,9 @@ async function call(action, data, windowToken = token) {
     options.keepalive = ["lock", "sleep", "logout"].includes(action);
   }
   const response = await fetch("/access/" + action, options);
-  if (!response.ok) throw Object.assign(new Error(), {status: response.status});
-  return response.json();
+  const result = await response.json();
+  if (!response.ok) throw Object.assign(new Error(), {status: response.status, result});
+  return result;
 }
 
 function clear() {
@@ -58,14 +67,14 @@ function field(form, name, title, type, autocomplete, max = 512) {
   return input;
 }
 
-function formFor(mode) {
+function formFor() {
   const form = element("form");
-  form.append(element("h1", mode === "pin" ? "Разблокировать" : "Вход"));
+  form.append(element("h1", {full: "Вход", code: "Подтверждение", pin: "Разблокировать"}[mode]));
   if (mode === "full") {
     field(form, "login", "Логин", "text", "username", 96);
     field(form, "password", "Пароль", "password", "current-password");
   }
-  if (mode !== "pin") {
+  if (mode === "code") {
     const code = field(form, "code", "Код Google Authenticator", "text", "one-time-code", 6);
     const toggle = button("Использовать резервный код", () => {
       const backup = code.maxLength === 6;
@@ -74,59 +83,90 @@ function formFor(mode) {
       code.pattern = backup ? "[0-9a-f]{24}" : "[0-9]{6}";
       code.inputMode = backup ? "text" : "numeric";
       code.autocomplete = backup ? "off" : "one-time-code";
-      code.parentElement.firstChild.textContent = backup ? "Резервный код" : "Код Google Authenticator";
+      code.parentElement.firstChild.textContent = backup ? "Резервный код · 24 символа" : "Код Google Authenticator";
       toggle.textContent = backup ? "Использовать Google Authenticator" : "Использовать резервный код";
       code.focus();
     }, "switch");
     form.append(toggle);
   }
-  field(form, "pin", "PIN · 6 цифр", "password", "off", 6);
-  const submit = element("button", mode === "pin" ? "Разблокировать" : "Войти");
+  if (mode === "pin") field(form, "pin", "PIN · 6 цифр", "password", "off", 6);
+  const submit = element("button", {full: "Войти", code: "Продолжить", pin: "Разблокировать"}[mode]);
   form.append(submit);
-  form.onsubmit = async event => {
+  form.onsubmit = event => {
     event.preventDefault();
     if (submit.disabled) return;
-    const current = generation;
-    submit.disabled = true;
+    const data = Object.fromEntries(new FormData(form));
+    if (form.elements.password) form.elements.password.value = "";
+    for (const field of form.elements) field.disabled = true;
     alert.textContent = "";
-    try {
-      const result = await call("unlock", Object.fromEntries(new FormData(form)));
-      if (current !== generation || document.hidden) {
-        await call("lock", {}, result.window);
-        return;
-      }
-      token = result.window;
-      lastAction = Date.now();
-      clear();
-      await show();
-    } catch (error) {
-      if (current !== generation) return;
-      form.elements.pin.value = "";
-      if (form.elements.code) form.elements.code.value = "";
-      alert.textContent = error.status === 429 ? "Слишком много попыток. Подождите и повторите." :
-        error.status === 401 ? "Проверьте данные для входа." : "Нет связи. Повторите попытку.";
-      if (error.status === 401) {
-        const state = await call("state").catch(() => null);
-        if (state && state.mode !== mode && generation === current) begin();
-      }
-    } finally {
-      submit.disabled = false;
-    }
+    pendingError = "";
+    submission = submitStep(form, data).finally(() => {
+      for (const field of form.elements) field.disabled = false;
+      submission = null;
+    });
   };
   content.append(form);
   form.querySelector("input").focus({preventScroll: true});
 }
 
-async function begin() {
+async function submitStep(form, data) {
+  try {
+    const result = await call("step", data);
+    pendingForm = null;
+    if (!result.window) {
+      ({mode, step} = result);
+      if (!hiddenAt && !document.hidden) {
+        clear();
+        formFor();
+      }
+      return;
+    }
+    step = "";
+    if (hiddenAt || document.hidden) {
+      await call("lock", {}, result.window).catch(() => {});
+      return;
+    }
+    token = result.window;
+    lastAction = Date.now();
+    await show();
+  } catch (error) {
+    if (error.status === 409) {
+      step = "";
+      pendingForm = null;
+      if (!hiddenAt && !document.hidden) begin("Срок входа истёк. Начните заново.");
+      return;
+    }
+    if (error.status === 401 && error.result?.step) step = error.result.step;
+    if (form.elements.pin) form.elements.pin.value = "";
+    if (form.elements.code) form.elements.code.value = "";
+    const errors = {full: "Проверьте логин и пароль.", code: "Проверьте код.", pin: "Проверьте PIN."};
+    pendingError = error.status === 429 ? "Слишком много попыток. Подождите и повторите." :
+      error.status === 401 || error.status === 400 ? errors[mode] : "Нет связи. Повторите попытку.";
+    if (!hiddenAt && !document.hidden) {
+      alert.textContent = pendingError;
+      for (const field of form.elements) field.disabled = false;
+      (form.elements.password || form.elements.code || form.elements.pin).focus();
+    }
+  }
+}
+
+async function begin(message = "") {
   clear();
+  step = "";
   const current = generation;
   try {
-    ({mode} = await call("state"));
+    const result = await call("start", {});
     if (current !== generation) return;
+    ({mode, step} = result);
     if (document.hidden) hide();
-    else formFor(mode);
-  } catch {
-    if (current === generation) content.append(button("Повторить подключение", begin));
+    else {
+      formFor();
+      alert.textContent = message;
+    }
+  } catch (error) {
+    if (current !== generation) return;
+    if (error.status === 429) alert.textContent = "Слишком много попыток. Подождите и повторите.";
+    content.append(button("Повторить подключение", () => begin()));
   }
 }
 
@@ -218,6 +258,8 @@ async function show(devices = false, target = "") {
 function hide() {
   if (leaving || hiddenAt) return;
   pendingForm = content.querySelector("form");
+  if (pendingForm?.elements.password) pendingForm.elements.password.value = "";
+  pendingError = alert.textContent;
   clear();
   hiddenAt = Date.now();
   if (token) sleep = call("sleep", {}).catch(() => false);
@@ -227,14 +269,22 @@ async function resume() {
   if (!hiddenAt || document.hidden || leaving) return;
   const current = generation;
   if (!token) {
-    const state = pendingForm && await call("state").catch(() => null);
-    if (current !== generation || document.hidden) return;
+    await submission;
+    if (current !== generation || document.hidden || !hiddenAt) return;
+    const state = step && await call("state").catch(() => null);
+    if (current !== generation || document.hidden || !hiddenAt) return;
     const form = pendingForm;
     pendingForm = null;
     const fresh = Date.now() - hiddenAt < 300000;
     hiddenAt = 0;
     if (fresh && state?.mode === mode) {
-      content.append(form);
+      if (form) {
+        content.append(form);
+        form.querySelector("input").focus({preventScroll: true});
+      } else {
+        formFor();
+      }
+      alert.textContent = pendingError;
       return;
     }
     return begin();

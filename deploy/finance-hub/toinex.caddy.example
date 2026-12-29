@@ -24,7 +24,7 @@ finance.example.com {
     @write {
         host finance.example.com
         method POST
-        path /access/unlock /access/active /access/check /access/sleep /access/resume /access/lock /access/logout /access/revoke
+        path /access/start /access/step /access/active /access/check /access/sleep /access/resume /access/lock /access/logout /access/revoke
     }
     route {
         handle @read {
