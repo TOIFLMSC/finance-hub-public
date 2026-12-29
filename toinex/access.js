@@ -259,6 +259,14 @@ async function dashboard() {
   form.remove();
 }
 
+window.addEventListener("hashchange", () => {
+  if (!frame?.contentDocument) return;
+  const child = frame.contentWindow;
+  if (child.location.pathname === "/workspace" && child.location.hash !== location.hash) {
+    child.location.hash = location.hash;
+  }
+});
+
 window.addEventListener("message", event => {
   if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin) return;
   if (event.data?.settings) {

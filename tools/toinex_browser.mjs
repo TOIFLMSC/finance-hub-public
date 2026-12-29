@@ -244,7 +244,7 @@ try {
     await pin.fill("123456");
     await pin.press("Enter");
     await frame.locator('a[href^="/api/invest/operations.csv"]').first().waitFor();
-    await navigate(frame, "#spend");
+    await page.evaluate(() => { location.hash = "#spend"; });
     await dashboard();
     await compare();
     await frame.locator("#privacy").click();
